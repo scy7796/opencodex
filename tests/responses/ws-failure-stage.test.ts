@@ -8,12 +8,14 @@ import {
   classifyCodexWsFailure,
   closedBeforeTerminalMessage,
   codexWsFailureDetail,
+  markCodexWsSocketDeath,
   markCodexWsStage,
   projectCodexWsFailure,
   readCodexWsStage,
   type CodexWsFailureStage,
   type CodexWsStageRecord,
 } from "../../src/server/responses/codex-ws-wire";
+import { CodexWsSseCooldown, codexWsSseCooldownEvidence } from "../../src/server/responses/codex-ws-sse-cooldown";
 import { permitsResend, resendPermission } from "../../src/lib/request-failure-model";
 import {
   codexWsUpstreamFetch,
@@ -624,5 +626,164 @@ describe("native-control exchanges leave the terminal kind unrecorded (#6740)", 
       expect(stage?.terminalEvent).toBeNull();
       expect(stage?.terminalErrorStatus).toBeNull();
     } finally { session.dispose(); }
+  });
+});
+
+describe("opt-in Codex WS SSE cooldown state", () => {
+  function at(now: () => number, capacity?: number) {
+    return new CodexWsSseCooldown(now, capacity);
+  }
+
+  function send(state: CodexWsSseCooldown, scope = "a") {
+    const selection = state.select(scope, state.request());
+    if (selection?.transport !== "ws") throw new Error("expected WS transport");
+    return selection;
+  }
+
+  test("learns two separate disconnects and only routes later submissions over SSE", () => {
+    let now = 0;
+    const state = at(() => now);
+    const before = state.request();
+    const first = state.select("a", state.request());
+    if (first?.transport !== "ws") throw new Error("expected WS transport");
+    first.finish({ stage: "pre-header", closeCode: 1011 });
+    first.finish({ stage: "pre-header", closeCode: 1011 });
+    expect(state.select("a", state.request())?.transport).toBe("ws");
+    now = 85_000;
+    send(state).finish({ stage: "pre-header", closeCode: 1011 });
+    expect(state.select("a", state.request())?.transport).toBe("sse");
+    expect(state.select("a", before)).toBeUndefined();
+    expect(state.select("different", state.request())?.transport).toBe("ws");
+    const retried = state.request();
+    expect(state.select("a", retried)?.transport).toBe("sse");
+    expect(state.select("a", retried)).toBeUndefined();
+  });
+
+  test("window, single probe, neutral release, late settle, and recovery fencing", () => {
+    let now = 0;
+    const state = at(() => now);
+    send(state).finish({ stage: "pre-header", closeCode: 1011 });
+    now = 300_000;
+    send(state).finish({ stage: "pre-header", closeCode: 1011 });
+    const stale = send(state);
+    send(state).finish({ stage: "pre-header", closeCode: 1011 });
+    expect(state.select("a", state.request())?.transport).toBe("sse");
+    now += 30_000;
+    const neutral = send(state);
+    expect(state.select("a", state.request())?.transport).toBe("sse");
+    neutral.finish("neutral");
+    const probe = send(state);
+    neutral.finish("response-event");
+    expect(state.select("a", state.request())?.transport).toBe("sse");
+    probe.finish({ stage: "pre-header", closeCode: 1011 });
+    expect(state.select("a", state.request())?.transport).toBe("sse");
+    now += 30_000;
+    send(state).finish("response-event");
+    stale.finish({ stage: "pre-header", closeCode: 1011 });
+    send(state).finish({ stage: "pre-header", closeCode: 1011 });
+    expect(state.select("a", state.request())?.transport).toBe("ws");
+  });
+
+  test("an overdue ordinary result cannot revive expired evidence or reset a newer failure", () => {
+    let now = 0;
+    const state = at(() => now);
+    const oldDeath = send(state);
+    const oldSuccess = send(state);
+    now = 301_000;
+    oldDeath.finish({ stage: "pre-header" });
+    send(state).finish({ stage: "pre-header" });
+    expect(state.select("a", state.request())?.transport).toBe("ws");
+    oldSuccess.finish("response-event");
+    send(state).finish({ stage: "pre-header" });
+    expect(state.select("a", state.request())?.transport).toBe("sse");
+  });
+
+  test("drops expired state and never evicts an active cooling route to learn another", () => {
+    let now = 0;
+    const state = at(() => now, 1);
+    send(state).finish({ stage: "pre-header", closeCode: 1011 });
+    send(state).finish({ stage: "pre-header", closeCode: 1011 });
+    for (let i = 0; i < 5; i++) send(state, "b").finish({ stage: "pre-header", closeCode: 1011 });
+    expect(state.select("a", state.request())?.transport).toBe("sse");
+    expect(state.select("b", state.request())?.transport).toBe("ws");
+    now = 330_000;
+    send(state, "b").finish({ stage: "pre-header", closeCode: 1011 });
+    send(state, "b").finish({ stage: "pre-header", closeCode: 1011 });
+    expect(state.select("b", state.request())?.transport).toBe("sse");
+    expect(state.select("a", state.request())?.transport).toBe("ws");
+  });
+
+  test("evicts recovered tombstones when at capacity and prevents earlier successes from erasing newer failures", () => {
+    let now = 0;
+    const state = at(() => now, 2);
+    for (const scope of ["healthy-1", "healthy-2"]) {
+      send(state, scope).finish({ stage: "pre-header" });
+      send(state, scope).finish("response-event");
+    }
+    send(state, "broken-3").finish({ stage: "pre-header" });
+    send(state, "broken-3").finish({ stage: "pre-header" });
+    expect(state.select("broken-3", state.request())?.transport).toBe("sse");
+
+    const earlier = send(state, "race");
+    now = 10_000;
+    send(state, "race").finish({ stage: "pre-header" });
+    now = 20_000;
+    earlier.finish("response-event");
+    now = 30_000;
+    send(state, "race").finish({ stage: "pre-header" });
+    expect(state.select("race", state.request())?.transport).toBe("sse");
+  });
+
+  test("recognizes only proven post-send pre-event disconnects, not lookalike statuses", () => {
+    const looksLike = new Response(null, { status: 502 });
+    markCodexWsStage(looksLike, { ...stage(), reused: false, ocxVersion: "test", bunVersion: "test" });
+    expect(codexWsSseCooldownEvidence(looksLike)).toBe("neutral");
+    markCodexWsSocketDeath(looksLike, stage());
+    expect(codexWsSseCooldownEvidence(looksLike)).toEqual({ stage: "pre-header" });
+    markCodexWsStage(looksLike, { ...stage({ firstResponseMs: 1 }), reused: false, ocxVersion: "test", bunVersion: "test" });
+    expect(codexWsSseCooldownEvidence(looksLike)).toBe("response-event");
+  });
+
+  test("keeps queued requests eligible after an unrelated scope advances the global epoch", () => {
+    let now = 0;
+    const state = at(() => now);
+    const queuedA = state.request();
+    send(state, "b").finish({ stage: "pre-header", closeCode: 1011 });
+    send(state, "b").finish({ stage: "pre-header", closeCode: 1011 });
+    expect(state.select("b", state.request())?.transport).toBe("sse");
+
+    send(state, "a").finish({ stage: "pre-header", closeCode: 1011 });
+    const selected = state.select("a", queuedA);
+    if (selected?.transport !== "ws") throw new Error("expected WS transport");
+    selected.finish({ stage: "pre-header", closeCode: 1011 });
+    expect(state.select("a", state.request())?.transport).toBe("sse");
+  });
+
+  test("keeps earlier in-flight requests countable after an unrelated scope advances the global epoch", () => {
+    let now = 0;
+    const state = at(() => now);
+    const earlierA = send(state, "a");
+    send(state, "b").finish({ stage: "pre-header", closeCode: 1011 });
+    send(state, "b").finish({ stage: "pre-header", closeCode: 1011 });
+    expect(state.select("b", state.request())?.transport).toBe("sse");
+
+    send(state, "a").finish({ stage: "pre-header", closeCode: 1011 });
+    earlierA.finish({ stage: "pre-header", closeCode: 1011 });
+    expect(state.select("a", state.request())?.transport).toBe("sse");
+  });
+
+  test("preserves the recovery epoch on a subsequent first failure to fence stale requests and callbacks", () => {
+    let now = 0;
+    const state = at(() => now);
+    const staleQueued = state.request();
+    const staleInFlight = send(state, "a");
+    send(state, "a").finish({ stage: "pre-header", closeCode: 1011 });
+    now = 10_000;
+    send(state, "a").finish("response-event");
+    now = 20_000;
+    send(state, "a").finish({ stage: "pre-header", closeCode: 1011 });
+    expect(state.select("a", staleQueued)).toBeUndefined();
+    staleInFlight.finish({ stage: "pre-header", closeCode: 1011 });
+    expect(state.select("a", state.request())?.transport).toBe("ws");
   });
 });

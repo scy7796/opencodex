@@ -273,6 +273,7 @@ export async function preparePassthroughExchange(
   // Read at each physical send: failover may move this request to another pool account.
   const accountRoute = () => codexPoolAccountEgressRoute(config, admissionState.authCtx);
   const codexWsCaller = codexWsAdmittedCaller(options.replayPrincipal, () => resolveContextPrincipal(req, config, options.admission));
+  const cooldownCaller = codexWsCaller ?? (options.admission?.kind === "loopback" ? "loopback:anonymous" : undefined);
   const {
     route,
     toolBridgeMaps,
@@ -1015,6 +1016,13 @@ export async function preparePassthroughExchange(
             body: request.body,
           }, recovery), upstream.signal, sendConnectMs(), upstreamRequestsStream,
             providerFetch(route.provider, options.codexWsRuntimeIdentity, { account: accountRoute,
+              codexWsSseCooldown: recovery === undefined && !options.comboAttempt && !options.policyFallbackCandidate
+                && !options.compactionRecoveryAttempted && !options.compactionRecoveryKind && !options.internalDecisionCall
+                && options.codexWsSseCooldown && !options.nativeControl && !parsed.previousResponseId
+                && cooldownCaller !== undefined && sendConnectMs() > 0
+                && usesCodexForwardPoolAuth(admissionState.authCtx, route.provider) && isCanonicalOpenAiForwardProvider(route.provider)
+                ? { owner: options.codexWsSseCooldown, account: admissionState.authCtx.accountId, route: route.providerName,
+                  caller: cooldownCaller } : undefined,
               httpOnly: canonicalBufferedJson, codexWsCaller, captureCodexWsRecovery: capturePhysicalSendRecovery, onRecoveryPhysicalDispatch: recordPhysicalSend(),
               nativeControl: nativeResponseControlEligible(route.provider, options.nativeControl) && options.inboundTransport === "websocket" && !options.comboAttempt
                 && responseEffects.plaintextV2AgentMessageToolNames.size === 0

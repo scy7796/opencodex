@@ -36,6 +36,7 @@ passthrough, including native WebSocket output, retain their existing stop behav
 | `websockets?` | `boolean` | `false` | Advertise and admit the client-facing Responses WebSocket path. False keeps clients on HTTP/SSE; it does not disable an eligible canonical ChatGPT upstream WS optimization. Complete-input requests may reuse an upstream connection within the same selected credential, account, thread and turn; changed handshake policy or missing identity keeps requests on separate connections. This does not trim HTTP input or create previous-response IDs. |
 | `codexNativeSteering?` | `boolean` | `false` | Experimental, native-only mid-turn steering on the Responses WebSocket endpoint. Requires `websockets: true`, a compatible upstream/client, and a pinned account/model/tool surface. Validated generation settings can change in explicit saved-result continuations. Does not enable translated models or HTTP fallback. See [native steering](/guides/codex-integration/#experimental-native-mid-turn-steering). |
 | `codexNativeInjection?` | `boolean` | `false` | Experimental saved function-result injection on compatible native multi-agent WebSocket turns. Requires `websockets: true`, explicit `multi_agent.enabled`, and an eligible provider. Separate from steering; no automatic tool rerun or recovery create. See [native injection](/guides/codex-integration/#experimental-native-function-result-injection). |
+| `codexWsSseCooldown?` | `boolean` | `false` | Experimental local transport preference for later canonical Codex pool turns after repeated pre-event WebSocket disconnects. See [upstream transport recovery](#upstream-transport-recovery). |
 | `nativeReasoningRetention?` | `{ modelSwitch?: boolean; accountSwitch?: boolean }` | both `false` | Permit reasoning ciphertext forwarding across a known model or account change on the same canonical ChatGPT backend. Account retention is experimental. See [Native reasoning retention](#native-reasoning-retention). |
 | `workflowBudget?` | `{ maxConcurrentChildren?: number; maxPhysicalSends?: number; maxDistinctChildren?: number }` | `8` / `256` / `64` | Per-task fan-out ceilings: turns running at once, upstream sends per 10-minute window, and distinct subagent threads per window. Omitted fields keep the built-in value. See [Workflow limits](#workflow-limits). |
 | `corsAllowOrigins?` | `string[]` | `[]` | Additional exact origins allowed by CORS. Loopback origins are always allowed. Authority-based browser extension origins such as `chrome-extension://<extension-id>` are supported; `*` is not a wildcard. Firefox and Safari regenerate the extension UUID (per install / per browser launch), so update the entry when the origin changes. |
@@ -139,6 +140,22 @@ may already be executing upstream, so the client applies its own retry policy ex
 when connected to the backend directly. The one exception is that 502 on a provider that opted
 into `retryOnReset`, described below. Once the response has started, a later drop
 surfaces inside the stream as before. `stallTimeoutSec` is unrelated to this window.
+
+With `codexWsSseCooldown: true`, two actual WebSocket disconnects after send and
+before any Responses event within five minutes make later eligible turns prefer
+HTTP/SSE for 30 seconds. The preference follows the admitted principal (or anonymous
+loopback admission), selected pool account and provider route with the same egress
+and credential. It covers independently submitted native full creates through the
+Responses HTTP or WebSocket ingress, not attempts using native steering or injection,
+managed continuations, combo children, or replays. A finite upstream connect timeout
+must be active. Direct credentials, plugin-rewritten routes and mismatched/custom
+HTTP egress stay on their normal transport rules. After 30 seconds one later turn probes
+WebSocket. A completed probe clears the preference; another pre-event disconnect
+renews it. An abort, upgrade fallback or other inconclusive probe releases its slot
+without learning. Only the selected transport, reason, failure stage and numeric
+close code (when present) are logged once per selection type per cooldown. State stays
+in memory, resets on config adoption or restart, and never changes replay or account
+selection. Setting `providers.<name>.upstreamWebsocket: false` still always selects HTTP/SSE.
 
 An ordinary HTTP send has a third case. When the connection dies before any response header
 arrives, the proxy cannot tell whether the model already processed the request, so it refuses

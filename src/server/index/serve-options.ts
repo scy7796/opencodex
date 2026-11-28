@@ -118,6 +118,7 @@ import {
 import { managementSessionIssuance } from "../management-auth";
 import { resolveAdmissionModelScope, routeAllowedByScope } from "../admission-model-scope";
 import { captureAdmissionPolicy } from "../capture-admission-policy";
+import { captureCodexWsSseCooldown } from "../responses/codex-ws-sse-cooldown";
 import {
   disableResponsesRequestTimeout,
   handleResponses,
@@ -1468,12 +1469,14 @@ export function createServeOptions(ctx: ServeOptionsContext) {
           addFinalRequestLog(requestId, start, logCtx, status, meta);
         };
         const sessionReq = withCallerSessionIdentity(withGrokSessionIdentity(req), admission);
+        const codexWsSseCooldown = captureCodexWsSseCooldown(config);
         // Capture at authentication: runAdmittedHttpTurn can wait for body capacity first (#7859).
         const advisorAdmissionPolicy = captureAdmissionPolicy(config, admission);
         return runAdmittedHttpTurn(sessionReq, policy, async turnAdmissionLease => {
           let response: Response;
           try {
             response = await handleResponses(sessionReq, config, logCtx, {
+              codexWsSseCooldown,
               turnAdmissionLease,
               admission,
               advisorAdmissionPolicy,

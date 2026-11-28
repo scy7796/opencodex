@@ -24,6 +24,7 @@ import { captureHostedAdvisorSpendScope } from "./hosted-advisor-spend";
 import { isPlaintextV2AgentMessagesEnabled } from "../../config/multi-agent-surface";
 import { isUnattendedAgyAcpHttpTurn } from "../../adapters/agy-acp/policy";
 import { withSendAdmissionScope } from "./send-admission";
+import { captureCodexWsSseCooldown } from "./codex-ws-sse-cooldown";
 /**
  * Route one `/v1/responses` request through the adapter pipeline: recovery loop, passthrough
  * wire, image/web-search bridges, and the terminal-guard continuation.
@@ -46,6 +47,7 @@ export async function handleResponses(
   try {
     const response = await runWithCompactionRecovery(req, config, logCtx, {
       ...options, abortSignal,
+      codexWsSseCooldown: options.codexWsSseCooldown === undefined ? captureCodexWsSseCooldown(config) : options.codexWsSseCooldown,
       plaintextV2Decision: options.plaintextV2Decision ?? isPlaintextV2AgentMessagesEnabled(config),
       advisorAdmissionPolicy: options.advisorAdmissionPolicy ?? captureAdmissionPolicy(config, options.admission, options.admissionScope),
       openAiSidecarAuth: options.openAiSidecarAuth === undefined

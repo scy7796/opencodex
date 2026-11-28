@@ -406,6 +406,7 @@ export const configSchema = z.object({
   codexFailureWindow: z.boolean().optional().catch(undefined),
   codexPinnedTransientPolicy: z.enum(["hold", "detour-new-threads"]).optional().catch("hold"),
   codexWsReuseAcrossTurns: z.boolean().optional().catch(false),
+  codexWsSseCooldown: z.boolean().optional().catch(false),
   codexWsIncrementalUpload: z.boolean().optional().catch(false),
   activeCodexAccountPinned: z.string().regex(CODEX_ACCOUNT_PIN_PATTERN).optional().catch(undefined),
   // A malformed hand edit must degrade to false without discarding providers, accounts,

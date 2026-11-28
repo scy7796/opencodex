@@ -278,9 +278,10 @@ describe("handleResponses replaces a dead socket's send once under retryOnReset 
     logCtx: RequestLogContext = { model: "", provider: "" },
     sendBudget = createRequestExecutionBudget(),
     abortSignal?: AbortSignal,
+    extra?: Parameters<typeof handleResponses>[3],
   ): Promise<Response> {
     takeSpendHome();
-    return handleResponses(request, config, logCtx, { codexWsRuntimeIdentity: BOUNDED_WS_RUNTIME, sendBudget, abortSignal });
+    return handleResponses(request, config, logCtx, { codexWsRuntimeIdentity: BOUNDED_WS_RUNTIME, sendBudget, abortSignal, ...extra });
   }
 
   test.each([100, 200])("configured WebSocket-to-HTTP replacement reserves spend with a %i-token ceiling", async maxTokens => {
@@ -355,6 +356,98 @@ describe("handleResponses replaces a dead socket's send once under retryOnReset 
         else process.env[key] = previousHomes[index];
       }
       removeTreeWithRetry(home);
+    });
+
+    test("opt-in later-turn SSE keeps the same credential, HTTP pin, and one send", async () => {
+      let now = 0;
+      const clock = jest.spyOn(performance, "now").mockImplementation(() => now);
+      const notice = jest.spyOn(console, "warn").mockImplementation(() => {});
+      installFake(ws => { ws.emit("open"); ws.emit("close", { code: 1011 }); });
+      const http: Array<{ headers: Headers; version?: string }> = [];
+      globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+        http.push({ headers: new Headers(init?.headers), version: (init as RequestInit & { protocol?: string }).protocol });
+        return completed();
+      }) as typeof fetch;
+      const config: OcxConfig = {
+        ...forwardConfig({ codexAccountMode: "pool", upstreamHttpVersion: "http1.1" }),
+        codexWsSseCooldown: true,
+        activeCodexAccountId: ACCOUNT_ID,
+        autoSwitchThreshold: 0,
+        codexAccounts: [{ id: ACCOUNT_ID, label: "work" }],
+      };
+      const request = () => new Request("http://localhost/v1/responses", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "gpt-5.5", input: "hello", stream: true, store: false }),
+      });
+      async function attempt(principal?: string, loopback = false) {
+        const logCtx: RequestLogContext = { model: "", provider: "" };
+        const response = await send(request(), config, logCtx, undefined, undefined, {
+          inboundTransport: "websocket",
+          ...(principal ? { replayPrincipal: { clientPrincipalId: principal } } : {}),
+          ...(loopback ? { admission: { kind: "loopback", source: "loopback" } } : {}),
+        });
+        expect(logCtx.activeAttempt?.sendCount).toBe(1);
+        await response.text();
+        return response.status;
+      }
+      try {
+        expect(await attempt("one")).toBe(502);
+        now = 85_000;
+        expect(await attempt("one")).toBe(502);
+        expect(http).toHaveLength(0);
+        expect(FakeWebSocket.instances.flatMap(socket => socket.sent)).toHaveLength(2);
+        expect(await attempt("another")).toBe(502);
+        expect(await attempt()).toBe(502);
+        expect(await attempt("one")).toBe(200);
+        expect(FakeWebSocket.instances.flatMap(socket => socket.sent)).toHaveLength(4);
+        expect(http).toHaveLength(1);
+        expect(http[0]?.headers.get("authorization")).toBe("Bearer work-access");
+        expect(http[0]?.headers.get("chatgpt-account-id")).toBe("acc-work");
+        expect(http[0]?.version).toBe("http1.1");
+
+        expect(notice.mock.calls.flat().filter(line => String(line).startsWith("[codex-ws-cooldown]"))).toEqual([
+          "[codex-ws-cooldown] selected=sse reason=pre-event-disconnect stage=pre-header close_code=1011",
+        ]);
+
+        // A default anonymous loopback client has its own valid scope; an unknown
+        // unadmitted identity above could not learn it or consume the named scope.
+        expect(await attempt(undefined, true)).toBe(502);
+        expect(await attempt(undefined, true)).toBe(502);
+        expect(await attempt(undefined, true)).toBe(200);
+
+        now += 30_000;
+        const opened = Promise.withResolvers<FakeWebSocket>();
+        installFake(ws => {
+          ws.emit("open");
+          ws.emit("message", { data: JSON.stringify({ type: "response.created",
+            response: { id: "probe", status: "in_progress", output: [] } }) });
+          opened.resolve(ws);
+        });
+        const pending = attempt("one");
+        const probe = await opened.promise;
+        expect(probe.sent).toHaveLength(1);
+        expect(await attempt("one")).toBe(200); // The probe hasn't completed, so still SSE.
+        expect(http).toHaveLength(3);
+        probe.emit("message", { data: JSON.stringify({ type: "response.completed",
+          response: { id: "probe", status: "completed", output: [] } }) });
+        expect(await pending).toBe(200);
+
+        installFake(SOCKET_DEATHS[0]![1]);
+        expect(await attempt("one")).toBe(502); // A completed probe restored ordinary WS.
+        expect(await attempt("one")).toBe(502); // Second death arms a fresh cooldown.
+        config.codexWsSseCooldown = false;
+        expect(await attempt("one")).toBe(502);
+        config.codexWsSseCooldown = true;
+        expect(await attempt("one")).toBe(502); // Disabled ingress discarded its prior state.
+        config.providers.openai!.upstreamWebsocket = false;
+        expect(await attempt("one")).toBe(200); // Provider WS-disable still wins.
+        expect(http).toHaveLength(4);
+        expect(FakeWebSocket.instances.flatMap(socket => socket.sent)).toHaveLength(11);
+      } finally {
+        clock.mockRestore();
+        notice.mockRestore();
+      }
     });
 
     for (const [status, body] of [

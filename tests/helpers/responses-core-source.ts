@@ -31,6 +31,7 @@ export const RESPONSES_CORE_MODULES = [
   "codex-ws-correlation.ts",
   // Reached from native dispatch: acknowledged-prefix state and its physical-send accounting.
   "codex-ws-send-accounting.ts",
+  "codex-ws-sse-cooldown.ts",
   "core-lifetime.ts",
   "core-replay.ts",
   "core-errors.ts",

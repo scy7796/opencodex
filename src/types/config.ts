@@ -1363,6 +1363,8 @@ export interface OcxConfig extends OcxLinkHomeConfig, CodexAccountLoginConfig {
   codexPinnedTransientPolicy?: "hold" | "detour-new-threads";
   /** Opt-in: retain one Codex WebSocket per account and thread across turns. Default off. */
   codexWsReuseAcrossTurns?: boolean;
+  /** Opt-in: temporarily prefer SSE after repeated native Codex pool WebSocket disconnects. Default off. */
+  codexWsSseCooldown?: boolean;
   /** Opt-in native WS upload deltas; implies cross-turn reuse. Default off. */
   codexWsIncrementalUpload?: boolean;
   /**

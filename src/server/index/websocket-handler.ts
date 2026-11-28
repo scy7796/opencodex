@@ -4,6 +4,7 @@ import { NativeSteeringChannel, NativeSteeringError } from "../responses/native-
 import { createNativeSteeringLogObserver } from "../responses/native-steering-log";
 import { reasoningArchiveErrorResponse } from "../responses/reasoning-archive-error";
 import { captureAdmissionPolicy } from "../capture-admission-policy";
+import { captureCodexWsSseCooldown } from "../responses/codex-ws-sse-cooldown";
 import type { Server, ServerWebSocket } from "bun";
 import {
   LIVE_SIDEBAND_UPSTREAM_OPEN_TIMEOUT_MS,
@@ -317,6 +318,7 @@ export function createWebsocketHandler(
 
         // Only a genuinely admitted turn may receive steering or continuations.
         const advisorAdmissionPolicy = captureAdmissionPolicy(config, ws.data.admission);
+        const codexWsSseCooldown = captureCodexWsSseCooldown(config);
         const finishActivity = ws.data.responsesActivity?.beginTurn(frame.input);
         const payload: Record<string, unknown> = { ...frame };
         delete payload.type;
@@ -383,6 +385,7 @@ export function createWebsocketHandler(
             const retainedScope = ws.data.replayScope;
             const replayScope = retainedScope && connectionReplayScopeLive(retainedScope) ? retainedScope : undefined;
             const response = await handleResponses(req, config, logCtx, {
+              codexWsSseCooldown,
               advisorAdmissionPolicy,
               ...(wsAdmission ? { admission: wsAdmission } : {}),
               // Keep an empty holder after revocation: a different forwarded bearer

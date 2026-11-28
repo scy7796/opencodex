@@ -2,6 +2,7 @@ import { slimOutboundCodexHistory } from "./history-slim";
 import type { PhysicalSendRecovery } from "../../lib/request-execution-budget";
 import type { NativeResponseControl } from "./native-response-control";
 import { codexWsCallerKey, codexWsIncrementalUploadEnabled } from "./codex-ws-incremental";
+import type { CodexWsSseCooldownCandidate } from "./codex-ws-sse-cooldown";
 import { PROVIDER_HEADER_DEADLINE as HEADER_DEADLINE, type ProviderHeaderDeadline as HeaderDeadline } from "../../lib/provider-admission-wait";
 import type { CodexWsPreOutputRefusalHold } from "./codex-ws-wire";
 import type { Server } from "bun";
@@ -315,6 +316,7 @@ export function codexWsAdmittedCaller(
 }
 
 export interface ProviderFetchOptions {
+  codexWsSseCooldown?: CodexWsSseCooldownCandidate;
   /** Shared request-owner admission for another physical send after a proxy delta refusal. */
   captureCodexWsRecovery?: () => PhysicalSendRecovery | undefined;
   /**
@@ -526,7 +528,8 @@ export function providerFetch(
           // is claimed first, then the replay guard records the full frame that left (#8453).
           recoveryDispatch = body => { dispatch(); options.onRecoveryPhysicalDispatch?.(body); };
           try { await send(); } finally { recoveryDispatch = undefined; }
-        }, estimatedInputTokens) : false, options.providerName),
+        }, estimatedInputTokens) : false, options.providerName,
+        customExecutor === undefined && transport === base ? options.codexWsSseCooldown : undefined),
         { provider, http: markEgressTransparentExecutor(fallback) });
       // A WS frame is a physical send like any other, so it runs the same override: that is where a
       // key-auth send is committed to its attempt row and the send budget is rebound to the

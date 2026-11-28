@@ -127,6 +127,8 @@ export interface DirectRequestOption {
 }
 
 export interface HandleResponsesOptions {
+  /** Private, synchronous ingress snapshot for later-turn Codex WS transport selection. */
+  codexWsSseCooldown?: ReturnType<typeof import("./codex-ws-sse-cooldown").captureCodexWsSseCooldown>;
   /** Original caller label, carried through synthetic children without route substitution. */
   clientModelLabel?: ClientFacingModelLabel;
   /** Original client envelope label when a combo was selected by a synthetic rewrite. */

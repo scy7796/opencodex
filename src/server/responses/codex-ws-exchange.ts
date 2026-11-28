@@ -49,6 +49,8 @@ interface ExchangeOptions {
   preOutputRefusalHold?: CodexWsPreOutputRefusalHold;
   /** Turn-state binding and known models for the metadata this exchange relays. */
   metadataContext?: ResponseMetadataContext;
+  /** Passive terminal notification for an opted-in cooldown probe once its real stream committed. */
+  onCommittedProbeSettled?: (completed: boolean) => void;
 }
 
 const HTTP_HEADER_TOKEN = /^[!#$%&'*+.^_`|~0-9a-z-]+$/i;
@@ -208,7 +210,7 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
       },
     }, new ByteLengthQueuingStrategy({ highWaterMark: MAX_CODEX_WS_QUEUE_BYTES }));
 
-    const cleanup = () => {
+    const cleanup = (completed = false) => {
       clearTimeout(upgradeTimer);
       clearTimeout(silenceTimer);
       clearTimeout(pingTimer);
@@ -223,6 +225,7 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
       ws.removeEventListener("close", onClose);
       ws.removeEventListener("error", onError);
       ws.removeEventListener("pong", onPong);
+      if (committedResponse) options.onCommittedProbeSettled?.(completed);
     };
 
     /**
@@ -841,7 +844,7 @@ export function codexWsExchange(options: ExchangeOptions): Promise<Response> {
       if (nativeControl ? steeringEnded : (type === "response.completed" || type === "response.failed" || type === "response.incomplete" || type === "error")) {
         const completedId = correlation?.completed(normalized.payload) ?? null;
         terminal = true;
-        cleanup();
+        cleanup(type === "response.completed");
         try { controller.close(); } catch { /* already closed */ }
         // Refresh the success record with the final counters: the commit-time
         // snapshot predates every relayed event, and the record is more useful

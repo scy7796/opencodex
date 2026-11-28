@@ -19,7 +19,7 @@ import type { NativeResponseControl } from "./native-response-control";
 
 import { codexWsReuseAcrossTurnsEnabled } from "../../config/codex-ws-reuse-setting";
 import { compareBunVersions } from "../../lib/bun-stream-caps";
-import { processNoProxyExempts, resolveProxyRoute, socks5ProxyFromEnv } from "../../lib/proxy-env";
+import { effectiveProxyFor, processNoProxyExempts, resolveProxyRoute, socks5ProxyFromEnv } from "../../lib/proxy-env";
 import { estimateTokens } from "../../lib/token-estimate";
 import type { CodexWsQuotaObserver } from "./codex-ws-metadata";
 import { CODEX_RESPONSES_HTTP_URL, CODEX_RESPONSES_WS_URL, CODEX_WS_FRAME_HEADERS, prepareCodexHttpInit, prepareCodexWsRequest } from "./codex-ws-request";
@@ -27,8 +27,9 @@ import { codexWsExchange } from "./codex-ws-exchange";
 import { TURN_STATE_BINDING_INIT } from "../turn-state-handles";
 import { CodexWsSession } from "./codex-ws-session";
 import { codexWsPool, codexWsReuseIdentity } from "./codex-ws-pool";
-import { codexWsCreateFrameExceedsLimit, type CodexWsPreOutputRefusalHold } from "./codex-ws-wire";
-import { isLoopbackUrl, rewriteWebSocketDial } from "../../plugins/upstream-hooks";
+import { codexWsCreateFrameExceedsLimit, isCodexWsUpstreamResponse, type CodexWsPreOutputRefusalHold } from "./codex-ws-wire";
+import { hasUpstreamRewriters, isLoopbackUrl, rewriteWebSocketDial, upstreamRewriterEpoch } from "../../plugins/upstream-hooks";
+import { codexWsSseCooldownEvidence, selectCodexWsSseCooldown, type CodexWsSseCooldownCandidate } from "./codex-ws-sse-cooldown";
 import { outboundCredentials } from "../../lib/outbound-credential-registry";
 export { CODEX_WS_LIVENESS_PING_INTERVAL_MS, CODEX_WS_RESPONSE_PRELUDE_TIMEOUT_MS, MAX_CODEX_WS_FRAME_BYTES, MAX_CODEX_WS_QUEUE_BYTES,
   MAX_CODEX_WS_CREATE_FRAME_BYTES, CODEX_WS_CREATE_FRAME_LIMIT_BYTES, codexWsCreateFrameExceedsLimit,
@@ -176,6 +177,7 @@ export async function codexWsUpstreamFetch(
   caller?: string,
   recoverPhysicalSend?: (send: () => Promise<void>, estimatedInputTokens: number) => Promise<boolean>,
   providerName?: string,
+  cooldown?: CodexWsSseCooldownCandidate,
 ): Promise<Response> {
   const prepared = prepareCodexWsRequest(url, init);
   if (!prepared) return sseFallback(url, prepareCodexHttpInit(url, init));
@@ -227,61 +229,100 @@ export async function codexWsUpstreamFetch(
   // keys on WS + originator, so callers without the tag simply keep their own
   // provenance and scheduling.)
 
-  // A local refusal is not a failed upgrade and must never enter the SSE fallback path.
+  // Only compare equivalent physical routes. An extension may independently rewrite HTTP and
+  // WebSocket destinations or credentials; don't substitute transport under a rewriter.
+  const rewriteEpoch = cooldown ? upstreamRewriterEpoch() : undefined;
+  const preference = cooldown && prepared.canonical && !control && !hasUpstreamRewriters()
+    && prepared.independentCreate && codexWsHttpEgressMatches(url, proxy, explicitProxy)
+    ? selectCodexWsSseCooldown(cooldown, headers.authorization, headers["chatgpt-account-id"], proxy)
+    : undefined;
+  // An opted-in new send on SSE enters the existing HTTP guard/receipt path once.
+  if (preference?.transport === "sse") return sseFallback(url, init);
+  let response: Response | undefined;
+  let recovering = false;
+  const canLearn = () => !recovering && !signal?.aborted && rewriteEpoch === upstreamRewriterEpoch();
   try {
-    assertSendAdmission();
-    beforeDispatch?.(new Headers(headers));
-  } catch (error) {
-    return Promise.reject(error);
-  }
-  let session: CodexWsSession;
-  try {
-    // Steering keeps a private physical connection across successor responses; it
-    // must never enter the idle-socket pool or move to a different credential.
-    // Plugin rewrite runs per exchange, before the pool lookup. The dialled destination, its
-    // headers and its proxy are all part of the reuse identity, so a pooled socket is never
-    // reused for a different destination or with stale plugin headers.
-    const dial = planCodexWsDial(wsUrl, headers, proxy);
-    if (!dial || (explicitProxy && (dial.url !== wsUrl || dial.proxy !== explicitProxy))) return sseFallback(url, init);
-    // The final dial headers, after plugin rewrites, are what the WebSocket upstream receives; the
-    // per-turn headers planning drops from the upgrade still reach it inside the frame metadata.
-    outboundCredentials().remember(headers);
-    outboundCredentials().remember(dial.headers);
-    const identity = control ? null : codexWsReuseIdentity(url, dial.headers, frameText, dial.proxy, dial.url, caller, providerName);
-    const reuseAcrossTurns = identity !== null && codexWsReuseAcrossTurnsEnabled();
-    const pooled = identity
-      ? reuseAcrossTurns
-        ? await codexWsPool.acquireWaiting(identity, dial.url, dial.headers, dial.proxy, signal)
-        : codexWsPool.acquire(identity, dial.url, dial.headers, dial.proxy)
-      : null;
-    if (reuseAcrossTurns && signal?.aborted) {
-      return Promise.reject(signal.reason ?? new DOMException("The operation was aborted.", "AbortError"));
+    // A local refusal is not a failed upgrade and must never enter the SSE fallback path.
+    try {
+      assertSendAdmission();
+      beforeDispatch?.(new Headers(headers));
+    } catch (error) {
+      return Promise.reject(error);
     }
-    session = pooled ?? new CodexWsSession(dial.url, dial.headers, false, undefined, dial.proxy);
-    if (!session.busy && !session.reserve()) {
+    let session: CodexWsSession;
+    try {
+      // Steering keeps a private physical connection across successor responses; it
+      // must never enter the idle-socket pool or move to a different credential.
+      // Plugin rewrite runs per exchange, before the pool lookup. The dialled destination, its
+      // headers and its proxy are all part of the reuse identity, so a pooled socket is never
+      // reused for a different destination or with stale plugin headers.
+      const dial = planCodexWsDial(wsUrl, headers, proxy);
+      if (!dial || (explicitProxy && (dial.url !== wsUrl || dial.proxy !== explicitProxy))) return sseFallback(url, init);
+      // The final dial headers, after plugin rewrites, are what the WebSocket upstream receives; the
+      // per-turn headers planning drops from the upgrade still reach it inside the frame metadata.
+      outboundCredentials().remember(headers);
+      outboundCredentials().remember(dial.headers);
+      const identity = control ? null : codexWsReuseIdentity(url, dial.headers, frameText, dial.proxy, dial.url, caller, providerName);
+      const reuseAcrossTurns = identity !== null && codexWsReuseAcrossTurnsEnabled();
+      const pooled = identity
+        ? reuseAcrossTurns
+          ? await codexWsPool.acquireWaiting(identity, dial.url, dial.headers, dial.proxy, signal)
+          : codexWsPool.acquire(identity, dial.url, dial.headers, dial.proxy)
+        : null;
+      if (reuseAcrossTurns && signal?.aborted) {
+        return Promise.reject(signal.reason ?? new DOMException("The operation was aborted.", "AbortError"));
+      }
+      session = pooled ?? new CodexWsSession(dial.url, dial.headers, false, undefined, dial.proxy);
+      if (!session.busy && !session.reserve()) {
+        session.dispose();
+        return sseFallback(url, init);
+      }
+    } catch {
+      return sseFallback(url, init);
+    }
+    const incrementalPlan = incrementalEligible ? prepareIncrementalFrame(session, frameText, caller) : undefined;
+    const outboundPrepared = incrementalPlan ? { ...prepared, frameText: incrementalPlan.frameText } : prepared;
+    if (codexWsCreateFrameExceedsLimit(outboundPrepared.frameText)) {
       session.dispose();
       return sseFallback(url, init);
     }
-  } catch {
-    return sseFallback(url, init);
+    const exchange = codexWsExchange({
+      session, url, init, prepared: outboundPrepared, incrementalPlan, sseFallback, onQuota, beforeDispatch,
+      nativeControl: control,
+      // The exchange reports the frame that actually leaves: the delta for an incremental send,
+      // the full create for its cache-miss recovery (#8453 replay guard).
+      beforeContinuation, onPhysicalDispatch, onContinuationDispatch,
+      recoverPhysicalSend: recoverPhysicalSend && (send => {
+        recovering = true;
+        return recoverPhysicalSend(send, estimateTokens(frameText, prepared.model));
+      }),
+      preOutputRefusalHold,
+      onCommittedProbeSettled: preference?.probe ? completed => {
+        preference.finish(completed && canLearn() ? "response-event" : "neutral");
+      } : undefined,
+      bunVersion: typeof runtime === "string" ? runtime : runtime.version,
+      metadataContext: codexWsMetadataContext(init, prepared.model),
+    });
+    if (!preference) return exchange;
+    response = await exchange;
+    return response;
+  } finally {
+    if (preference?.transport === "ws") {
+      // A probe that opened an actual stream settles at its terminal event, not at 200 headers.
+      // Upgrade fallback, prelude failures, and local exits have no committed stream to await.
+      if (!preference.probe || !response || !isCodexWsUpstreamResponse(response)) {
+        const evidence = response && canLearn() ? codexWsSseCooldownEvidence(response) : "neutral";
+        preference.finish(preference.probe && evidence === "response-event" ? "neutral" : evidence);
+      }
+    }
   }
-  const incrementalPlan = incrementalEligible ? prepareIncrementalFrame(session, frameText, caller) : undefined;
-  const outboundPrepared = incrementalPlan ? { ...prepared, frameText: incrementalPlan.frameText } : prepared;
-  if (codexWsCreateFrameExceedsLimit(outboundPrepared.frameText)) {
-    session.dispose();
-    return sseFallback(url, init);
-  }
-  return codexWsExchange({
-    session, url, init, prepared: outboundPrepared, incrementalPlan, sseFallback, onQuota, beforeDispatch,
-    nativeControl: control,
-    // The exchange reports the frame that actually leaves: the delta for an incremental send,
-    // the full create for its cache-miss recovery (#8453 replay guard).
-    beforeContinuation, onPhysicalDispatch, onContinuationDispatch,
-    recoverPhysicalSend: recoverPhysicalSend && (send => recoverPhysicalSend(send, estimateTokens(frameText, prepared.model))),
-    preOutputRefusalHold,
-    bunVersion: typeof runtime === "string" ? runtime : runtime.version,
-    metadataContext: codexWsMetadataContext(init, prepared.model),
-  });
+}
+
+function codexWsHttpEgressMatches(url: string, wsProxy: string | undefined, explicitProxy: string | undefined): boolean {
+  if (explicitProxy) return !processNoProxyExempts(new URL(url));
+  const destination = new URL(url);
+  const httpProxy = processNoProxyExempts(destination) ? null : effectiveProxyFor(destination);
+  return (httpProxy ?? undefined) === wsProxy;
 }
 
 /** The binding the provider fetch attached to this send, and the requested model, for relayed metadata. */

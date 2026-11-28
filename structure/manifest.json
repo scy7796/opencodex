@@ -1679,6 +1679,7 @@
         "src/server/responses/history-slim.ts",
         "src/server/responses/codex-ws-incremental.ts",
         "src/server/responses/ws-upstream.ts",
+        "src/server/responses/codex-ws-sse-cooldown.ts",
         "src/server/responses/codex-ws-exchange.ts",
         "src/server/responses/codex-ws-pool.ts",
         "src/server/responses/codex-ws-session.ts",

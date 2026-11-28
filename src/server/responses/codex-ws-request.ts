@@ -19,6 +19,8 @@ export interface PreparedCodexWsRequest {
   /** Original HTTP body/framing/options with only the canonical routing hint re-derived. */
   httpInit: RequestInit;
   canonical: boolean;
+  /** A new full create can use either transport; continuation/control frames may not. */
+  independentCreate: boolean;
   /** The request's model id, when the body names one: a model the relayed metadata may report. */
   model?: string;
 }
@@ -68,6 +70,8 @@ export function prepareCodexWsRequest(url: string, init: RequestInit): PreparedC
   try {
     const parsed: unknown = JSON.parse(init.body);
     if (!isRecord(parsed)) return null;
+    const independentCreate = parsed.previous_response_id == null && !Object.hasOwn(parsed, "stream_id")
+      && !Object.hasOwn(parsed, "generate") && parsed.background !== true;
     const body = { ...parsed };
     const canonical = url === CODEX_RESPONSES_HTTP_URL;
     const httpHeaders = new Headers(init.headers);
@@ -90,7 +94,7 @@ export function prepareCodexWsRequest(url: string, init: RequestInit): PreparedC
         ? headers["openai-beta"]
         : `${headers["openai-beta"]}, ${WS_BETA}`
       : WS_BETA;
-    return { frameText, headers, httpInit, canonical, ...(typeof body.model === "string" ? { model: body.model } : {}) };
+    return { frameText, headers, httpInit, canonical, independentCreate, ...(typeof body.model === "string" ? { model: body.model } : {}) };
   } catch {
     return null;
   }

@@ -113,6 +113,20 @@ not an exactly-once image cache; its default is off. `tests/responses/upstream-h
 exercises current-turn retention, UTF-8 excerpts and destination/encoding gating.
 Socket continuation follows the [incremental contract](#incremental-websocket-continuation).
 
+## Later-turn WebSocket transport preference
+
+`src/server/responses/codex-ws-sse-cooldown.ts` keeps a bounded, monotonic, in-memory
+preference for the canonical account/caller/route/egress scope. The ingress snapshot
+precedes admission queueing. Only two separately submitted WS sends whose sockets
+died before any Responses event can arm a 30-second SSE preference, within a five-minute
+evidence window. An ordinary result at or beyond one evidence window after selection is
+ignored rather than re-creating expired evidence or resetting a fresh failure. Existing sent frames never get new replay authority. Use only the
+existing HTTP guard and physical-send receipt for an SSE selection. One independently
+submitted request may probe after expiry; its completed terminal frame, rather than
+HTTP header commit, is transport recovery. No preference applies when the provider
+explicitly disables upstream WS or for native control, continuation, retry, or
+rewritten/different outbound transport routes.
+
 ## Configuration
 
 `src/config/schema/config-schema.ts` declares the optional `upstreamHistorySlim` enum, which defaults to `off`; `codex` selects the explicitly
