@@ -1,3 +1,4 @@
+import { grokDefaultReasoningEffort } from "../grok/effort";
 import type { CursorEffortTable } from "../integrations/cursor-effort-table";
 
 /**
@@ -16,6 +17,29 @@ import type { CursorEffortTable } from "../integrations/cursor-effort-table";
  * LibreChat) that inspects flat properties rather than Cursor's nested `capabilities.*` shape.
  * A row that gains a nested capacity value must gain the top-level mirror in the same change.
  */
+
+// Grok Build discovers models through this endpoint, and its model picker only
+// enables /effort for entries that advertise the reasoning ladder in the Grok model
+// catalog shape (supports_reasoning_effort + reasoning_efforts[]). The Codex catalog
+// branch already carries the same ladders, so mirror them here — native rows
+// from the upstream snapshot, routed rows from the configured provider tiers. The
+// default uses the same canonical fallback as the Codex catalog resolver
+// (configured default, then medium, then high, then the first tier). Extra fields
+// are ignored by plain OpenAI clients.
+const grokEffortOption = (value: string, isDefault: boolean) => ({
+  value,
+  label: `${value[0].toUpperCase()}${value.slice(1)} Effort`,
+  ...(isDefault ? { default: true } : {}),
+});
+export function grokEffortFields(efforts: string[], configuredDefault?: string) {
+  const defaultEffort = grokDefaultReasoningEffort(efforts, configuredDefault);
+  if (defaultEffort === undefined) return {};
+  return {
+    supports_reasoning_effort: true,
+    reasoning_effort: defaultEffort,
+    reasoning_efforts: efforts.map(effort => grokEffortOption(effort, effort === defaultEffort)),
+  };
+}
 
 /**
  * Membership is load-bearing for Cursor: its wire selector picks the Anthropic Messages path only
@@ -110,6 +134,10 @@ export function predictCursorEffort(
 }
 
 export interface ModelCapabilityInput {
+  supportsReasoning?: boolean;
+  supportsThinkingToggle?: boolean;
+  supportsReasoningEffort?: boolean;
+  defaultThinkingEnabled?: boolean;
   reasoningEfforts?: readonly string[];
   contextWindow?: number;
   /**
@@ -133,7 +161,10 @@ export interface ModelCapabilityFields {
     input_modalities?: string[];
     supports_tool_use: true;
     supports_streaming: true;
-    supports_reasoning: boolean;
+    supports_reasoning?: boolean;
+    supports_thinking_toggle?: boolean;
+    supports_reasoning_effort?: boolean;
+    default_thinking_enabled?: boolean;
     supports_vision?: boolean;
     reasoning_effort?: string[];
   };
@@ -166,7 +197,15 @@ function positiveInt(value: unknown): number | undefined {
 }
 
 export function modelCapabilityFields(input: ModelCapabilityInput): ModelCapabilityFields {
-  const efforts = (input.reasoningEfforts ?? []).filter(effort => typeof effort === "string" && effort.length > 0);
+  const efforts = input.supportsReasoning === false || input.supportsReasoningEffort === false ? []
+    : (input.reasoningEfforts ?? []).filter(effort => typeof effort === "string" && effort.length > 0);
+  // Legacy discovery used an explicit empty ladder to withhold Cursor reasoning controls.
+  // Independent capability declarations replace that compatibility inference per axis.
+  const legacyEmptyLadder = input.reasoningEfforts?.length === 0
+    && input.supportsThinkingToggle === undefined && input.supportsReasoningEffort === undefined;
+  const supportsReasoning = input.supportsReasoning
+    ?? (input.supportsThinkingToggle === true || input.supportsReasoningEffort === true || efforts.length > 0
+      ? true : legacyEmptyLadder ? false : undefined);
   const contextLength = positiveInt(input.contextWindow);
   const longContextLength = positiveInt(input.longContextWindow);
   const maxOutputTokens = positiveInt(input.maxOutputTokens);
@@ -187,7 +226,10 @@ export function modelCapabilityFields(input: ModelCapabilityInput): ModelCapabil
       ...(modalities !== undefined && modalities.length > 0 ? { input_modalities: [...modalities] } : {}),
       supports_tool_use: true,
       supports_streaming: true,
-      supports_reasoning: efforts.length > 0,
+      ...(supportsReasoning !== undefined ? { supports_reasoning: supportsReasoning } : {}),
+      ...(input.supportsThinkingToggle !== undefined ? { supports_thinking_toggle: input.supportsThinkingToggle } : {}),
+      ...(input.supportsReasoningEffort !== undefined ? { supports_reasoning_effort: input.supportsReasoningEffort } : {}),
+      ...(input.defaultThinkingEnabled !== undefined ? { default_thinking_enabled: input.defaultThinkingEnabled } : {}),
       ...(supportsVision !== undefined ? { supports_vision: supportsVision } : {}),
       ...(efforts.length > 0 ? { reasoning_effort: [...efforts] } : {}),
     },

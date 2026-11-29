@@ -1,3 +1,6 @@
+import { CodexInstallationIdUnavailableError } from "../codex/installation-id";
+import { CodexAccountRouteUnavailableError, codexAccountFetch } from "../codex/account-egress-runtime";
+import { isolateCodexPoolClientMetadata, mergeCodexSelectedHeaders } from "../codex/forward-transport-headers";
 /**
  * /v1/alpha/search relay.
  *
@@ -32,6 +35,8 @@ import {
 import { formatCodexProviderForLog } from "../codex/routing";
 import { signalWithTimeout } from "../lib/abort";
 import { readBoundedResponseBytes } from "../lib/bounded-body";
+import { InvalidProviderEgressError } from "../lib/provider-egress";
+import { ExplicitProxyExemptedError } from "../lib/proxy-env";
 import { sidecarEnter } from "../lib/sidecar-tracker";
 import type { OcxConfig } from "../types";
 import {
@@ -159,6 +164,7 @@ export async function handleSearch(
       ? `${upstream.providerName}-${accountNamespace}`
       : formatCodexProviderForLog(upstream.providerName, codexLogAccountId(upstream.authContext), config);
   } catch (err) {
+    if (err instanceof CodexInstallationIdUnavailableError) return formatErrorResponse(503, "server_busy", err.message);
     if (err instanceof CodexAccountCooldownError) {
       return cooldownErrorResponse(err, Date.now(), accountNamespace);
     }
@@ -194,9 +200,9 @@ export async function handleSearch(
     }
   }
 
-  const headers: Record<string, string> = { "content-type": "application/json" };
-  if (upstream.provider.headers) Object.assign(headers, upstream.provider.headers);
-  for (const [name, value] of upstream.headers) headers[name] = value;
+  const headers = mergeCodexSelectedHeaders(
+    { "content-type": "application/json", ...upstream.provider.headers }, upstream.headers,
+  );
   const url = `${upstream.provider.baseUrl}/alpha/search`;
   const timeoutMs = config.search?.timeoutMs ?? SEARCH_UPSTREAM_TIMEOUT_MS;
   const linkedSignal = signalWithTimeout(timeoutMs, req.signal);
@@ -204,11 +210,17 @@ export async function handleSearch(
   let upstreamResponse: Response | undefined;
   try {
     upstream.beforeDispatch?.();
-    upstreamResponse = await fetch(url, {
+    const send = codexAccountFetch(codexLogAccountId(upstream.authContext), { config });
+    upstreamResponse = await send(url, {
       method: "POST",
       headers,
-      body: JSON.stringify(relayBody),
+      body: JSON.stringify(isolateCodexPoolClientMetadata(
+        relayBody, upstream.authContext.kind === "pool" ? upstream.authContext.chatgptAccountId : undefined,
+      )),
       signal: linkedSignal.signal,
+      // Hosted search may send no headers until it finishes. Keep a longer configured deadline
+      // from being cut short by the transport's idle timer. The linked signal owns total time.
+      ...(timeoutMs > SEARCH_UPSTREAM_TIMEOUT_MS ? { timeout: timeoutMs } : {}),
       // Credential-bearing: do not follow a cross-origin 3xx. Bun strips `Authorization`
       // across origins but forwards nonstandard headers such as `chatgpt-account-id`,
       // `session_id`, and `x-codex-turn-metadata` to the redirect target.
@@ -232,6 +244,14 @@ export async function handleSearch(
     if (contentType) relayHeaders["content-type"] = contentType;
     return new Response(observed.bytes, { status: upstreamResponse.status, headers: relayHeaders });
   } catch (err) {
+    if (err instanceof CodexAccountRouteUnavailableError || err instanceof InvalidProviderEgressError || err instanceof ExplicitProxyExemptedError) {
+      upstream.releaseProbeLease?.();
+      return formatErrorResponse(503, "server_busy", "The configured search network route is unavailable");
+    }
+    if (err instanceof CodexInstallationIdUnavailableError) {
+      upstream.releaseProbeLease?.();
+      return formatErrorResponse(503, "server_busy", err.message);
+    }
     if (req.signal.aborted) {
       return formatErrorResponse(499, "client_closed_request", "search request canceled by client");
     }
@@ -245,7 +265,9 @@ export async function handleSearch(
     return formatErrorResponse(
       502,
       "upstream_error",
-      `search relay failed: ${err instanceof Error ? err.message : String(err)}`,
+      upstream.authContext.kind === "pool"
+        ? "The search relay could not reach the upstream for the selected account"
+        : `search relay failed: ${err instanceof Error ? err.message : String(err)}`,
     );
   } finally {
     sidecarExit();

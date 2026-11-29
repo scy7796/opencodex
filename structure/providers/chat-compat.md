@@ -12,7 +12,7 @@ other providers whose models happen to share a name fragment.
 ## Chronological in-conversation instructions
 
 `src/adapters/openai-chat/messages.ts` keeps text-only timeline developer messages in their
-original slots on every Chat destination and model. A later reminder does not rewrite the
+original slots unless the [LM Studio instruction policy](lm-studio-chat.md) applies. A later reminder does not rewrite the
 leading system prompt or move ahead of earlier turns; pending tool results still precede
 deferred reminders. This behavior previously covered only OpenCode Go and
 `deepseek-v4.1-flash`. The base system prompt, vision conversion, native OpenAI developer
@@ -23,7 +23,7 @@ The role that slot carries is a separate decision, and the setting that makes it
 `foldDeveloperRoleToSystem` unset sends `system`, `true` sends `system`, and `false` sends
 `developer`. Unset means nothing has been recorded about the destination; `true` records an
 upstream that rejects the role; `false` records one that accepts it. The message keeps the slot it
-arrived in in every case — only the role changes, never the position. The unrecorded state is the
+arrived in unless the [LM Studio instruction policy](lm-studio-chat.md) applies. The unrecorded state is the
 folded one because a destination that rejects the role answers
 `400 role 'developer' is not allowed` and the turn never starts, a failure that lands outside this
 repository where no test can reach it. The role was previously decided by testing the base URL host
@@ -47,8 +47,9 @@ Shared parsing and streaming follow the [request-copy](../transports/byte-accoun
 
 ## Reasoning and tool-result compatibility
 
-For `api.mistral.ai`, `src/adapters/openai-chat/response-events.ts` preserves typed text/thinking arrays in both response paths and rejects unsupported blocks. Inline-tag parsing crosses adjacent text blocks but resets at typed reasoning. It adds no signature replay.
-Tests: `tests/adapters/openai/openai-chat-mistral-content.test.ts`; other hosts, byte budgets and configured replay rules keep their existing behavior.
+The [canonical Mistral wire policy](mistral-chat.md) also covers native Chat request fields and response strings. For `api.mistral.ai`, `src/adapters/openai-chat/response-events.ts` preserves typed text/thinking arrays in both response paths and rejects unsupported blocks. Inline-tag parsing crosses adjacent text blocks but resets at typed reasoning. It adds no signature replay.
+On that same host, `src/adapters/openai-chat/messages.ts` reconstructs historical thinking as native `content` chunks before assistant text, for every hosted model family. An explicit `preserveReasoningContentModels` list, including `[]`, still controls enrollment; the default preserves supplied thinking. The shared prompt projection counts that thinking. Replay can recover actual text from the existing scoped tool-call cache, but never invents placeholders or forwards generic IR signatures. Original chunk metadata and exact chunk boundaries are not retained by this text-only reconstruction. Native Chat passthrough and other destinations retain their existing behavior.
+Tests: `tests/adapters/openai/openai-chat-mistral-content.test.ts`; byte budgets retain their existing limits.
 
 ### Inline think-tag recovery
 
@@ -106,16 +107,15 @@ nonblank `id`/`name`/`namespace`, and fully representable nonempty text/image ou
 existing continuation conversation-boundary calculation. The metadata is structural,
 not authentication. Unknown/opaque/malformed parts reject the entire conversion;
 ordinary missing/empty tool call ids retain the existing translated-route 400 guard.
+On an expanded continuation, `src/responses/parser.ts` records where the new wire input starts
+in the parsed messages. This includes leading tool results. Developer guidance still follows
+those results and precedes the next conversational message.
 Passthrough and routed-compaction raw-body repairs emit it as a user turn (`externalTaskInputResponsesContent`,
 #6764); the direct native `/responses/compact` forward keeps its raw-body handling. The leaf imports no optional subsystem.
 Stateful developer-guidance injection reuses that validator for its raw insertion
 boundary, so parsed messages and stored raw history retain the same task/guidance order.
 
-Native OpenAI passthrough consults the existing configured capability ladder before forwarding
-`reasoning_effort`; an explicitly empty ladder removes that unsupported control while an unknown
-ladder remains unclassified. Both Chat builders then apply the same explicit provider declarations:
-gateway-object projection and tool-bearing model effort omission. An unset declaration preserves the
-native caller field exactly. Native passthrough also sanitizes routed reasoning history so `reasoning` input items do not send
+Native Chat passthrough and translated Chat share `src/adapters/openai-chat/reasoning-wire.ts` after provider resolution. Explicit reasoning/effort false declarations and empty strength ladders remove unsupported effort; toggle false removes the switch without declaring an unknown strength axis unsupported. A declared toggle wire serializes the independent thinking choice without treating enabled/disabled/adaptive discriminators as strengths. On a dual-control wire, an explicit `__omit__` effort alias removes the strength while the caller's effort still selects the thinking switch. Native `ultra` honors the `max` omission alias before ladder clamping, unless the declared ladder supports native `ultra` itself. Dual-control requests still pass through gateway-object projection and tool-bearing effort omission; a legacy toggle configuration gains a second serialized control only with explicit effort support; unknown declarations preserve legacy raw forwarding. Native passthrough also sanitizes routed reasoning history so `reasoning` input items do not send
 non-empty `content` arrays to upstream models that reject them. Chat Completions bridging repairs
 orphan `toolResult` messages by inserting a synthetic assistant `tool_call` before tool messages.
 It also repairs the opposite direction (260718): an assistant `tool_calls` round left dangling —
@@ -233,7 +233,11 @@ Calls emitted before the first matched output stay together as one assistant bat
 their outputs in call order; hook-injected messages that split the batch move after it without being
 dropped. This preserves #1292's single-call adjacency repair without splitting a same-turn parallel
 batch away from its preceding plaintext reasoning (#1477). Tolerant providers never enter this pass,
-and duplicate, missing, or backwards call/result pairs are left for the upstream to reject rather than guessed.
+and missing, reused-call-id, or backwards call/result pairs are left for the upstream to reject rather
+than guessed.
+
+Codex code mode may record a yield marker and later `notify()`/wait outputs for one `call_id`. `mergeRepeatedResponsesToolOutputs` joins these at the first output in arrival order only when exactly one call precedes all results; strings stay strings and mixed outputs become content parts.
+The Chat route folds repeats into the first tool reply, including synthetic orphan calls, only while that reply is the last emitted message and no barrier is deferred. An emitted media carrier ends that opportunity even for adjacent input results; later repeats retain text and media together in an identified user carrier, deferred until an open tool block closes. OpenGateway merges before adjacency projection to avoid tool-role errors.
 
 That pass is gated by `requiresAdjacentResponsesToolResults`, not by provider name. Kimi's Code Plan
 Responses endpoint enforces the same strict shape and rejects a hook-split pair with HTTP 400 (#4726),
@@ -268,39 +272,13 @@ converted. A retained previous-response ID does not override an explicit custom-
 > Decision record: [ADR-0052](../decisions/ADR-0052-reasoning-and-tool-result-compatibility.md)
 
 ## Declared hosted-tool denials
-The explicitly selected Codex Responses Lite ordinary unreferenced history projection follows [hosted-search continuation binding](../providers-and-adapters.md#hosted-search-continuation-binding): it changes historical cells, not hosted tool declarations or action capability.
-A gateway that speaks the Responses API does not necessarily accept everything OpenAI accepts.
-`unsupportedHostedTools` is how such a destination says so: it names the hosted tool declarations
-this provider rejects, and `stripUnsupportedHostedTools` in
-`src/adapters/openai-responses/tool-schema.ts` removes them from `tools`, from client-loaded
-`additional_tools`, and from `tool_choice` before the body is serialized.
 
-The capability is provider-declared rather than destination-matched, and that is the point. The
-original mechanism in `src/responses/hosted-tool-policy.ts` was a table of `(model, baseUrl)`
-predicates, so a narrower gateway could only be supported by shipping a proxy release naming its
-endpoint. The reported destination (#5002) accepted plain Responses requests and `function` tools
-but rejected hosted `web_search` with HTTP 400 `unsupported_request`, which meant a text-only
-prompt failed before the model answered, because Codex's hosted declaration travelled with it. A
-provider nobody has classified can now describe itself in config.
+Provider-declared hosted-tool denials for Responses destinations, unconditional
+(`unsupportedHostedTools`) and conditional on client tools
+(`unsupportedHostedToolsWithClientTools`), are described in
+[hosted-tool denials](hosted-tool-denials.md#declared-hosted-tool-denials).
 
-The declaration is additive to that table, not a replacement for it. The table is for destinations that reject a tool regardless of configuration, so an operator who never heard of the field stays protected;
-a declaration can only deny more, never re-enable a known-broken pairing. The table denies `web_search` and `web_search_preview` for `xiaomimimo.com` and its subdomains, including the public API and token-plan hosts (#5501), independent of model name. Matching uses the parsed URL hostname, so unrelated hosts with MiMo names in paths or queries are unaffected.
-OpenCode Go keeps hosted search: it refuses two OpenAI-private fields rather than the tool, and `src/adapters/xai-web-search.ts` normalizes those fields for every Grok model there.
-
-Two properties are deliberate. Spelling variants of one capability are aliased, so declaring
-`web_search` also denies `web_search_preview` — the rest of the proxy already folds that pair into
-a single tool, and honouring only the spelling the operator happened to write would reproduce the
-original 400 while the config claimed to have prevented it. And the value is validated against a
-closed vocabulary in `src/config/schema/leaf-validators.ts` and `src/server/auth-cors.ts`, because
-the provider schema ends in `.passthrough()`: an unvalidated misspelling would be persisted and
-then match no tool, leaving the operator with the upstream rejection this field exists to prevent
-and nothing explaining why. That is the `codexToolMode` lesson from #2106.
-
-This capability is independent of `supportsResponsesCustomTools`, which denies native `custom`
-tools and `custom_tool_call` items. A gateway that rejects both sets both; neither implies the
-other.
-
-When that capability is explicitly false, `src/responses/custom-tool-compat.ts` also lowers valid
+When `supportsResponsesCustomTools` is explicitly false, `src/responses/custom-tool-compat.ts` also lowers valid
 historical custom-call/result pairs absent from the live catalog, without adding their names to
 current declaration or restoration sets. Malformed or duplicate call identities and collisions
 with live function names fail closed. Unmapped custom outputs request full replay; residual native
@@ -325,27 +303,23 @@ the request body is byte-for-byte unchanged in this area and OpenRouter retains 
 
 Some Chat gateways expose one model-produced call twice: as a complete
 `<tool_call><function=…>…</function></tool_call>` content block and as a structured `tool_calls`
-entry. `src/adapters/openai-chat/serialized-tool-call-content.ts` recognizes bare blocks at the
-start of a line outside Markdown fences; inline, quoted and indented examples remain unchanged.
-It holds a possible serialized block, resumes ordinary text delivery when the header cannot match,
-and removes the block only when its function name and
+entry. `src/adapters/openai-chat/serialized-tool-call-content.ts` recognizes bare line-start blocks outside Markdown.
+Its scanner `src/adapters/openai-chat/serialized-tool-call-markup.ts` also recognizes `<tool_call_deadbeef>` after ordinary prose, requiring identical closing IDs (1–64 hex characters); code, quotes and indentation stay literal. Identified-wrapper recognition alone never dispatches a call.
+Structured-call reconciliation holds a possible serialized block, resumes ordinary text delivery when the header cannot match, and removes the block only when its function name and
 freeform body match a structured call's parsed `input` or exact raw arguments from a declared
 freeform/custom tool in the same response. Valid JSON primitives, arrays, and objects can be raw
-freeform input too; the declared tool name and namespace determine whether the bridge would
-unwrap an alternate field, and JSON text that changes on dispatch is not treated as executed input.
-Malformed JSON on an ordinary function is not raw input.
+freeform input too; the declared tool name and namespace fit whether the bridge unwraps an alternate field.
 A block may close a freeform body with a stray `</parameter>` and may omit `</function>`, and one
 newline after the function header is template layout, so MiMo's echoes of those shapes match too
-(#5724). Blocks are read by delimiter scan in linear time: the first `</tool_call>` preceded by
-`</function>` closes the block, and only when none appears before the next block header at the start
-of a line does the first `</tool_call>` close it, so a body can still carry literal tool-call tags.
-If the gateway also prefixes the structured call's JSON
-arguments with the same freeform body, the adapter keeps the JSON suffix only when the block body,
+(#5724). A forward-only next-line-header cursor keeps adjacent-block scanning linear; closing tags must match the opener’s exact ID (`</tool_call>` for bare blocks).
+Before the next line-start header, the first matching close preceded by `</function>` wins; otherwise the first matching close before that header is the unclosed fallback.
+If no matching close precedes that header, scanning continues beyond it but accepts only a matching close preceded by `</function>`. Bodies can still carry literal tags.
+If the gateway also prefixes the structured call's JSON arguments with the same freeform body, the adapter keeps the JSON suffix only when the block body,
 prefix, and wrapper's `input` value all agree. Mismatched markup and arguments remain byte-exact.
 MiMo V2 Chat IDs of `mimo-v2` or `mimo-v2.*` can send `{}` for a freeform call and put
-its input in one bare block; hyphenated IDs (`mimo-v2-pro`, `mimo-v2-omni`) are excluded. With no other text, one call and an exact wire-tool match, the adapter restores `input` and removes the block.
+its input in one bare or identified block; hyphenated IDs (`mimo-v2-pro`, `mimo-v2-omni`) are excluded. With no other text, one call and an exact wire-tool match, the adapter restores `input` and removes the block.
 Prose, fences, ordinary functions, multiple calls/blocks, and nonempty arguments remain inert. A malformed `<parameter=` opener is stripped only at that block's start; streaming recovery stops after earlier answer text is released.
-Two immediately adjacent identical bare blocks, with optional trailing whitespace after the pair,
+Two immediately adjacent identical blocks (bare or identified), with optional trailing whitespace,
 are suppressed only when exactly one structured call matches their function name and carries their
 body as `input` or exact raw arguments, or when one doubled `input` can be reduced to that body.
 Reducing a doubled `input` requires an arguments object with no keys besides `input`; extra keys
@@ -358,10 +332,12 @@ drain all held text, including matching serialized blocks, because pending tools
 The held bytes use the shared translator budget. The streaming hold is bounded (`ingestStreaming`): once a closed block is followed by more than 8 KiB of prose with no block open after it, or held text plus queued events would pass 4 MiB, everything held is released in order with nothing suppressed, so an unmatched block no longer delays the rest of the answer to the end of the turn. A duplicate is the tail of the content, so its reconciliation is unaffected; past either bound the stream prefers delivery (the pre-#5548 raw markup) over suppression. Buffered responses keep the unbounded `ingest` because their structured calls are already known (`tests/adapters/openai/openai-chat-serialized-tool-call-hold-bound.test.ts`). For a model opted into inline `<think>` splitting,
 reconciliation sees only the answer text the splitter emits. A reasoning event that arrives while
 a block candidate is held waits behind it and is released in its original position, so event order
-never changes and a duplicate is not exposed early; line and fence context carry across the
-answer text on both sides of a think section. Streaming and buffered responses use the same
+never changes and a duplicate is not exposed early. Complete control bodies stay Markdown-opaque on every provider, including bounded release;
+line, fence and inline-code state carry across answer text and think sections. Streaming and buffered responses use the same
 matching and repair rules; regression coverage enters through `/v1/responses` in
 `tests/responses/responses-chat-tool-call-content.test.ts`.
+
+Standalone bare-call recovery follows [the separate MiMo policy](mimo-bare-calls.md); traversal stops at the 129th candidate header and disables the entire recovery batch.
 
 > Decision record: [ADR-5548](../decisions/ADR-5548-serialized-tool-call-content.md)
 > Decision record: [ADR-5724](../decisions/ADR-5724-serialized-tool-call-content.md)
@@ -401,11 +377,12 @@ ledger: `devlog/_fin/260709_parallel_tool_calls/`.
 
 ## Volcengine Ark assistant continuation shapes
 
-The `openai-chat` adapter keeps Volcengine's pay-as-you-go Chat endpoint and Coding Plan endpoint
-on separate empty-assistant contracts. The pay-as-you-go `/api/v3` route retains the structured
-`[{ "type": "text", "text": "" }]` placeholder inferred for #796, while `/api/coding/v3` uses the
-ordinary empty string accepted by its live tool-call continuation contract (#1571). Matching only
-the shared Ark hostname is too broad because the two endpoint families reject opposite shapes.
+The `openai-chat` adapter uses `""` for Kimi K3.1 Pro (`kimi-k3-1-pro`, including dated versions)
+on Ark's pay-as-you-go `/api/v3` route: tool continuations reject the legacy empty-text array.
+This covers ordinary, reasoning-only and synthesized orphan assistant turns. Other pay-as-you-go
+Ark models retain the `[{ "type": "text", "text": "" }]` placeholder inferred for #796.
+Coding Plan's `/api/coding/v3` uses the empty string accepted by its live continuation contract
+(#1571); matching only the shared Ark hostname cannot identify the continuation format.
 
 > Decision record: [ADR-0063](../decisions/ADR-0063-volcengine-ark-assistant-continuation-shapes.md)
 
@@ -466,8 +443,7 @@ measurement rather than allocating a serialized copy just to measure it.
 
 > Decision record: [ADR-0067](../decisions/ADR-0067-reasoning-display-parity-hidethinkingsummary.md)
 
-`hideThinkingSummary` is set for explicit summary "none", or omitted summary without a validated
-active effort. Accepted minimal/low/medium/high/xhigh/max (including ultra normalized to max)
+For Responses delivery, `hideThinkingSummary` is set for explicit summary "none", or omitted summary without active thinking. An explicit `thinkingEnabled` boolean determines activity before effort is considered; otherwise accepted minimal/low/medium/high/xhigh/max (including ultra normalized to max)
 allow raw visibility when summary is omitted; none and invalid efforts do not. Explicit "auto"
 still permits raw visibility independently of effort. This flag is
 honored by BOTH reasoning paths: anthropic `thinking_delta` AND raw `reasoning_raw_delta`
@@ -478,16 +454,27 @@ Codex app, so tool cells group like native models — while the text still round
 `content[reasoning_text]` shape: raw deltas stream as `response.reasoning_text.delta` and the final
 item carries `content: [{type: "reasoning_text", text}]`, so Codex applies its own display policy —
 the desktop thinking band shows the "Thinking…" placeholder, and raw text appears only when
-`show_raw_agent_reasoning` is enabled. Routing raw CoT through the summary channel instead (the
+`show_raw_agent_reasoning` is enabled. Routing raw CoT through the summary channel by default (the
 #45 display intent, intentionally reverted 260911) put unsummarized thinking in the desktop band,
 which only fits native OpenAI providers that author real summaries. Diagnosis and codex-rs
 grouping evidence: `devlog/_fin/260709_native_response_pattern/`.
-Provider policy `hideRawReasoning` hides only this raw channel (summaries keep streaming); it controls
-display, not confidentiality ([Responses wire shapes](../transports/responses-wire-shapes.md)).
+Provider policy `hideRawReasoning` hides only this raw channel (summaries keep streaming); it controls display, not confidentiality ([Responses wire shapes](../transports/responses-wire-shapes.md)).
+An explicit provider `rawReasoningAsSummary: true` opts a final `openai-chat` route with Responses inbound into verbatim raw text on the summary channel, including when summary is omitted. Both bridge paths mark the display copy in the `ocxr1` replay envelope and retain the exact raw text for Chat tool continuation. On native Responses replay, the sanitizer restores that copy to the raw content channel and applies the destination's plaintext replay policy. Provider-authored summaries retain their own channel. `hideRawReasoning` and wire `summary: "none"` win for client display. `tests/responses/responses-chat-raw-summary.test.ts` covers display, fallback reset, native replay policy and Chat tool replay.
 
-For models requiring a reasoning placeholder, a preserved thinking-only assistant receives it even
-without tools, keeping strict DeepSeek continuations valid (#5421). Chat replay policy in
-`src/adapters/openai-chat/reasoning-replay.ts` honors explicit lists and otherwise recognizes DeepSeek Flash/Pro tokens across versions and gateways; [native continuation](../data-planes/inbound-compat.md#native-chat-thinking-continuation) shares this policy and fills configured placeholders on plain assistant history when DeepSeek tools require them.
+Chat ingress carries `chatRawReasoningVisible` separately from parsed options: raw reasoning already
+produced upstream reaches `delta.reasoning_content` or buffered `message.reasoning_content` by default.
+The existing explicit summary-over-`include_reasoning` precedence resolves display none first;
+then an explicit thinking/enabled boolean wins over effort, and effort none hides raw text.
+Provider `hideRawReasoning` still wins. Both bridge and direct encoders apply this only to the raw
+channel; `thinking_delta` keeps its existing summary policy. No default reasoning field is injected
+into the upstream body, and Responses and Messages ingress retain their existing behavior.
+`src/server/responses/sidecar-execution.ts` forwards the same delivery-only flag through
+`WebSearchLoopDeps` and `ImageBridgeDeps` to `src/web-search/loop.ts` and `src/images/loop.ts`.
+These sidecar bridges use internal Responses SSE even with direct encoders enabled; Chat folds
+that stream for buffered callers. Parsed generation options and upstream bytes remain unchanged.
+`tests/responses/chat-raw-reasoning-delivery.test.ts` pins delivery and unchanged upstream bytes.
+
+For models requiring a reasoning placeholder, a preserved thinking-only assistant receives it even without tools, keeping strict DeepSeek continuations valid (#5421). Chat replay policy in `src/adapters/openai-chat/reasoning-replay.ts` honors explicit lists and otherwise recognizes thinking model families (`isThinkingModelFamily`): DeepSeek Flash/Pro (`isDeepSeekThinkingModel`) across versions and gateways, and Reflection/Stealth families (`isReflectionThinkingModel`: `/(?:^|\/)(?:reflection|stealth)(?:$|[-_:/.])/i`). Default replay policy sets `preserve: true` for all thinking model families; operators may override preservation via `provider.preserveReasoningContentModels` or placeholder synthesis via `provider.requiresReasoningPlaceholderModels`. While DeepSeek models scope reasoning replay to tool-enabled turns (`hasTools: true`), Reflection and Stealth families require reasoning replay across all prior assistant turns even when no tools are present (`hasTools: false`), synthesizing whitespace placeholder `[" "]` when `placeholder: true` and cached reasoning is absent. In `src/adapters/openai-chat/messages.ts`, `messagesToChatFormat` checks `isReflectionThinkingModel` to synthesize thinking placeholders when `wireSerializesThinking` is true. Upstream reasoning capture in `src/server/chat-native-reasoning.ts` extracts thinking from both `reasoning_content` and `reasoning` in SSE stream deltas and non-streaming choices. In `src/adapters/openai-chat/passthrough.ts`, `baseBytes` is measured unconditionally against `maxSerializedBytes - replayPlan.serializedBytes` via `jsonUtf8Bytes(transformedBody(), ...)` for both unchanged bodies and changed replays; exceeding budget raises `TranslatorBudgetExceededError("request_copies", maxSerializedBytes)` (HTTP 413), guaranteeing non-replay requests also enforce `maxSerializedBytes` and reserve transient budget. [Native continuation](../data-planes/inbound-compat.md#native-chat-thinking-continuation) shares this replay and byte-accounting policy. Model-contract evidence and compatibility policy: Verification date: 2026-10-25. The Reflection/Stealth family default is a defensive compatibility fallback policy based on observed vendor behavior: live testing against Vercel AI Gateway (`reflection-beam`, 2026-10-23) observed rejection of tool-free multi-turn requests with HTTP 400 (`Missing required parameter: 'messages[12].reasoning_content'`). Because this destination-specific observation is not a vendor guarantee across all possible stealth or reflection hosts, OpenCodex applies this heuristic as a fallback policy while providing explicit operator overrides via `preserveReasoningContentModels` and `requiresReasoningPlaceholderModels`. Continuous CI verification exercises hermetic local fixtures in `tests/responses/chat-native-reasoning-scope.test.ts` (pinning multi-turn non-tool replay, `reasoning` delta capture, and passthrough size checks) without live network requests.
 
 The process-local raw-reasoning fallback is fail-closed unless a request has an explicit client
 thread plus an exact provider destination, wire adapter, final model, and physical credential
@@ -514,87 +501,76 @@ explicitly, and image-bearing legacy results remain unsupported rather than losi
 
 ## Chat streamed tool-call identity
 
-`src/adapters/openai-chat.ts` retains a call's first observed non-negative safe integer
-index as an alias when the call started by ID. Every present, non-null index must
-be a number in that range: strings (including numeric and empty strings), booleans,
-objects, arrays, negative numbers, fractions and unsafe integers terminate the stream
-before any key, alias, ID or last-call matching. `Number.MAX_SAFE_INTEGER` is accepted;
-larger integers are rejected because distinct wire literals can parse to the same number.
-The invalid-index error releases all pending call reservations without emitting
-those calls or a successful completion; invalid indexes are never treated as absent.
-Only missing and null indexes are absent-index placeholders. Repeated ID, name and
-argument string-field tolerance retains its existing rules.
+`src/adapters/openai-chat.ts` retains a call's first observed non-negative safe integer index as an
+alias when the call started by ID. Every present, non-null index must be a number in that range:
+strings (including numeric and empty strings), booleans, objects, arrays, negative numbers, fractions,
+and unsafe integers terminate the stream before any key, alias, ID or last-call matching.
+`Number.MAX_SAFE_INTEGER` is accepted; larger integers are rejected because distinct wire literals can parse
+to the same number. The invalid-index error releases all pending call reservations without emitting
+those calls or a successful completion; invalid indexes are never treated as absent. Only missing and
+null indexes are absent-index placeholders. Repeated ID, name and argument string-field tolerance retains
+its existing rules.
 
-For valid indexes, lookup preserves direct-key precedence, then index alias, then
-ID fallback. The initial key continues to own all translator budget reservations
-and release; learning an alias creates no additional owner. Unassociated index-only
-fragments are not guessed onto pending ID-only calls.
-`tests/adapters/openai/openai-chat-parallel-stream.test.ts` covers late aliases,
-parallel/colliding identities, distinct unsafe raw JSON index literals, the maximum
-safe-integer boundary, invalid index types, missing/null continuations and UTF-8
-byte-limit boundaries.
+For valid indexes, lookup preserves direct-key precedence, then index alias, then ID fallback. The
+initial key continues to own all translator budget reservations and release; learning an alias creates
+no additional owner. Unassociated index-only fragments are not guessed onto pending ID-only calls.
+`tests/adapters/openai/openai-chat-parallel-stream.test.ts` covers late aliases, parallel/colliding
+identities, distinct unsafe raw JSON index literals, the maximum safe-integer boundary, invalid index
+types, missing/null continuations and UTF-8 byte-limit boundaries.
 
 Canonical Spark Lite metadata follows the final serialized model and surviving nonempty Lite tool catalog; see [Responses transport](../transports/responses.md).
 
 Translated Chat request construction uses the [inline-image budget](../transports/streaming-health.md#translated-chat-inline-image-budget); the shared normalizer counts retained bytes even when a wire-specific drop callback keeps the image attached, rejects inputs above the safe decoded-pixel ceiling, caps native decode work process-wide, and stops queued work when the request is cancelled.
 ## Anthropic parallel tool use
 
-`options.parallelToolCalls === false` maps onto Anthropic's nested
-`tool_choice.disable_parallel_tool_use`. Because the flag lives inside
-`tool_choice`, a request that carries only the parallel intent and no explicit
-choice gets a synthesized `{type:"auto"}` so the flag has somewhere to live;
-`required` maps to `{type:"any"}` and a named choice to `{type:"tool"}`, and both
-accept it. `{type:"none"}` does not receive the flag because tool use is already off,
-and a request with no tools on the wire emits no `tool_choice` at all. An unset or
-true `parallelToolCalls` is byte-identical to previous behavior.
+`options.parallelToolCalls === false` maps onto Anthropic's nested `tool_choice.disable_parallel_tool_use`.
+Because the flag lives inside `tool_choice`, a request that carries only the parallel intent and no
+explicit choice gets a synthesized `{type:"auto"}` so the flag has somewhere to live; `required` maps
+to `{type:"any"}` and a named choice to `{type:"tool"}`, and both accept it. `{type:"none"}` does not
+receive the flag because tool use is already off, and a request with no tools on the wire emits no
+`tool_choice` at all. An unset or true `parallelToolCalls` is byte-identical to previous behavior.
 
-The flag constrains the model's output, not execution ordering. Sequential tool use
-is enforced by the caller's own loop returning each `tool_result` before issuing the
-next request; this mapping does not provide that.
+The flag constrains the model's output, not execution ordering. Sequential tool use is enforced by
+the caller's own loop returning each `tool_result` before issuing the next request; this mapping does not provide that.
 
-Claude Opus 5.5, Fable 5.1 and Sonnet 5.5 are upstream exceptions to the forced-choice mapping: Anthropic rejects
-`tool_choice: {type:"any"}` and `{type:"tool",name:...}` for that model, with or without
-adaptive thinking, for all three. The adapter sends `{type:"auto"}` for those choices so the
-request succeeds, but the caller's forced-tool guarantee cannot be preserved; the prompt
-must provide any required tool-use instruction. Other Claude model families retain the
-normal forced-choice mapping: Haiku 5.5 retains `any`/named tools, uses adaptive thinking for low..max, and reasoning none sends `disabled` without effort. Its non-default sampling fields are dropped on every path.
+Claude Opus 5.5, Fable 5.1 and Sonnet 5.5 are upstream exceptions to the forced-choice mapping: Anthropic
+rejects `tool_choice: {type:"any"}` and `{type:"tool",name:...}` for that model, with or without adaptive
+thinking, for all three. The adapter sends `{type:"auto"}` for those choices so the request succeeds,
+but the caller's forced-tool guarantee cannot be preserved; the prompt must provide any required tool-use
+instruction. Other Claude model families retain the normal forced-choice mapping: Haiku 5.5 retains
+`any`/named tools, uses adaptive thinking for low..max, and reasoning none sends `disabled` without effort.
+Its non-default sampling fields are dropped on every path.
 ## Unmapped modalities are recorded, not dropped
 
-The translated Chat route has no video mapping — this adapter does not implement one.
-Both serialization branches emit a bounded marker for a video part: the image-bearing
-branch previously produced `{type:"text", text: undefined}`, a malformed part, and the
-text-only branch joined it to `""` so a video-only or text-plus-video message was
-dropped entirely. The marker names opencodex's own missing mapping; it does not assert
-anything about the provider's or model's capability, which the proxy has not
-established. Native Chat passthrough and Google inline video are separate routes and
-are unaffected.
+The translated Chat route has no video mapping — this adapter does not implement one. Both serialization
+branches emit a bounded marker for a video part: the image-bearing branch previously produced `{type:"text", text: undefined}`,
+a malformed part, and the text-only branch joined it to `""` so a video-only or text-plus-video message
+was dropped entirely. The marker names opencodex's own missing mapping; it does not assert anything about
+the provider's or model's capability, which the proxy has not established. Native Chat passthrough and
+Google inline video are separate routes and are unaffected.
 
-`input_audio` parts are recognized in the shared Responses parser and recorded as a
-presence marker in the translated IR. This is **presence only and not audio support**:
-the IR has no audio carrier and no adapter consumes one. The parser stays non-throwing
-because the native Responses passthrough also runs through `parseRequest` before the
-adapter forwards `_rawBody`, so refusing there would regress raw passthrough.
+`input_audio` parts with an inline WAV/MP3 data URL, or raw base64 with an explicit `wav`/`mp3` format,
+are supported on the translated Chat wire. The shared parser preserves the bytes as an `OcxAudioContent` part;
+the Chat serializer emits `input_audio` for user content and promotes tool-result audio into a follow-up
+user message because `role:"tool"` content is text-only. The parser stays non-throwing for native Responses
+passthrough; native Responses and native Chat retain their existing wire behavior. Remote audio, unsupported
+formats, the top-level `audio` spelling, developer audio, and system or assistant audio are refused. The final
+adapter checks the original input under the [untranslated-media contract](../adapters/registry.md#untranslated-input-media);
+translated adapters refuse unsupported inputs while native Responses retains the original body. The opposite
+Chat-to-Responses projection still rejects audio/file parts, except user-content inline documents. No audio
+transport or URL fetch is added, and no client filename, payload, URL or metadata enters errors. Admission
+charges supported audio by decoded size at the conservative 256-bytes-per-token proxy, not an upstream token formula.
 
-The final registered adapter also checks the original input under the
-[untranslated-media contract](../adapters/registry.md#untranslated-input-media). Audio/file
-attachments cannot succeed merely because the normalized representation retained a text
-marker: translated adapters refuse them, while native Responses retains the original body.
-Chat conversion rejects recognized audio/file parts before projection, except a user-content
-file part whose inline base64 bytes now have a lossless carrier; the native Chat wire is
-unchanged. No audio transport and no automatic URL fetch is added, and no client filename,
-payload, URL or metadata is included in the new error messages.
-
-The shared coding-agent projection in `src/adapters/coding-agent/` (CodeBuddy, Qoder) carries supported tool-result image references as
-real image blocks. Current tool-result prose marks supported images as `[image attached below]` and unsupported references as `[image omitted: unsupported reference]`; historical tool-result prose retains `[image]` while supported references are also emitted as image blocks. In multi-turn projection, image blocks follow conversation order — history before current. Vendor tool execution stays disabled on both
-adapters. CodeBuddy refuses an unquoted, line-oriented full-width-bar DSML `calls`
-container followed by a named bare or namespaced invoke control line in either output channel; it
-preserves preceding answer text, never promotes vendor prose into execution authority,
-and leaves discussed or quoted literals and code examples untouched. Qoder Global accepts image input through the Qoder CLI. OpenCodex forwards supported image inputs that reach the Global adapter in `src/adapters/qoder/` through the shared coding-agent projection without maintaining a per-model vision capability allowlist there. Image compatibility and any model-specific preprocessing or routing are handled by Qoder. OpenCodex does not use the static discovery fallback roster to classify per-model vision capability. Qoder CN keeps its sidecar classification and rejects residual raw-image requests that reach the adapter. OpenCodex serializes image blocks in conversation order, with history before the current turn. Because Qoder runs with `--no-session-persistence`, prior images are re-projected on later turns; in observed multi-turn image conversations, replayed images can become unreliably associated or effectively ordered relative to the historical text they originally accompanied, a known limitation of the current stateless Qoder projection path.
+The shared coding-agent projection in `src/adapters/coding-agent/` carries supported tool-result images as real image blocks in conversation order, history before current. Current tool-result prose retains `[image attached below]` and `[image omitted: unsupported reference]`. Qoder alone opts into omission markers for single-user input and historical user/tool-result prose through `src/adapters/qoder/image-input.ts`; CodeBuddy retains its previous bytes (historical `[image]` and single-user unsupported-reference omission), and Claude keeps its stable replay builder. Vendor tool execution stays disabled.
+CodeBuddy refuses an unquoted, line-oriented full-width-bar `calls` container followed on the next line by a named bare or namespaced invoke control line in either output channel, in either observed grammar: DSML (`<｜｜DSML｜｜ calls>` / `<｜｜DSML｜｜ invoke name="…">`) or DeepSeek's native markup (`<｜tool▁calls｜>` / `<｜tool▁invoke name="…">`, #8447). It preserves preceding answer text, never promotes vendor prose into execution authority, and leaves inline, quoted, indented or fenced literals untouched (only column-zero markers outside a fence match, even when prose introduces them); a fenced example ends only at a CommonMark closing fence (indented at most three spaces, same character, at least the opener's length, nothing but trailing whitespace). Qoder Global continues forwarding supported images without a per-model vision allowlist. CN retains its sidecar classification. Its raw-image route admits only one canonical base64 PNG of at most 1 MiB decoded in one non-developer user message, on `DeepSeek-Flash` or `Qwen3.8-Flash`; developer images, URL references, other media types/models, multiple images, tool-result images and image-bearing multi-turn replay return a fixed non-retryable 400 `unsupported_input_modality` before CLI discovery/spawn. Before CLI discovery, admission bounds encoded length, validates base64 length/padding and round-trip decoding, then checks the PNG signature and basic IHDR fields (13-byte first chunk, positive dimensions no larger than 8192 per edge or 16 million pixels, legal depth/colour pair, compression/filter/interlace). It does not decompress pixels or validate all chunks/CRCs. Invalid or oversized images receive the same fixed error event; text-only CN turns remain unrestricted by this gate.
+Issue #7516 reports live verification on Windows 11 x64 with `qoderclicn 1.1.70` for those two models and a single PNG, through both `--attachment` and inline `--input-format stream-json --output-format stream-json` stdin. OpenCodex uses only stdin; attachment flags are not added. The 1 MiB decoded ceiling is local resource policy, not a vendor maximum: the reported 96×96 PNG has a 36 KiB RGBA raster; larger upstream inputs remain unverified. This is reported evidence, not a fresh live test or a guarantee for other CLI versions; operators must use the verified version (no runtime version probe is added). Injected CLI tests prove serialization, omission markers, refusals and cancellation, not upstream image understanding. Global still replays historical images with `--no-session-persistence`, whose text/image association remains unverified across turns. The scaffold/replay output guards ([ADR-7517](../clients/qoder.md#qoder-assistant-text-replay-guard)) and selector ownership ([ADR-7512](../clients/qoder.md#qoder-settings-ownership)) remain independent.
 
 Canonical Responses identity sanitation and narrowly scoped pre-output combo recovery follow [request-local target compatibility](../runtime.md#request-local-target-compatibility); other adapter contracts remain unchanged.
-
 Upstream API-key usage follows the [physical-attempt account attribution contract](../dashboard-and-usage.md#upstream-key-account-attribution), independently of subscription quota observations.
-
 Unicode pattern normalization uses [copy-on-write traversal](../transports/byte-accounting.md#unicode-pattern-normalization) while preserving the existing schema and wire semantics.
 
-DeepSeek Artifact compatibility: `src/adapters/openai-chat/tool-schema.ts` omits schema `pattern` and `anyOf` constraints and strict mode for unnamespaced `Artifact` tools on `api.deepseek.com`. Surrounding properties and required fields remain; union-only nodes become unconstrained, so tool execution must validate inputs. Property names, literal defaults/examples, and caller schemas are preserved; other tools and hosts retain existing normalization. `tests/providers/deepseek-artifact-tool-schema.test.ts` checks the serialized request.
+DeepSeek Artifact compatibility: `src/adapters/openai-chat/tool-schema.ts` omits schema `pattern` and `anyOf` constraints and strict mode for unnamespaced `Artifact` tools on `api.deepseek.com`. Surrounding properties and required fields remain; union-only nodes become unconstrained, so tool execution must validate inputs. Property names, literal defaults/examples, and caller schemas are preserved; other tools and hosts retain existing normalization. `tests/providers/deepseek-artifact-tool-schema.test.ts` checks the serialized request. Negotiated early tool delivery follows [completed tool blocks](completed-tool-blocks.md).
+
+Claude Chat gateway tool schemas: `src/adapters/openai-chat/tool-schema.ts` flattens root `oneOf`/`anyOf`/`allOf` for upstream model ids whose final slash-separated segment starts with `claude-` (case-insensitive); `_wireModelOverride` takes precedence over the request model id. Other models on the same gateway retain their existing behavior.
+The Claude-only pass preserves nested schemas and literal data after shared Chat normalization. It merges branch properties, retains root required fields and promotes branch required fields only for `allOf`. This is lossy: branch constraints disappear and later definitions of the same property win; tool execution must validate arguments. Local root-branch ref chains use own-property JSON Pointer lookup with a per-schema shared 64-reference budget; unresolved/cyclic/external/over-budget refs or referenced compositions preserve the original root composition for upstream validation. Inline nested composition edges are scanned iteratively with a per-schema 256-entry budget and cycle guard; unread properties/refs or exhausted inspection preserve the original root, while constraint-only nesting still flattens. Property schemas/literals are not scanned. Nested refs stay intact. Existing Zen/Azure sanitization retains priority.
+`tests/providers/claude-chat-gateway-tool-schema.test.ts` covers root composition, required fields, wire overrides, non-Claude exclusion, nested/literal preservation and caller-schema immutability.

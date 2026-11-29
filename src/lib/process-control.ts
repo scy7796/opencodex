@@ -2,7 +2,9 @@ import { execFileSync } from "node:child_process";
 import { isIP } from "node:net";
 import { loadConfig } from "../config";
 import { readRuntimePort } from "../config/process-state";
+import { directLocalHttpFetch } from "../server/direct-local-http";
 import { configuredAdminToken } from "./admin-secrets";
+import { PROXY_STOP_EXIT_GRACE_MS } from "./shutdown-budget";
 
 export function isProcessAlive(pid: number): boolean {
   try {
@@ -41,6 +43,18 @@ export interface GracefulStopIo {
    */
   deferSharedTeardownNonce?: string;
   /**
+   * Whether a `sharedTeardown: "not-owned"` answer confirms this stop's teardown.
+   *
+   * A sibling's `not-owned` is a truthful final answer: it owns no shared teardown, so
+   * nothing is left for this caller either. `ocx stop` of a connected Link Child sets this
+   * false — only an old build answers `not-owned` for a link connection, and it says so
+   * while preserving the loopback route this caller must restore itself. The caller decides
+   * from the connection state read at the POST: a connect or disconnect committed mid-stop
+   * changes what the answer means for it. Defaults to true; the option only narrows a stop
+   * that sent no deferral nonce.
+   */
+  acceptNotOwnedTeardown?: boolean;
+  /**
    * Endpoint the caller already resolved for this pid.
    *
    * `ocx stop` records this same snapshot in its pending-teardown receipt. Re-reading the
@@ -48,6 +62,46 @@ export interface GracefulStopIo {
    * endpoint the stop never contacted — and recovery probes exactly that endpoint.
    */
   runtimeEndpoint?: { hostname: string; port: number };
+  /**
+   * Send the stop only to `runtimeEndpoint`: without one, no request is sent and the runtime
+   * record is not read again. A caller whose deferral receipt names the endpoint it resolved sets
+   * this, so a record published in between cannot direct the request, and the receipt, elsewhere.
+   */
+  runtimeEndpointOnly?: boolean;
+  /**
+   * Asked again immediately before the forced-stop fallback signals `pid`; false refuses the
+   * signal (killProxy throws). A caller that proved which process it may stop rechecks that here,
+   * so a pid reused after the graceful attempt is never signalled.
+   */
+  mayTerminate?: () => boolean;
+  /**
+   * Windows checked stop (#7771): Part B confirms the port after this stop returns and
+   * owns the wait, so the 15 s waitForStoppedPort here is skipped (030 "Time budget").
+   */
+  skipPortWait?: boolean;
+  /**
+   * Whether a graceful stop that did not confirm may fall back to the platform kill ladder.
+   *
+   * `ocx uninstall` sets this false when its Part A did not end stopped/absent: a manager
+   * that would not stop can respawn the proxy, and `taskkill /T /F` under it is exactly the
+   * forced stop the checked Windows stop exists to prevent. A 409 refusal never reaches the
+   * fallback either way. Defaults to true, which is every other caller's behaviour.
+   */
+  allowForcedFallback?: boolean;
+  /**
+   * The forced ladder, injectable so the rule above can be proven without signalling a
+   * process. Production callers omit it and get {@link killProxy}.
+   */
+  forceKill?: (pid: number) => void;
+  /**
+   * The post-stop port wait, injectable so a test can present a verified listener without
+   * starting one. Production callers omit it and get `reclaimListenPort`.
+   */
+  reclaimPort?: (
+    port: number,
+    hostname: string,
+    opts: { timeoutMs?: number; intervalMs?: number; scanIntervalMs?: number; killOcxHolders?: boolean; onlyKillPids?: number[] },
+  ) => Promise<boolean>;
 }
 
 /**
@@ -126,8 +180,7 @@ function refusalFallbackMessage(code: string | null): string {
         + "stopping the manager from inside it would end the process before native Codex is "
         + "restored.";
     case "service_state_unknown":
-      return "The running proxy refused to stop: the service manager state could not be read, "
-        + "so it cannot tell whether a wrapper would respawn it.";
+      return "The running proxy refused to stop: the Windows service or process state could not be verified.";
     default:
       return "The running proxy refused to stop and sent no reason.";
   }
@@ -154,8 +207,7 @@ export function refusalNextStep(code: string | null): string {
         + "again is not the missing step. Run `ocx service status` to see whether the service "
         + "is still registered.";
     case "service_state_unknown":
-      return "Run `ocx service status` to see the query error, repair the service manager "
-        + "access, then retry.";
+      return "Check the reported stop reason and run `ocx service status` to inspect service registration.";
     default:
       return "Run `ocx service status` to inspect the service state.";
   }
@@ -203,6 +255,17 @@ export async function stopProxyGracefully(pid: number, io: GracefulStopIo = {}):
  */
 type StopRefusal = { message: string | null; code: string | null };
 
+export async function stopRequestFetch(input: string | URL | Request, init?: RequestInit): Promise<Response> {
+  let status: number | undefined;
+  try {
+    return await directLocalHttpFetch(input, init, { onResponseStatus: value => { status = value; } });
+  } catch (error) {
+    // A received refusal forbids forced stop even if its explanatory body fails.
+    if (status === 409) return new Response(null, { status });
+    throw error;
+  }
+}
+
 async function stopProxyGracefullyDetailed(
   pid: number,
   io: GracefulStopIo = {},
@@ -211,13 +274,13 @@ async function stopProxyGracefullyDetailed(
   const done = (result: GracefulStopResult): { result: GracefulStopResult; refusal: StopRefusal } =>
     ({ result, refusal });
   const readRuntime = io.readRuntime ?? readRuntimePort;
-  const runtime = io.runtimeEndpoint ?? readRuntime(pid);
+  const runtime = io.runtimeEndpoint ?? (io.runtimeEndpointOnly ? null : readRuntime(pid));
   if (!runtime?.port) return done(false);
   const env = io.env ?? process.env;
   const headers: Record<string, string> = {};
   const token = configuredAdminToken(env.OPENCODEX_HOME?.trim() || undefined, env as NodeJS.ProcessEnv);
   if (token) headers["x-opencodex-api-key"] = token;
-  const fetchFn = io.fetchFn ?? fetch;
+  const fetchFn = io.fetchFn ?? stopRequestFetch;
   let sharedTeardownConfirmed = false;
   try {
     // `ocx stop` asks the proxy NOT to restore shared client config: it does that itself,
@@ -263,12 +326,16 @@ async function stopProxyGracefullyDetailed(
     const expectedTeardown = io.deferSharedTeardownNonce ? "deferred" : "performed";
     // A sibling instance answers `not-owned`: it has no shared teardown to perform, so there is
     // nothing left over for this caller either. A deferral it was sent is still not confirmed.
+    // A connected Link Child's stop refuses the same answer: only an old build sends it for a
+    // link connection, and it preserves the route this caller must restore.
     sharedTeardownConfirmed = body !== null
       && typeof body === "object"
       && !Array.isArray(body)
       && "success" in body && body.success === true
       && "sharedTeardown" in body && (body.sharedTeardown === expectedTeardown
-        || (!io.deferSharedTeardownNonce && body.sharedTeardown === "not-owned"));
+        || (!io.deferSharedTeardownNonce
+          && (io.acceptNotOwnedTeardown ?? true)
+          && body.sharedTeardown === "not-owned"));
   } catch {
     return done(false);
   }
@@ -282,16 +349,16 @@ async function stopProxyGracefullyDetailed(
 
 function drainDeadlineMs(): number {
   try {
-    return (loadConfig().shutdownTimeoutMs ?? 5000) + 3000;
+    return Math.max(0, loadConfig().shutdownTimeoutMs ?? 5000) + PROXY_STOP_EXIT_GRACE_MS;
   } catch {
-    return 8000;
+    return 5000 + PROXY_STOP_EXIT_GRACE_MS;
   }
 }
 
 /** Graceful-first stop: management-API drain, then the platform kill ladder. */
 export async function stopProxy(pid: number, io: GracefulStopIo = {}): Promise<boolean> {
   if (!isProcessAlive(pid)) return false;
-  const runtime = io.runtimeEndpoint ?? readRuntimePort(pid);
+  const runtime = io.skipPortWait ? null : io.runtimeEndpoint ?? (io.runtimeEndpointOnly ? null : readRuntimePort(pid));
   const { result: graceful, refusal } = await stopProxyGracefullyDetailed(pid, io);
   if (graceful === "refused") {
     // The proxy refused on purpose. Forcing would strip shared config while whatever owns
@@ -306,55 +373,89 @@ export async function stopProxy(pid: number, io: GracefulStopIo = {}): Promise<b
   if (graceful === "teardown-unconfirmed") {
     // Exit was observed, so do not enter the forced-stop fallback. Returning false keeps
     // shared restoration with `ocx stop` instead of claiming that the proxy completed it.
-    await waitForStoppedPort(runtime, pid);
+    await waitForStoppedPort(runtime, pid, io);
     return false;
   }
   if (graceful) {
-    await waitForStoppedPort(runtime, pid);
+    await waitForStoppedPort(runtime, pid, io);
     return true;
   }
-  killProxy(pid);
-  await waitForStoppedPort(runtime, pid);
+  if (io.allowForcedFallback === false) {
+    // The caller forbade the forced ladder (a manager that would not stop may respawn the
+    // proxy). Report the unconfirmed stop; the caller keeps its failure recorded.
+    await waitForStoppedPort(runtime, pid, io);
+    return false;
+  }
+  // Written as a literal killProxy(pid, ...) call so the refusal-before-kill ordering stays
+  // checkable in source (tests/providers/xai/grok-lifecycle.test.ts); the seam only swaps it.
+  if (io.forceKill) io.forceKill(pid);
+  else killProxy(pid, io.mayTerminate);
+  await waitForStoppedPort(runtime, pid, io);
   return false;
 }
 
-/** After stop/kill, wait for the former listen port to become bindable (Windows drain). */
+/**
+ * After stop/kill, wait for the former listen port to become bindable (Windows drain).
+ *
+ * The wait is OBSERVATIONAL whenever the caller forbade the forced ladder
+ * (`allowForcedFallback === false`). Reclaiming with `killOcxHolders` would terminate a
+ * verified listener through `killProxy`, which is the forced stop that refusal exists to
+ * prevent: a manager that would not stop may respawn the proxy, so a survivor must be
+ * reported rather than killed. The wait still runs and still returns; it only stops being
+ * allowed to change anything.
+ */
 async function waitForStoppedPort(
   runtime: { port: number; hostname?: string } | null | undefined,
   stoppedPid?: number,
+  io: GracefulStopIo = {},
 ): Promise<void> {
   if (!runtime?.port) return;
+  const mayKill = io.allowForcedFallback !== false;
   try {
-    const { reclaimListenPort } = await import("../server/port-reclaim");
-    await reclaimListenPort(runtime.port, runtime.hostname ?? "127.0.0.1", {
+    const reclaim = io.reclaimPort ?? (await import("../server/port-reclaim")).reclaimListenPort;
+    await reclaim(runtime.port, runtime.hostname ?? "127.0.0.1", {
       timeoutMs: 15_000,
       intervalMs: 100,
       scanIntervalMs: 500,
       // Only the process we just stopped — never kill a newly started twin proxy.
-      killOcxHolders: !!(stoppedPid && stoppedPid > 0),
-      onlyKillPids: stoppedPid && stoppedPid > 0 ? [stoppedPid] : [],
+      killOcxHolders: mayKill && !!(stoppedPid && stoppedPid > 0),
+      onlyKillPids: mayKill && stoppedPid && stoppedPid > 0 ? [stoppedPid] : [],
+      ...(io.forceKill ? { killFn: io.forceKill } : io.mayTerminate ? { killFn: (pid: number) => killProxy(pid, io.mayTerminate) } : {}),
     });
   } catch {
     /* best-effort — callers that need a hard guarantee reclaim again before bind */
   }
 }
 
-export function killProxy(pid: number): void {
+/** taskkill in the forced fallback; it had no timeout before #7771. */
+export const FORCED_TASKKILL_TIMEOUT_MS = 5_000;
+
+export function killProxy(pid: number, mayTerminate?: () => boolean): void {
   if (!isProcessAlive(pid)) return;
+  const authorize = () => {
+    if (mayTerminate && mayTerminate() !== true) throw Object.assign(new Error("Process termination refused"), { code: "EUPDATEAUTHORITY" });
+  };
   if (process.platform === "win32") {
     // Windows process.kill(SIGTERM/SIGINT) is TerminateProcess — not a graceful signal.
     // Graceful drain happens only via stopProxyGracefully() (POST /api/stop). This path
     // is the hard fallback: taskkill /T /F so the process tree exits (ghost LISTEN /
     // CLOSE_WAIT are then cleared by reclaimListenPort / SetTcpEntry).
     const taskkill = `${process.env.SystemRoot ?? "C:\\Windows"}\\System32\\taskkill.exe`;
+    const args = ["/PID", String(pid), "/T", "/F"];
+    authorize();
     try {
-      execFileSync(taskkill, ["/PID", String(pid), "/T", "/F"], { stdio: "pipe", windowsHide: true });
+      // Capped (#7771): the checked stop's budget counts the forced kill at 5 s.
+      execFileSync(taskkill, args, { stdio: "pipe", windowsHide: true, timeout: FORCED_TASKKILL_TIMEOUT_MS });
     } catch (err) {
       if (isProcessAlive(pid)) throw err;
     }
   } else {
+    authorize();
     process.kill(pid, "SIGTERM");
-    if (!waitForExit(pid, 5000)) process.kill(pid, "SIGKILL");
+    if (!waitForExit(pid, 5000)) {
+      authorize();
+      process.kill(pid, "SIGKILL");
+    }
   }
   if (!waitForExit(pid, 5000)) throw new Error(`process ${pid} did not exit`);
 }

@@ -1,15 +1,19 @@
+import { CodexInstallationIdUnavailableError } from "../codex/installation-id";
 import { formatErrorResponse } from "../bridge";
 import {
   CodexAccountCooldownError,
+  CodexAuthContextError,
   CodexMainProfileDrainingError,
   codexMainProfileDrainingResponse,
   cooldownErrorResponse,
   isCodexAuthContextUsable,
-  materializeCodexUpstreamAuth,
+  materializeCodexUpstreamAuthAsync,
   releaseCodexAuthContextProbeLease,
   resolveCodexAuthContext,
   type CodexAuthContext,
 } from "../codex/auth-context";
+import { MAIN_CODEX_ACCOUNT_ID, MainAccountTokenRefreshError, MainAuthJsonChangedDuringRefreshError } from "../codex/main-account";
+import { NativeProfileError } from "../codex/native-profile-types";
 import { formatCodexProviderForLog } from "../codex/routing";
 import type { AdmissionLease } from "../lib/admission";
 import { captureExplicitOpenAiCallerAuth, resolveFirstUsableOpenAiSidecar, selectOpenAiImagesProvider } from "../providers/openai-sidecar";
@@ -24,9 +28,24 @@ import {
 } from "./auth-cors";
 import { codexAccountSelectionForTurn } from "./lifecycle";
 import type { RequestLogContext } from "./request-log";
+import { authorizationCredential } from "../lib/authorization-scheme";
+import { nativeMainRefreshFailureResponse } from "./responses/codex-auth-error";
 
 export const TRANSCRIPTION_MODEL = "gpt-4o-transcribe";
-export const LIVE_AUDIO_MODEL = "gpt-live-1-codex";
+/** Codex's GPT-Live default since openai/codex b05266d61b (core/src/realtime_conversation.rs). */
+export const LIVE_AUDIO_MODEL = "gpt-live-1.1-codex";
+
+/** Public GPT-Live names a Frameless client may use for the Codex live models this relay reaches. */
+const LIVE_MODEL_ALIASES = new Map([
+  ["gpt-live-1", "gpt-live-1-codex"],
+  ["gpt-live-1.1", "gpt-live-1.1-codex"],
+]);
+
+/** The live model a Frameless request will run: an alias resolved, nothing named meaning the default. */
+export function resolveLiveAudioModel(model: string | null | undefined): string {
+  if (!model) return LIVE_AUDIO_MODEL;
+  return LIVE_MODEL_ALIASES.get(model) ?? model;
+}
 
 /** Audio keys remain identifiable even on the otherwise unauthenticated local listener. */
 export function resolveAudioAdmission(
@@ -57,7 +76,11 @@ export interface AudioUpstream {
 
 export interface AudioUpstreamOptions {
   admission: DataPlaneAdmission;
-  model: string;
+  /**
+   * The model the upstream will run, or undefined when the request names none. A key with a
+   * model list is then refused, as on the native voice path (`src/server/live.ts`).
+   */
+  model: string | undefined;
   lease?: AdmissionLease;
   exactAccountId?: string;
   providerName?: string;
@@ -77,7 +100,7 @@ export async function resolveAudioUpstream(
     if (candidates.keyed?.providerName !== options.providerName) delete candidates.keyed;
   }
   const headers = new Headers(incoming);
-  const bearer = headers.get("authorization")?.replace(/^Bearer\s+/i, "").trim();
+  const bearer = authorizationCredential(headers);
   if (bearer && isProxyAdmissionSecret(bearer, config)) {
     headers.delete("authorization");
     headers.delete("chatgpt-account-id");
@@ -102,17 +125,19 @@ export async function resolveAudioUpstream(
           signal: options.signal,
         });
         options.signal?.throwIfAborted();
-        selected = materializeCodexUpstreamAuth(headers, context, {
+        selected = await materializeCodexUpstreamAuthAsync(headers, context, {
           config,
           admission: options.admission,
           substituteMainCredential: true,
+          signal: options.signal,
         });
       } else {
         const resolved = await resolveFirstUsableOpenAiSidecar(candidates.forwardCandidates, headers, config, {
           admission: options.admission,
           beginCodexAccountSelection,
           signal: options.signal,
-          ...(options.exactAccountId ? { exactAccount: { accountId: options.exactAccountId, modelId: options.model } } : {}),
+          // Account selection needs some model id; an unnamed live call keeps the default it always used.
+          ...(options.exactAccountId ? { exactAccount: { accountId: options.exactAccountId, modelId: options.model ?? LIVE_AUDIO_MODEL } } : {}),
         });
         if (!resolved) return formatErrorResponse(401, "authentication_error", "Connect a ChatGPT account to use audio");
         context = resolved.authContext;
@@ -138,7 +163,7 @@ export async function resolveAudioUpstream(
         return forwardDenial;
       }
       log.provider = formatCodexProviderForLog(candidate.providerName, context.accountId, config);
-      log.model = options.model;
+      if (options.model !== undefined) log.model = options.model;
       return {
         providerName: candidate.providerName,
         providerBaseUrl: candidate.provider.baseUrl,
@@ -160,7 +185,7 @@ export async function resolveAudioUpstream(
       });
       if (keyedDenial) return keyedDenial;
       log.provider = providerName;
-      log.model = options.model;
+      if (options.model !== undefined) log.model = options.model;
       return {
         providerName, providerBaseUrl: provider.baseUrl, headers: Object.fromEntries(selected),
         keyed: true, release: () => {},
@@ -169,8 +194,12 @@ export async function resolveAudioUpstream(
     return formatErrorResponse(400, "invalid_request_error", "Audio requires a connected ChatGPT account or OpenAI API provider");
   } catch (error) {
     releaseCodexAuthContextProbeLease(context);
+    if (error instanceof CodexInstallationIdUnavailableError) return formatErrorResponse(503, "server_busy", error.message);
     if (error instanceof CodexAccountCooldownError) return cooldownErrorResponse(error);
     if (error instanceof CodexMainProfileDrainingError) return codexMainProfileDrainingResponse();
+    const mainCause = error instanceof CodexAuthContextError && error.accountId === MAIN_CODEX_ACCOUNT_ID ? error.cause : error;
+    if (mainCause instanceof MainAccountTokenRefreshError || mainCause instanceof MainAuthJsonChangedDuringRefreshError
+      || (mainCause instanceof NativeProfileError && mainCause.retryable)) return nativeMainRefreshFailureResponse(mainCause);
     return formatErrorResponse(401, "authentication_error", "Audio account authentication unavailable; reconnect the selected OpenAI account");
   }
 }

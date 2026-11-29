@@ -1,12 +1,20 @@
+import { poolAccountEgressConfigError } from "../../lib/provider-egress";
+import { dashboardTrustedProxySchema } from "../dashboard-trusted-proxy";
 import { MAIN_ACCOUNT_HARD_LOCK_MIN_PERCENT } from "../../codex/quota-types";
 import { validRemainingQuotaAccountIds } from "../../codex/account-use-remaining";
 import * as z from "zod/v4";
+import { isToolLoadingModelSelectors } from "../../claude/inbound-tool-loading";
+import { accountPauseStateSchema } from "./account-auto-pause";
 import { anthropicAccountPoolSchema } from "./anthropic-account-pool";
 import { compactionRecoverySchema } from "./compaction-recovery";
 import { nativeReasoningRetentionSchema } from "./native-reasoning-retention";
+import { workflowBudgetSchema } from "./workflow-budget";
+import { routedCatalogDefaultsSchema } from "./routed-catalog-defaults";
 import { desktopCompatibilitySchema } from "./desktop-compatibility";
 import { blockedModelRedirectsSchema } from "./blocked-model-redirects";
 import { mainAccountHardLockFallbackSchema } from "./main-account-hard-lock-fallback";
+import { fallbackPolicySchema } from "./fallback-policy";
+import { subscriptionReserveSchema } from "./subscription-reserve";
 import {
   agentTaskRecoverySchema,
   catalogAutoRefreshSchema,
@@ -14,6 +22,7 @@ import {
   CODEX_ACCOUNT_PIN_PATTERN,
   codexAccountPrioritiesSchema,
   salvageCodexAccountAutoSwitchThresholds,
+  codexAuthMethodSchema,
   codexPoolSchema,
   codexQuotaAutoRefreshSchema,
   credentialGroupsSchema,
@@ -25,10 +34,13 @@ import {
   spendSchema,
   chatgptDesktopSchema,
   skillsConfigSchema,
+  telemetryConfigSchema,
   configuredCodexPoolAccountIds,
   apiKeyEntrySchema,
   asideProfileSyncSchema,
   clientIntegrationsSchema,
+  opencodeClientExportSchema,
+  omoClientExportSchema,
   CODEX_ACCOUNT_NAMESPACE_ACCOUNT_ID_COLLISION_ERROR,
   codexAccountNamespacesSchema,
   modelPinnedEffortsSchema,
@@ -40,7 +52,9 @@ import {
   modelPreferHostedToolsConfigError,
   providerModelCostsConfigError,
   providerRelativeSendPathConfigError,
+  isValidCreditPriceUsd,
 } from "./leaf-validators";
+import { MAX_CREDIT_PRICE_USD } from "../../usage/credit-billing";
 import { isValidProviderName, hasOwnProvider } from "../provider-name";
 import {
   apiKeyTransportConfigError,
@@ -54,6 +68,8 @@ import {
   providerHeadersConfigError,
   providerForwardClientHeadersConfigError,
   reasoningSummaryDeliveryRecordConfigError,
+  thinkingDisplayConfigError,
+  modelThinkingDisplayConfigError,
   credentialPinnedProviderConfigError,
 } from "../provider-validation";
 import {
@@ -68,6 +84,7 @@ import { MIN_USAGE_LEDGER_MAX_BYTES } from "../../usage/retention-contract";
 // parser here would cycle back through config loading and run Cursor detection during validation.
 import { COMBO_NAMESPACE, comboConfigIssues, lexicalDecisionModelBase } from "../../combos/types";
 import { routingProfileIssues } from "../../routing/profile";
+import { agyAcpConfigIssues } from "./agy-acp-references";
 import { POLICY_NAMESPACE } from "../../routing/profile-namespace";
 import { providerDestinationConfigError } from "../../lib/destination-policy";
 import { providerTlsProfileConfigError } from "../../lib/provider-tls-profile";
@@ -79,6 +96,7 @@ import { OPENAI_CODEX_PROVIDER_ID } from "../../providers/openai-tiers";
 import { modelAutoCompactTokenLimitsConfigError } from "../../providers/auto-compact-budget";
 import { hasFastWireCapabilityConflict } from "../../providers/fastwire";
 import { parseDesktopProfile } from "../../claude/desktop-profile";
+import { parseDesktopModelVisibility } from "../../claude/desktop-model-visibility";
 import { isInterceptBindingId, isInterceptBindingRoute } from "../../claude/intercept/model-bindings";
 import { DEFAULT_APP_OWNED_MEMORY_BUDGET_BYTES, MAX_APP_OWNED_MEMORY_BUDGET_MB, MIN_APP_OWNED_MEMORY_BUDGET_MB } from "../../lib/app-owned-memory";
 
@@ -91,11 +109,14 @@ export const protocolConfigSchema = z.object({
     managedMessagesNativeOAuth: z.boolean().optional(),
     directEncoders: z.boolean().optional(),
     antigravityDirect: z.boolean().optional(),
+    geminiNativeAntigravity: z.boolean().optional(),
     shadowPlan: z.boolean().optional(),
   }).strict().optional(),
 }).strict();
 
 export const configSchema = z.object({
+  // Malformed hand edits disable only this opt-in. Candidate writes reject them.
+  subscriptionReserve: subscriptionReserveSchema.optional().catch(undefined),
   chatgptDesktop: chatgptDesktopSchema.optional().catch(undefined),
   codexNativeSteering: z.boolean().optional().catch(false),
   codexNativeInjection: z.boolean().optional().catch(false),
@@ -106,6 +127,9 @@ export const configSchema = z.object({
   // Malformed optional remote blocks disable only remote GUI behavior. Live
   // candidates are rejected explicitly by remoteGuiConfigError below.
   hub: hubConfigSchema.optional().catch(undefined),
+  // #8338: a malformed hand edit disables only the trusted-proxy opt-in (Remember then stays direct
+  // HTTPS or loopback only); live writes get the exact reason from diagnostics.ts.
+  dashboardTrustedProxy: dashboardTrustedProxySchema.optional().catch(undefined),
   remoteGui: remoteGuiConfigSchema.optional().catch(undefined),
   // A malformed privacy block must never be read as "unmask": .catch(undefined) drops it and
   // emailMaskingEnabled then falls back to masked, which is also what an absent block means.
@@ -113,6 +137,7 @@ export const configSchema = z.object({
   skills: skillsConfigSchema.optional().catch(undefined),
   // Malformed hand edits disable this opt-in exporter. Live writes reject them in diagnostics.ts.
   metricsExport: z.object({ enabled: z.boolean().optional() }).strict().optional().catch(undefined),
+  telemetry: telemetryConfigSchema.optional().catch(undefined),
   // Same contract as metricsExport: a malformed hand edit leaves recovery off; live writes reject it.
   serviceHealthRecovery: z.object({ enabled: z.boolean().optional() }).strict().optional().catch(undefined),
   // Kept raw on purpose: `.catch(undefined)` would turn a mistyped `enabled` into "inherit",
@@ -133,6 +158,7 @@ export const configSchema = z.object({
         managedMessagesNativeOAuth: false,
         directEncoders: fields.directEncoders === true,
         antigravityDirect: fields.antigravityDirect === true,
+        geminiNativeAntigravity: false,
         shadowPlan: fields.shadowPlan === true,
       },
     };
@@ -163,12 +189,25 @@ export const configSchema = z.object({
     .min(0)
     .optional()
     .catch(undefined),
+  // Opt-in outbound request compression (#7247). An unknown codec degrades to identity, matching
+  // the guards above: a hand-edit typo must not change what the proxy sends or refuse traffic.
+  upstreamRequestCompression: z.enum(["off", "gzip", "zstd"]).optional().catch(undefined),
+  upstreamHistorySlim: z.enum(["off", "codex"]).optional().catch(undefined),
   // Opt-in inbound body ceiling (#3573). An invalid hand edit degrades to the 256 MiB default
   // rather than failing the parse, matching the outbound guard above: a malformed number must
   // not change what the proxy admits. The hard ceiling is NOT enforced here — because of that
   // `.catch`, and because a config object can be built without this schema at all — but in
   // `resolveInboundBodyLimitBytes()`, which every reader goes through.
   maxInboundBodyBytes: z.number().int()
+    .min(0)
+    .optional()
+    .catch(undefined),
+  // Match the per-body load/degrade contract: malformed hand edits retain providers.
+  // The shared resolver clamps runtime admission to 512 MiB..2 GiB even when the
+  // caller bypasses this schema; omission and zero retain the 512 MiB default.
+  // Home-side per-body zstd advertisement on Remote Links (#3023); anything but a boolean reads as unset, which is on.
+  linkRequestCompression: z.boolean().optional().catch(undefined),
+  maxConcurrentInboundBodyBytes: z.number().int()
     .min(0)
     .optional()
     .catch(undefined),
@@ -205,6 +244,10 @@ export const configSchema = z.object({
   // A bad hand edit disables only this block; writes validate the catch-free leaf first.
   reasoningRetention: reasoningRetentionSchema.optional().catch(undefined),
   nativeReasoningRetention: nativeReasoningRetentionSchema.optional().catch(undefined),
+  // A bad hand edit falls back to the built-in ceilings; it never turns the guard off.
+  workflowBudget: workflowBudgetSchema.optional().catch(undefined),
+  // A bad hand edit drops the whole block, so routed rows keep today's derivation (#6872).
+  routedCatalogDefaults: routedCatalogDefaultsSchema.optional().catch(undefined),
   desktopCompatibility: desktopCompatibilitySchema.optional().catch(undefined),
   // A hand-edited malformed phase disables only that phase instead of rejecting
   // providers/apiKeys, matching the load-time degradation notice; the management write
@@ -220,6 +263,8 @@ export const configSchema = z.object({
   defaultProvider: z.string().min(1).default("openai"),
   defaultModelAliases: z.boolean().optional(),
   preferModelAliasIds: z.boolean().optional().catch(false),
+  // Catalog omission is opt-in; malformed hand edits preserve the hidden-row default.
+  omitDisabledNativeModels: z.boolean().optional().catch(false),
   // Malformed hand edits disable this opt-in projection without rejecting providers.
   cursorEffortRows: z.boolean().optional().catch(false),
   // Fast selectors default on; malformed hand edits disable them without rejecting providers.
@@ -237,6 +282,8 @@ export const configSchema = z.object({
   // A malformed fallback section disables only the reroute, never the lock's refusal
   // behavior; the management write boundary still rejects the bad value.
   codexMainAccountHardLockFallback: mainAccountHardLockFallbackSchema.optional().catch(undefined),
+  // OCX-11: a malformed section reads as absent, which keeps today's fallback behavior.
+  fallback: fallbackPolicySchema.optional().catch(undefined),
   // #2999: a malformed hand edit falls back to auto detection rather than rejecting the config.
   nativeMainRefresh: z.enum(["codex", "opencodex"]).optional().catch(undefined),
   // Future versions remain opaque through passthrough-compatible whole-config saves.
@@ -246,9 +293,13 @@ export const configSchema = z.object({
   emptyCompletionRetry: z.boolean().optional().catch(false),
   // Header suppression changes what Codex sees, so absence and malformed edits stay off.
   dropCodexSafetyBuffering: z.boolean().optional().catch(false),
+  completeOnMaxOutputTokens: z.boolean().optional().catch(false),
   // A malformed hand edit must not silently stop opening the browser: fall back
   // to undefined, which resolves to the historical auto-open behavior.
   oauthOpenBrowser: z.boolean().optional().catch(undefined),
+  // A malformed hand edit falls back to the historical behavior rather than
+  // discarding the config; diagnostics still report it as invalid.
+  codexAuthMethod: codexAuthMethodSchema.catch(undefined),
   showCodexCredits: z.boolean().optional().catch(false),
   openaiProviderTierVersion: z.union([z.literal(1), z.literal(2)]).optional(),
   // Invalid hand edits must not discard an otherwise usable config.
@@ -259,6 +310,10 @@ export const configSchema = z.object({
   // value degrades to undefined, which simply raises the notice again.
   multiAgentSurfaceAdvisoryVersion: z.number().int().nonnegative().optional().catch(undefined),
   clientIntegrations: clientIntegrationsSchema.optional().catch(undefined),
+  // Opt-in opencode-side export timeouts; a malformed block degrades to undefined so opencode
+  // keeps its native waits rather than failing the parse and hiding valid providers/accounts.
+  opencodeClientExport: opencodeClientExportSchema.optional().catch(undefined),
+  omoClientExport: omoClientExportSchema.optional().catch(undefined),
   // A malformed profile policy must not fall back to legacy all-profile activation.
   asideProfileSync: asideProfileSyncSchema.optional().catch({ allProfiles: false }),
   providerContextCaps: z.record(z.string(), z.number().int().positive()).optional(),
@@ -296,13 +351,35 @@ export const configSchema = z.object({
     standard: z.array(z.string().trim().min(1)).optional(),
     frontier: z.array(z.string().trim().min(1)).optional(),
   }).strict().optional().catch(undefined),
+  // Discard the retired source while preserving an otherwise valid Artificial Analysis key.
+  codexRoleCapability: z.preprocess(value => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+    const { huggingFace: _retired, ...rest } = value as Record<string, unknown>;
+    return rest;
+  }, z.object({
+    artificialAnalysis: z.object({ apiKey: z.string().trim().min(1).optional() }).strict().optional(),
+  }).strict().optional().catch(undefined)),
   codexShimAutoRestore: z.boolean().optional(),
   codexDesktopAuthless: z.boolean().optional().catch(undefined),
+  codexReserveEnabled: z.boolean().optional().catch(undefined),
+  // A malformed marker degrades to unmigrated, which reseeds from the persisted authless flag.
+  codexReserveMigration: z.number().int().positive().optional().catch(undefined),
   codexClientCompaction: z.boolean().optional().catch(undefined),
   // Presentation-only label for the injected provider. A malformed value degrades to undefined
   // and the default label is emitted, rather than failing the parse or writing a config Codex
   // would refuse to load — the provider id routing depends on is never derived from it.
   codexProviderDisplayName: z.string().trim().min(1).max(128).optional().catch(undefined),
+  // Preserve an invalid marker: silently treating corrupt epochs as legacy would grant stale attempts authority.
+  accountAutoPausePolicyRevisions: z.record(z.string(), z.uuid()).nullable().optional().catch(null),
+  // Details are display-only; keep each usable resume revision and the separate paused-id authority.
+  codexAccountPauseState: z.preprocess(value => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+    return Object.fromEntries(Object.entries(value).flatMap(([id, row]) => {
+      if (!row || typeof row !== "object" || Array.isArray(row) || typeof row.revision !== "string") return [];
+      const parsed = accountPauseStateSchema.safeParse({ [id]: row });
+      return [[id, parsed.success ? parsed.data[id] : { revision: row.revision }]];
+    }));
+  }, accountPauseStateSchema.optional()),
   pausedCodexAccountIds: z.array(z.string().regex(/^[a-zA-Z0-9._-]{1,64}$/)).optional(),
   // A malformed allow-list degrades to "no account spends credits" rather than failing the parse,
   // so a hand-edited typo cannot trip the backup-and-defaults repair path; the write path rejects
@@ -329,6 +406,7 @@ export const configSchema = z.object({
   codexFailureWindow: z.boolean().optional().catch(undefined),
   codexPinnedTransientPolicy: z.enum(["hold", "detour-new-threads"]).optional().catch("hold"),
   codexWsReuseAcrossTurns: z.boolean().optional().catch(false),
+  codexWsIncrementalUpload: z.boolean().optional().catch(false),
   activeCodexAccountPinned: z.string().regex(CODEX_ACCOUNT_PIN_PATTERN).optional().catch(undefined),
   // A malformed hand edit must degrade to false without discarding providers, accounts,
   // or the exact selector map. Live writes remain strict.
@@ -351,6 +429,9 @@ export const configSchema = z.object({
   }).optional().catch(undefined),
   // Model ids excluded from the Grok Build managed block (dashboard switches).
   grokExcludedModels: z.array(z.string()).optional(),
+  // Providers the dashboard's suggested combos leave out (Combos page).
+  comboSuggestionExcludedProviders: z.array(z.string().trim().min(1).max(256)).max(256)
+    .transform((names) => [...new Set(names)]).optional().catch(undefined),
   // Invalid values degrade to undefined ("auto") instead of failing the whole
   // parse: a hand-edited typo must never trip the backup-and-defaults repair
   // path below and wipe providers/pool accounts. Warning emitted in loadConfig.
@@ -390,7 +471,13 @@ export const configSchema = z.object({
   if (claudeCode !== undefined && (!claudeCode || typeof claudeCode !== "object" || Array.isArray(claudeCode))) {
     ctx.addIssue({ code: "custom", path: ["claudeCode"], message: "claudeCode must be an object" });
   } else if (claudeCode) {
-    const claude = claudeCode as { desktopProfile?: unknown; desktopMode?: unknown; intercept?: unknown };
+    const claude = claudeCode as { desktopProfile?: unknown; desktopModelVisibility?: unknown; desktopMode?: unknown; intercept?: unknown; appendOnlyToolLoadingModels?: unknown; chatToolDispatchModels?: unknown };
+    if (claude.appendOnlyToolLoadingModels !== undefined && !isToolLoadingModelSelectors(claude.appendOnlyToolLoadingModels)) {
+      ctx.addIssue({ code: "custom", path: ["claudeCode", "appendOnlyToolLoadingModels"], message: "appendOnlyToolLoadingModels must be up to 128 provider/model selectors (max 512 characters each), optionally ending in a single wildcard" });
+    }
+    if (claude.chatToolDispatchModels !== undefined && !isToolLoadingModelSelectors(claude.chatToolDispatchModels)) {
+      ctx.addIssue({ code: "custom", path: ["claudeCode", "chatToolDispatchModels"], message: "chatToolDispatchModels must be up to 128 provider/model selectors (max 512 characters each), optionally ending in a single wildcard" });
+    }
     if (claude.desktopMode !== undefined && claude.desktopMode !== "first-party" && claude.desktopMode !== "gateway") {
       ctx.addIssue({ code: "custom", path: ["claudeCode", "desktopMode"], message: "desktopMode must be \"first-party\" or \"gateway\"" });
     }
@@ -435,8 +522,25 @@ export const configSchema = z.object({
         });
       }
     }
+    if (claude.desktopModelVisibility !== undefined) {
+      try {
+        parseDesktopModelVisibility(claude.desktopModelVisibility);
+      } catch (error) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["claudeCode", "desktopModelVisibility"],
+          message: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
   }
 
+  // A pool account's own route follows the provider egress rules (src/lib/provider-egress.ts).
+  if (Array.isArray(config.codexAccounts)) config.codexAccounts.forEach((account: unknown, index: number) => {
+    const { id, egress } = (account ?? {}) as { id?: unknown; egress?: unknown };
+    const error = poolAccountEgressConfigError(`codexAccounts.${typeof id === "string" ? id : index}.egress`, egress);
+    if (error) ctx.addIssue({ code: "custom", path: ["codexAccounts", index, "egress"], message: error });
+  });
   const accountNamespaces = config.codexAccountNamespaces;
   if (accountNamespaces) {
     const configuredAccountIds = configuredCodexPoolAccountIds(config.codexAccounts);
@@ -706,6 +810,26 @@ export const configSchema = z.object({
         message: reasoningSummaryDeliveryError,
       });
     }
+    const thinkingDisplayError = thinkingDisplayConfigError(
+      (provider as { thinkingDisplay?: unknown }).thinkingDisplay,
+    );
+    if (thinkingDisplayError) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["providers", redactSecretString(name), "thinkingDisplay"],
+        message: thinkingDisplayError,
+      });
+    }
+    const modelThinkingDisplayError = modelThinkingDisplayConfigError(
+      (provider as { modelThinkingDisplay?: unknown }).modelThinkingDisplay,
+    );
+    if (modelThinkingDisplayError) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["providers", redactSecretString(name), "modelThinkingDisplay"],
+        message: modelThinkingDisplayError,
+      });
+    }
     const minMaxOutputError = positiveIntegerConfigError(
       (provider as { minMaxOutputTokens?: unknown }).minMaxOutputTokens,
       "minMaxOutputTokens",
@@ -715,6 +839,14 @@ export const configSchema = z.object({
         code: "custom",
         path: ["providers", redactSecretString(name), "minMaxOutputTokens"],
         message: minMaxOutputError,
+      });
+    }
+    const creditPrice = (provider as { creditPriceUsd?: unknown }).creditPriceUsd;
+    if (creditPrice !== undefined && !isValidCreditPriceUsd(creditPrice)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["providers", redactSecretString(name), "creditPriceUsd"],
+        message: `creditPriceUsd must be a finite number between 0 and ${MAX_CREDIT_PRICE_USD}`,
       });
     }
     const defaultMaxOutputError = positiveIntegerConfigError(
@@ -838,6 +970,13 @@ export const configSchema = z.object({
         }
       }
     }
+  }
+  for (const issue of agyAcpConfigIssues(config as Parameters<typeof agyAcpConfigIssues>[0])) {
+    // Preserve non-provider identifiers for load-time salvage; diagnostics mask them at serialization.
+    const path = issue.path[0] === "providers"
+      ? issue.path.map(segment => typeof segment === "string" ? redactSecretString(segment) : segment)
+      : issue.path;
+    ctx.addIssue({ code: "custom", path, message: issue.message });
   }
   const routingProfiles = (config as { routingProfiles?: unknown }).routingProfiles;
   if (routingProfiles !== undefined) {

@@ -1,13 +1,19 @@
-import { antigravityUserAgent } from "../../adapters/client-fingerprint";
+import { antigravityCliUserAgent, antigravityUserAgent } from "../../adapters/client-fingerprint";
 import { DestinationDnsResolutionError } from "../../lib/destination-policy";
 import { PinnedHttpError, type PinnedHttpErrorCode } from "../../lib/pinned-http";
 import { ProviderOutboundPolicyError, providerOutboundPost, providerRedirectError, type ProviderOutboundDependencies } from "../../lib/provider-outbound";
+import { readBoundedResponseBytes } from "../../lib/bounded-body";
 import { getValidAccessToken } from "../../oauth";
-import { getAccountCredential, getCredential } from "../../oauth/store";
-import { asRecord, normalizePercent, normalizeResetAt, readQuotaJson, REQUEST_TIMEOUT_MS, toFiniteNumber } from "../quota-wire";
-import { report, type ProviderQuotaReport } from "./report-cache";
+import { getAccountCredential, getAccountSet, getCredential } from "../../oauth/store";
+import { asRecord, normalizePercent, normalizeResetAt, QUOTA_RESPONSE_MAX_BYTES, readQuotaJson, REQUEST_TIMEOUT_MS, toFiniteNumber } from "../quota-wire";
+import { antigravityEvidence, report, type ProviderQuotaReport } from "./report-cache";
+import { captureAntigravityQuotaReceipt, decisionQuotaSinkActive } from "../../lib/decision-quota-sink";
+import { antigravityDecisionWindows } from "../quota-decision-publication";
+import { antigravityQuotaCredentialGeneration, isAntigravityArgonIdentity } from "../antigravity-quota-identity";
+import type { OcxProviderConfig } from "../../types";
 import { quotaCredentialIdentity } from "./account-cache";
 import type { ProviderQuota, ProviderQuotaWindow, QuotaFailureCode } from "../quota-types";
+import { httpQuotaFailure } from "./failure-codes";
 
 export function antigravityQuotaDiagnosticIdentity(accountId: string, credential = getAccountCredential("google-antigravity", accountId)): string | undefined {
   return credential ? quotaCredentialIdentity("google-antigravity", accountId, credential, {
@@ -45,8 +51,26 @@ function quotaInfoEntries(modelInfo: Record<string, unknown>): Record<string, un
   return entries;
 }
 
+const GEMINI_TOKEN = /(?:^|[^a-z0-9])gemini(?:[^a-z0-9]|$)/i;
+const CLAUDE_FAMILY_TOKEN = /(?:^|[^a-z0-9])(?:claude|3p|gpt|opus|sonnet)(?:[^a-z0-9]|$)/i;
+/** Canonical model of the Argon summary pool; tagging keeps the window out of routing. */
+const ARGON_POOL_MODEL_ID = "gemini-4-argon";
+
+type AntigravitySummaryFamily = "argon" | "gem" | "cla";
+
+/** A bucket's own id and name decide its family when they name one; the group decides otherwise. */
+function antigravitySummaryBucketFamily(bucket: Record<string, unknown>): AntigravitySummaryFamily | undefined {
+  const identity = `${typeof bucket.bucketId === "string" ? bucket.bucketId : ""} ${typeof bucket.displayName === "string" ? bucket.displayName : ""}`;
+  if (isAntigravityArgonIdentity(identity)) return "argon";
+  if (GEMINI_TOKEN.test(identity)) return "gem";
+  if (CLAUDE_FAMILY_TOKEN.test(identity)) return "cla";
+  return undefined;
+}
+
 function classifyAntigravityFamily(modelId: string, modelInfo: Record<string, unknown>, quotaInfo: Record<string, unknown>): "Gem" | "Cla" | null {
   const displayName = typeof modelInfo.displayName === "string" ? modelInfo.displayName : "";
+  // Argon models keep their exact model rows but never seed the shared Gem family bar.
+  if (isAntigravityArgonIdentity(`${modelId} ${displayName}`)) return null;
   const tier = typeof quotaInfo.tier === "string" ? quotaInfo.tier : "";
   const haystack = `${modelId} ${displayName} ${tier}`.toLowerCase();
   if (haystack.includes("gemini")) return "Gem";
@@ -119,7 +143,7 @@ function antigravityWindowsFromModels(body: Record<string, unknown> | null): Pro
  * Parse Google Antigravity quota from `v1internal:retrieveUserQuotaSummary`.
  * Groups contain Gemini models and Claude/3P models, each with 5h and weekly limit buckets.
  */
-function parseAntigravityQuotaSummary(body: Record<string, unknown> | null): ProviderQuota | null {
+function parseAntigravityQuotaSummary(body: Record<string, unknown> | null, knownFamiliesOnly = false): ProviderQuota | null {
   const groups = Array.isArray(body?.groups) ? (body.groups as unknown[]) : [];
   if (groups.length === 0) return null;
 
@@ -128,9 +152,13 @@ function parseAntigravityQuotaSummary(body: Record<string, unknown> | null): Pro
   for (const rawGroup of groups) {
     const group = asRecord(rawGroup);
     if (!group) continue;
-    const groupName = `${typeof group.displayName === "string" ? group.displayName : ""} ${typeof group.description === "string" ? group.description : ""}`.toLowerCase();
-    const isGemini = groupName.includes("gemini");
-    const isClaude = groupName.includes("claude") || groupName.includes("3p") || groupName.includes("gpt");
+    const groupDisplayName = typeof group.displayName === "string" ? group.displayName : "";
+    const groupName = `${groupDisplayName} ${typeof group.description === "string" ? group.description : ""}`.toLowerCase();
+    // A description that merely mentions Argon must not move a whole Gemini group.
+    const groupFamily: AntigravitySummaryFamily | undefined = isAntigravityArgonIdentity(groupDisplayName) ? "argon"
+      : groupName.includes("gemini") ? "gem"
+        : groupName.includes("claude") || groupName.includes("3p") || groupName.includes("gpt") ? "cla"
+          : undefined;
 
     const buckets = Array.isArray(group.buckets) ? (group.buckets as unknown[]) : [];
     for (const rawBucket of buckets) {
@@ -143,18 +171,24 @@ function parseAntigravityQuotaSummary(body: Record<string, unknown> | null): Pro
 
       const isWeekly = windowStr.includes("week");
       const is5h = windowStr.includes("5h") || windowStr.includes("five");
+      const family = antigravitySummaryBucketFamily(bucket) ?? groupFamily;
 
-      if (isGemini) {
+      if (family === "argon") {
+        const label = is5h ? "Argon" : isWeekly ? "Argon (Weekly)" : "";
+        if (label && !customWindowsMap.has(label)) {
+          customWindowsMap.set(label, { label, modelId: ARGON_POOL_MODEL_ID, percent, ...(resetAt !== undefined ? { resetAt } : {}) });
+        }
+      } else if (family === "gem") {
         const label = is5h ? "Gem" : isWeekly ? "Gem (Weekly)" : "";
         if (label && !customWindowsMap.has(label)) {
           customWindowsMap.set(label, { label, percent, ...(resetAt !== undefined ? { resetAt } : {}) });
         }
-      } else if (isClaude) {
+      } else if (family === "cla") {
         const label = is5h ? "Cla" : isWeekly ? "Cla (Weekly)" : "";
         if (label && !customWindowsMap.has(label)) {
           customWindowsMap.set(label, { label, percent, ...(resetAt !== undefined ? { resetAt } : {}) });
         }
-      } else {
+      } else if (!knownFamiliesOnly) {
         const baseLabel = typeof group.displayName === "string" ? group.displayName : "Other";
         const label = isWeekly ? `${baseLabel} (Weekly)` : baseLabel;
         if (!customWindowsMap.has(label)) {
@@ -164,7 +198,7 @@ function parseAntigravityQuotaSummary(body: Record<string, unknown> | null): Pro
     }
   }
 
-  const PREFERRED_ORDER = ["Gem", "Gem (Weekly)", "Cla", "Cla (Weekly)"];
+  const PREFERRED_ORDER = ["Gem", "Gem (Weekly)", "Cla", "Cla (Weekly)", "Argon", "Argon (Weekly)"];
   const customWindows = Array.from(customWindowsMap.values()).sort((a, b) => {
     const ia = PREFERRED_ORDER.indexOf(a.label);
     const ib = PREFERRED_ORDER.indexOf(b.label);
@@ -242,13 +276,6 @@ function quotaTransportFailure(error: unknown): QuotaFailureCode {
   return "transport_error";
 }
 
-function quotaHttpFailure(status: number): QuotaFailureCode {
-  if (status >= 300 && status < 400) return "redirect_blocked";
-  if (status === 401 || status === 403) return "access_denied";
-  if (status === 429) return "rate_limited";
-  return "upstream_error";
-}
-
 function unavailableAntigravityQuota(failure: QuotaFailureCode): AntigravityQuotaProbeResult {
   return { kind: "unavailable", failure, legacy: { kind: "null" } };
 }
@@ -273,17 +300,22 @@ function antigravityUnavailableFailure(
   return fallbackFailure;
 }
 
-export async function probeAntigravityUsageQuota(accessToken: string, projectId: string): Promise<AntigravityQuotaProbeResult> {
-  const fetchQuota = (url: string, userAgent = antigravityUserAgent()) => providerOutboundPost("google-antigravity", { baseUrl: ANTIGRAVITY_ACCOUNT_QUOTA_BASE }, url, {
+export async function probeAntigravityUsageQuota(accessToken: string, projectId: string, signal?: AbortSignal): Promise<AntigravityQuotaProbeResult> {
+  // An optional caller signal (account import) cancels every request of this probe, including the
+  // 403 retry and the models fallback, alongside the per-request deadline.
+  const requestSignal = () => signal ? AbortSignal.any([signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]) : AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+  const fetchQuota = (url: string, userAgent: string) => providerOutboundPost("google-antigravity", { baseUrl: ANTIGRAVITY_ACCOUNT_QUOTA_BASE }, url, {
     headers: {
       Accept: "application/json", "Content-Type": "application/json",
       "User-Agent": userAgent, Authorization: `Bearer ${accessToken}`,
     },
-    body: JSON.stringify({ project: projectId }), signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    body: JSON.stringify({ project: projectId }), signal: requestSignal(),
   }, antigravityOutboundDependencies);
   let summaryFailure: QuotaFailureCode | undefined;
   try {
-    let response = await fetchQuota(ANTIGRAVITY_QUOTA_SUMMARY_URL);
+    // The summary includes the Gemini 4 Argon group only for the CLI client family; under the
+    // IDE UA the same account reports just the Gemini and Claude groups, so Argon usage is lost.
+    let response = await fetchQuota(ANTIGRAVITY_QUOTA_SUMMARY_URL, antigravityCliUserAgent());
     if (response.status === 403) {
       // Some valid accounts reject the IDE fingerprint only for quota accounting.
       try { await response.body?.cancel(); } catch { /* Best-effort release before retry. */ }
@@ -299,13 +331,14 @@ export async function probeAntigravityUsageQuota(accessToken: string, projectId:
     // Existing behavior: summary transport/parse failure may recover through the models probe.
     summaryFailure = quotaTransportFailure(error);
   }
+  if (signal?.aborted) return unavailableAntigravityQuota(summaryFailure ?? "transport_error");
   try {
-    const response = await fetchQuota(ANTIGRAVITY_QUOTA_MODELS_URL);
+    const response = await fetchQuota(ANTIGRAVITY_QUOTA_MODELS_URL, antigravityUserAgent());
     if (await providerRedirectError(response, ANTIGRAVITY_QUOTA_MODELS_URL)) {
       return unavailableAntigravityQuota(antigravityUnavailableFailure(summaryFailure, "redirect_blocked"));
     }
     if (!response.ok) {
-      return unavailableAntigravityQuota(antigravityUnavailableFailure(summaryFailure, quotaHttpFailure(response.status)));
+      return unavailableAntigravityQuota(antigravityUnavailableFailure(summaryFailure, httpQuotaFailure(response.status)));
     }
     const customWindows = antigravityWindowsFromModels(asRecord(await readQuotaJson(response)));
     if (!customWindows.length) {
@@ -322,6 +355,73 @@ export async function probeAntigravityUsageQuota(accessToken: string, projectId:
   }
 }
 
+/** Raw outcome of one summary request: the HTTP evidence, not a quota-poller verdict. */
+export type AntigravitySummaryOnceResult =
+  | { kind: "response"; status: number; bodyText: string; quota: ProviderQuota | null }
+  | { kind: "redirect" }
+  | { kind: "transport"; failure: QuotaFailureCode };
+
+const SUMMARY_ERROR_BODY_MAX_BYTES = 8 * 1024;
+
+/**
+ * Exactly one read-only `retrieveUserQuotaSummary` request under the CLI fingerprint, for the
+ * per-account probe. Unlike {@link probeAntigravityUsageQuota} there is no 403 retry under the IDE
+ * UA and no models fallback: the operator asked what Google answers this account, and the first
+ * answer is that evidence. The caller owns the token; nothing here refreshes or stores it.
+ */
+export async function fetchAntigravityQuotaSummaryOnce(
+  accessToken: string,
+  projectId: string,
+  parentSignal: AbortSignal | undefined,
+  beforeSend: () => boolean,
+): Promise<AntigravitySummaryOnceResult> {
+  const deadline = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+  const signal = parentSignal ? AbortSignal.any([parentSignal, deadline]) : deadline;
+  const interrupted = Promise.withResolvers<never>();
+  const onAbort = () => interrupted.reject(signal.reason);
+  signal.addEventListener("abort", onAbort, { once: true });
+  try {
+    signal.throwIfAborted();
+    const request = providerOutboundPost("google-antigravity", { baseUrl: ANTIGRAVITY_ACCOUNT_QUOTA_BASE }, ANTIGRAVITY_QUOTA_SUMMARY_URL, {
+      headers: {
+        Accept: "application/json", "Content-Type": "application/json",
+        "User-Agent": antigravityCliUserAgent(), Authorization: `Bearer ${accessToken}`,
+      },
+      body: JSON.stringify({ project: projectId }),
+      signal,
+    }, {
+      ...antigravityOutboundDependencies,
+      maxPinnedErrorBytes: SUMMARY_ERROR_BODY_MAX_BYTES,
+      beforeSend: () => {
+        // System DNS can finish after the deadline. Fence the eventual dispatch too.
+        signal.throwIfAborted();
+        return beforeSend();
+      },
+    });
+    const response = await Promise.race([request, interrupted.promise]);
+    if (response.status >= 300 && response.status < 400) {
+      void response.body?.cancel().catch(() => undefined);
+      return { kind: "redirect" };
+    }
+    const maxBytes = response.ok ? QUOTA_RESPONSE_MAX_BYTES : SUMMARY_ERROR_BODY_MAX_BYTES;
+    const body = await readBoundedResponseBytes(response, { maxBytes, signal });
+    if (body.oversized) return { kind: "transport", failure: "response_unusable" };
+    const bodyText = new TextDecoder().decode(body.bytes);
+    if (response.ok) {
+      let decoded: unknown;
+      try { decoded = JSON.parse(bodyText); }
+      catch { return { kind: "transport", failure: "response_unusable" }; }
+      const quota = parseAntigravityQuotaSummary(asRecord(decoded), true);
+      return { kind: "response", status: response.status, bodyText: "", quota };
+    }
+    return { kind: "response", status: response.status, bodyText, quota: null };
+  } catch (error) {
+    return { kind: "transport", failure: quotaTransportFailure(error) };
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
 export async function fetchAntigravityUsageQuota(accessToken: string, projectId: string): Promise<ProviderQuota | null> {
   const result = await probeAntigravityUsageQuota(accessToken, projectId);
   if (result.kind === "available") return result.quota;
@@ -329,13 +429,25 @@ export async function fetchAntigravityUsageQuota(accessToken: string, projectId:
   return null;
 }
 
-export async function fetchAntigravityQuota(provider: string): Promise<ProviderQuotaReport | null> {
-  const credential = getCredential("google-antigravity");
+/** Every store read uses `provider`, the same key inference resolves, so a row never probes another row's account. */
+export async function fetchAntigravityQuota(provider: string, config: OcxProviderConfig): Promise<ProviderQuotaReport | null> {
+  const credential = getCredential(provider);
   if (!credential?.projectId) return null;
   let accessToken: string;
-  try { accessToken = await getValidAccessToken("google-antigravity"); } catch { return null; }
+  try { accessToken = await getValidAccessToken(provider); } catch { return null; }
+  const set = decisionQuotaSinkActive() ? getAccountSet(provider) : undefined;
+  const account = set?.accounts.find(row => row.id === set.activeAccountId);
+  const probed = account?.credential.access === accessToken && account.credential.projectId === credential.projectId ? account : undefined;
+  const receipt = probed ? captureAntigravityQuotaReceipt(provider, config, probed.id, antigravityQuotaCredentialGeneration(probed.credential)) : undefined;
   const result = await probeAntigravityUsageQuota(accessToken, credential.projectId);
-  if (result.kind === "available") return report(provider, result.source, result.quota);
+  if (result.kind === "available") {
+    const value = report(provider, result.source, result.quota);
+    // Only the summary endpoint reports real family buckets. The models fallback labels one model's
+    // counter Gem/Cla, so it stays display-only: no windows, and retained summary clocks survive.
+    const windows = result.source === "google-antigravity:retrieveUserQuotaSummary" ? antigravityDecisionWindows(result.quota) : [];
+    if (value && receipt) antigravityEvidence.set(value, { receipt, windows: Object.freeze(windows.map(row => Object.freeze(row))) });
+    return value;
+  }
   if (result.legacy.kind === "throw") throw result.legacy.error;
   return null;
 }

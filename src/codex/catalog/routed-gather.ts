@@ -1,7 +1,7 @@
 import { canInferVendorContext } from "./vendor-context";
 import { effectiveProviderAlias, effectiveProviderAliasDecision } from "../../providers/default-aliases";
 import { initialModelSelectionPending } from "../../providers/initial-model-selection";
-import { supportsConfiguredUltraFast } from "./configured-tiers";
+import { supportsConfiguredFlex, supportsConfiguredUltraFast } from "./configured-tiers";
 import { execFileSync } from "node:child_process";
 import { createHash, createHmac, randomBytes } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
@@ -16,6 +16,7 @@ import {
   DEFAULT_MODEL_CACHE_TTL_MS,
   getFreshCached,
   getStaleCached,
+  observeModelCacheRevision,
   isModelsFetchCoolingDown,
   isModelCacheGenerationCurrent,
   markModelsFetchFailure,
@@ -102,7 +103,7 @@ import type {
   CatalogTrustedOpenAiApiPolicySnapshot,
 } from "../convergence-types";
 import type { CatalogGatherProviderAuthOutcome, CatalogGatherProviderModelOutcome, GatherFlightCapture, ModelsAuthResolverFactory } from "./gather-capture";
-import { applyProviderConfigHints, configuredAutoCompactTokenLimit, configuredMaxInputTokens, configuredModelDisplayName, configuredReasoningSummarySupport, modelInputModalities, routedMaxOutputTokens, withVisionSidecarInput } from "./model-hints";
+import { applyProviderConfigHints, configuredAutoCompactTokenLimit, configuredMaxInputTokens, configuredModelDisplayName, configuredReasoningSummarySupport, copyReasoningHintSource, modelInputModalities, routedMaxOutputTokens, withVisionSidecarInput } from "./model-hints";
 import { resolveComboCatalogMember } from "./combo-member";
 import { captureGatherFlight, captureTrustedOpenAiApiPolicy, gatherFlightKey, keyedGatherBytesIdentity, withCanonicalOpenAiForwardAuthDefault } from "./gather-capture";
 import { fetchProviderModelsWithAuth, observedModelsAuthResolver, refreshingModelsAuthResolver } from "./provider-models";
@@ -192,14 +193,19 @@ export function clearGatherRoutedModelsInflight(): void {
 }
 export async function gatherRoutedModels(
   config: OcxConfig,
-  options?: GatherRoutedModelsOptions,
+  options?: GatherRoutedModelsOptions & { onlyProvider?: string },
 ): Promise<CatalogModel[]> {
-  return gatherRoutedModelsWithAuth(
-    config,
-    `refreshing:${gatherFlightKey(config)}`,
-    () => refreshingModelsAuthResolver,
-    options,
-  );
+  if (options?.onlyProvider !== undefined) {
+    const lease = gatherGate.tryAcquire();
+    if (!lease) throw new CatalogGatherBusyError();
+    try {
+      const capture = captureGatherFlight(config, () => refreshingModelsAuthResolver, options.onlyProvider);
+      return projectGatherResult(await gatherRoutedModelsUncached(config, capture, options.onlyProvider), options);
+    } finally {
+      lease.release();
+    }
+  }
+  return gatherRoutedModelsWithAuth(config, `refreshing:${gatherFlightKey(config)}`, () => refreshingModelsAuthResolver, options);
 }
 
 /**
@@ -261,6 +267,10 @@ async function gatherRoutedModelsWithAuth(
     gatherInflight.set(key, bucket);
     entry = ownedEntry;
   }
+  return projectGatherResult(await entry.promise, options);
+}
+
+function projectGatherResult(result: GatherFlightResult, options?: GatherRoutedModelsOptions): CatalogModel[] {
   const {
     models,
     comboOmissions,
@@ -268,7 +278,7 @@ async function gatherRoutedModelsWithAuth(
     providerModelOutcomes,
     discoveryPolicySnapshots,
     providerContentRevisions,
-  } = await entry.promise;
+  } = result;
   if (options?.comboOmissions) {
     options.comboOmissions.length = 0;
     options.comboOmissions.push(...comboOmissions);
@@ -323,6 +333,7 @@ function boundCustomNativeReasoning(
 async function gatherRoutedModelsUncached(
   config: OcxConfig,
   capture: GatherFlightCapture,
+  onlyProvider?: string,
 ): Promise<GatherFlightResult> {
   // Flight-local list: joiners copy from the resolved promise, not a process-global last write.
   const localOmissions: ComboCatalogOmission[] = [];
@@ -364,6 +375,7 @@ async function gatherRoutedModelsUncached(
       const supported = serviceTierSupportFromPolicy(policy);
       if (supported !== undefined) model.supportsServiceTier = supported;
       model.supportsUltraFastTier = supportsConfiguredUltraFast(policy);
+      model.supportsFlexTier = supportsConfiguredFlex(policy);
       if (supported === true && policy.fastTierDescription !== undefined) model.fastTierDescription = policy.fastTierDescription;
     }
   }
@@ -407,7 +419,7 @@ async function gatherRoutedModelsUncached(
   //   힌트(modelContextWindows 등)로 native 모델의 context window를 오버라이드한 경우
   //   반영되지 않음. 하지만 nativeOpenAiContextWindow가 이미 config 오버라이드를
   //   우선시하므로 실제 충돌 가능성은 낮음.
-  if (!hasComboTargets(config)) {
+  if (onlyProvider !== undefined || !hasComboTargets(config)) {
     // Skip the native slug injection entirely when no combos are configured — avoids
     // calling nativeOpenAiSlugs() (which reads the live Codex catalog from disk) for
     // configs that will never need it.
@@ -464,7 +476,7 @@ async function gatherRoutedModelsUncached(
   //   catalog production and warning behavior, while this map is already private to combo input.
   // - 장점, 단점 및 영향: custom context/modality/reasoning/tool-mode declarations now constrain
   //   their combos without widening unrelated rows; omitted fields retain provider/native limits.
-  for (const custom of config.customModels ?? []) {
+  for (const custom of onlyProvider === undefined ? config.customModels ?? [] : []) {
     const key = `${custom.provider}/${custom.modelId}`;
     const inherited = memberByKey.get(key) ?? {
       provider: custom.provider,
@@ -486,7 +498,7 @@ async function gatherRoutedModelsUncached(
       ...(custom.codexToolMode !== undefined ? { codexToolMode: custom.codexToolMode } : {}),
     });
   }
-  for (const id of listComboIds(config)) {
+  for (const id of onlyProvider === undefined ? listComboIds(config) : []) {
     const combo = getCombo(config, id);
     if (!combo) continue;
     const comboNativeLimits = nativeContextLimits(config);
@@ -539,7 +551,10 @@ async function gatherRoutedModelsUncached(
     }
     else warnUncataloguedComboOnce(id, combo, members, localOmissions);
   }
-  replaceLastComboCatalogOmissions(localOmissions);
+  if (onlyProvider === undefined && providerResults.every(({ outcome, contentRevision }) =>
+    observeModelCacheRevision(outcome.provider) === contentRevision)) {
+    replaceLastComboCatalogOmissions(localOmissions);
+  }
   // Preserve declaratively ordered discovery (and cold-start seed order); other presets
   // retain their historical alphabetical order. Renamed/custom transport scoping still applies.
   // Read the captured discovery policy, never the live registry: a flight must keep the
@@ -661,6 +676,7 @@ async function gatherRoutedModelsUncached(
       ...(cm.defaultReasoningEffort ? { defaultReasoningEffort: cm.defaultReasoningEffort } : {}),
       ...(typeof supportsServiceTier === "boolean" ? { supportsServiceTier } : {}),
       supportsUltraFastTier: supportsConfiguredUltraFast(fastPolicy),
+      supportsFlexTier: supportsConfiguredFlex(fastPolicy),
       ...(supportsServiceTier === true && fastPolicy?.fastTierDescription !== undefined
         ? { fastTierDescription: fastPolicy.fastTierDescription }
         : {}),
@@ -789,7 +805,7 @@ async function gatherRoutedModelsUncached(
   // ponytail: catalog-scale scan; index ids by provider if catalog growth makes this measurable.
   const aliasDisplayNames = new Map(activeProviders.flatMap(({ name, provider }) => {
     const providerModels = models.filter(model => model.provider === name);
-    const aliases = [...effectiveModelAliases(config, provider, providerModels.map(model => model.id))];
+    const aliases = [...effectiveModelAliases(config, provider, providerModels.map(model => model.id), name)];
     return aliases.flatMap(([id, { alias }]) => {
       const exact = providerModels.filter(model => model.id === id);
       const matches = exact.length > 0
@@ -818,8 +834,8 @@ async function gatherRoutedModelsUncached(
         ? config.combos?.[model.id]?.targets ?? []
         : [{ provider: model.provider }];
       const inactive = quotaInactiveReason(config, targets);
-      const named = displayName && !model.displayName ? { ...model, displayName } : model;
-      return inactive ? { ...named, quotaInactiveReason: inactive } : named;
+      const named = displayName && !model.displayName ? copyReasoningHintSource(model, { ...model, displayName }) : model;
+      return inactive ? copyReasoningHintSource(named, { ...named, quotaInactiveReason: inactive }) : named;
     }),
     comboOmissions: localOmissions,
     providerAuthOutcomes: localProviderAuthOutcomes,
@@ -966,7 +982,7 @@ export function augmentRoutedModelsWithMetadata(
           : undefined;
         const liveWindow = typeof existing.contextWindow === "number" && existing.contextWindow > 0;
         if (liveWindow || publishedWindow === undefined) continue;
-        const seeded: CatalogModel = { ...existing, contextWindow: publishedWindow };
+        const seeded = copyReasoningHintSource(existing, { ...existing, contextWindow: publishedWindow });
         out[existingIndex] = providers?.[provider]
           ? applyProviderConfigHints(
             provider,
@@ -990,21 +1006,18 @@ export function augmentRoutedModelsWithMetadata(
         ...(typeof meta.maxTokens === "number" && meta.maxTokens > 0 ? { maxOutputTokens: meta.maxTokens } : {}),
         ...(Array.isArray(meta.input) && meta.input.length > 0 ? { inputModalities: [...meta.input] } : {}),
       };
-      out.push({
-        ...model,
-        ...(providers?.[provider]
-          ? applyProviderConfigHints(
-            provider,
-            providers[provider],
-            model,
-            contextCap,
-            metadataModelIdCaseFoldByProvider?.get(provider),
-            undefined,
-            metadataConfigDirByProvider?.get(provider),
-            includeVisionSidecar,
-          )
-          : {}),
-      });
+      out.push(providers?.[provider]
+        ? applyProviderConfigHints(
+          provider,
+          providers[provider],
+          model,
+          contextCap,
+          metadataModelIdCaseFoldByProvider?.get(provider),
+          undefined,
+          metadataConfigDirByProvider?.get(provider),
+          includeVisionSidecar,
+        )
+        : model);
     }
   }
   return out;

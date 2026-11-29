@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { handleExportCommand, exportModelsFromProxyRows } from "../../src/cli/export-command";
+import { buildClientConfigText, EXPORT_CLIENTS, isExportClientId } from "../../src/clients/config-export";
 import { resetCodexModelEntitlementCacheForTests } from "../../src/codex/model-entitlements";
 import { handleManagementAPI } from "../../src/server/management-api";
 import type { OcxConfig } from "../../src/types";
@@ -29,7 +30,18 @@ function config(extra?: Partial<OcxConfig>): OcxConfig {
     port: 10100,
     hostname: "127.0.0.1",
     defaultProvider: "mock",
-    providers: { mock: { adapter: "openai-chat", baseUrl: "http://127.0.0.1/v1" } },
+    providers: {
+      mock: { adapter: "openai-chat", baseUrl: "http://127.0.0.1/v1" },
+      // The rows below include a native one, and only an enabled canonical OpenAI provider
+      // routes a bare `gpt-*` selector. Every configuration `loadConfig` produces carries this
+      // row (a fresh install enables it), so exporting native rows without it described a state
+      // that cannot exist on disk and the router refuses.
+      openai: {
+        adapter: "openai-responses",
+        authMode: "forward",
+        baseUrl: "https://chatgpt.com/backend-api/codex",
+      },
+    },
     ...extra,
   } as OcxConfig;
 }
@@ -58,6 +70,17 @@ function fakeProxy(rows: unknown = ROWS) {
     fetch(req) {
       const url = new URL(req.url);
       if (url.pathname === "/api/models") return Response.json(rows);
+      // Pi is built by the serving proxy (#8172). This stands in for that route over the same
+      // rows, so the CLI framing below is exercised without a model catalog gather.
+      const client = url.searchParams.get("client") ?? "";
+      if (url.pathname === "/api/client-config" && isExportClientId(client)) {
+        const built = buildClientConfigText(client, {
+          baseUrl: `http://127.0.0.1:${server.port}/v1`,
+          models: exportModelsFromProxyRows(rows as Parameters<typeof exportModelsFromProxyRows>[0], config()),
+          config: config(),
+        });
+        return Response.json({ client, format: EXPORT_CLIENTS[client].format, config: built.document, text: built.text });
+      }
       return new Response("not found", { status: 404 });
     },
   });
@@ -383,24 +406,22 @@ describe("ocx export with no live proxy (accept criterion 5)", () => {
    * would be discovered and the assertion would pass for the wrong reason.
    */
   test("fails through the runtime-api error naming ocx start, emitting no config", () => {
-    const probe = Bun.serve({ port: 0, fetch: () => new Response("") });
-    const deadPort = probe.port;
-    probe.stop(true);
-
     const home = tempDir();
     // Must pass config validation: a rejected config falls back to the DEFAULT config, whose
     // port 10100 may host the developer's own proxy — the test would then probe a live one.
     writeFileSync(
       join(home, "config.json"),
       JSON.stringify({
-        port: deadPort,
+        // The child preload injects ECONNREFUSED at this exact endpoint.
+        port: 42101,
         defaultProvider: "mock",
         providers: { mock: { adapter: "openai-chat", baseUrl: "http://127.0.0.1/v1", allowPrivateNetwork: true } },
       }),
       "utf8",
     );
 
-    const result = spawnSync(process.execPath, [cliPath, "export", "--client", "opencode", "--json"], {
+    const preload = join(repoRoot, "tests", "fixtures", "refused-local-probe-preload.ts");
+    const result = spawnSync(process.execPath, ["--preload", preload, cliPath, "export", "--client", "opencode", "--json"], {
       cwd: repoRoot,
       env: { ...process.env, OPENCODEX_HOME: home },
       encoding: "utf8",
@@ -408,6 +429,7 @@ describe("ocx export with no live proxy (accept criterion 5)", () => {
 
     expect(result.status).not.toBe(0);
     expect(result.stdout).toBe("");
+    expect(result.stderr).toContain("[refused-probe] ECONNREFUSED");
     expect(result.stderr).toContain("ocx start");
     // Routed by the dispatcher, not swallowed by the unknown-command branch.
     expect(result.stderr).not.toContain("Unknown command");
@@ -418,6 +440,29 @@ describe("ocx export with no live proxy (accept criterion 5)", () => {
     const result = await run(["--client", "opencode", "--json"], { baseUrl: proxy.baseUrl });
     expect(result.code).not.toBe(0);
     expect(result.stdout).toBe("");
+  });
+});
+
+describe("Pi nested selectors come from the serving proxy (#8172)", () => {
+  test("the serving proxy proves the raw selector; the CLI's saved configuration is never consulted", async () => {
+    const previous = process.env.OPENCODEX_HOME;
+    process.env.OPENCODEX_HOME = tempDir();
+    const nested = (models: string[]) => config({ defaultProvider: "nested", providers: { nested: {
+      adapter: "openai-chat", baseUrl: "https://nested.example.test/v1", liveModels: false, models,
+    } } });
+    try {
+      // The saved configuration knows nothing about the model; it cannot prove or veto the selector.
+      const proxy = managementProxy(nested(["org/free"]));
+      const result = await run(["--client", "pi", "--json"], { baseUrl: proxy.baseUrl, config: nested([]) });
+      expect(result.code).toBe(0);
+      const ids = (JSON.parse(result.stdout) as { providers: { opencodex: { models: Array<{ id: string }> } } })
+        .providers.opencodex.models.map(model => model.id);
+      expect(ids).toContain("nested/org/free");
+      expect(ids).not.toContain("nested/org-free");
+    } finally {
+      if (previous === undefined) delete process.env.OPENCODEX_HOME;
+      else process.env.OPENCODEX_HOME = previous;
+    }
   });
 });
 
@@ -485,7 +530,7 @@ describe("export allowlist parity", () => {
     try {
       process.env.OPENCODEX_HOME = home;
       writeFileSync(path, JSON.stringify(pending));
-      const code = await handleExportCommand(["--client", "pi", "--json"], {
+      const code = await handleExportCommand(["--client", "opencode", "--json"], {
         baseUrl: "http://127.0.0.1:10123",
         fetchImpl: async input => {
           expect(String(input)).toBe("http://127.0.0.1:10123/api/models");
@@ -497,7 +542,7 @@ describe("export allowlist parity", () => {
       });
       expect(code).toBe(0);
       expect(requests).toBe(1);
-      expect(JSON.parse(stdout()).providers.opencodex.models.map((row: { id: string }) => row.id))
+      expect(Object.keys(JSON.parse(stdout()).provider.opencodex.models))
         .toEqual(["pending/chosen"]);
       expect(pending.providers.pending!.initialModelSelection!.status).toBe("pending");
     } finally {
@@ -525,7 +570,7 @@ describe("export allowlist parity", () => {
       process.env.OPENCODEX_HOME = home;
       const localBytes = JSON.stringify(local);
       writeFileSync(path, localBytes);
-      const code = await handleExportCommand(["--client", "pi", "--json"], {
+      const code = await handleExportCommand(["--client", "opencode", "--json"], {
         baseUrl: "http://127.0.0.1:10123",
         configImpl: () => { events.push("config"); return structuredClone(resolved); },
         fetchImpl: async () => {
@@ -536,7 +581,7 @@ describe("export allowlist parity", () => {
       });
       expect(code).toBe(0);
       expect(events).toEqual(["fetch", "config"]);
-      expect(JSON.parse(stdout()).providers.opencodex.models.map((row: { id: string }) => row.id))
+      expect(Object.keys(JSON.parse(stdout()).provider.opencodex.models))
         .toEqual(["custom/remote-only"]);
       expect(readFileSync(path, "utf8")).toBe(localBytes);
     } finally {

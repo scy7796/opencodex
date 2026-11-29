@@ -32,23 +32,29 @@ import type { NormalizedComboConfig } from "../../combos/types";
 import { providerDestinationResolvedError } from "../../lib/destination-policy";
 import { redactSecretString } from "../../lib/redact";
 import { pinnedNativeModelRows } from "./pinned-models";
+import { isPlainObject } from "../../lib/plain-data";
 
 
 import type { RawEntry } from "./parsing";
 import { readCurrentCatalogOrCache, readCurrentCodexCatalog, readCurrentCodexModelsCache, unique } from "./bundled";
 import { trustedAccountBoundNativeCatalogSlug, visibleCodexAccountSelectors } from "./account-models";
 import { CODEX_NATIVE_ALIAS_CATALOG_KIND } from "./kinds";
+import { ROUTED_ORIGIN_FIELD } from "./ownership";
 import { RESERVE_METADATA_SOURCE_FIELD } from "./reserve";
 import {
   ACCOUNT_GATED_NATIVE_OPENAI_MODELS,
   NATIVE_GPT6_CONTEXT,
   NATIVE_GPT61_SOL_CONTEXT,
+  NATIVE_GPT61_TERRA_CONTEXT,
   NATIVE_DAYBREAK_BLUE_MODEL,
   NATIVE_GPT6_ASTRA_MINOR_MODEL,
   NATIVE_GPT6_ASTRA_MODEL,
   NATIVE_GPT6_LUNA_MODEL,
   NATIVE_GPT6_SOL_MODEL,
   NATIVE_GPT61_SOL_MODEL,
+  NATIVE_GPT61_TERRA_MODEL,
+  NATIVE_GPT62_SOL_MODEL,
+  NATIVE_GPT62_ASTRA_MODEL,
   NATIVE_RESERVE_MODEL,
   NATIVE_OPENAI_CAPABILITY_ALIAS_MODELS,
   NATIVE_OPENAI_MODELS,
@@ -56,6 +62,7 @@ import {
   SUPPORTED_NATIVE_OPENAI_SLUGS,
   RETIRED_NATIVE_OPENAI_MODELS,
   configuredNativeOpenAiModels,
+  configuredNativeOpenAiDisplayName,
   discoveredNativeOpenAiModels,
   discoveredNativeOpenAiRow,
   hasNativeOpenAiCapabilityMetadata,
@@ -75,6 +82,9 @@ export {
   NATIVE_GPT6_LUNA_MODEL,
   NATIVE_GPT6_SOL_MODEL,
   NATIVE_GPT61_SOL_MODEL,
+  NATIVE_GPT61_TERRA_MODEL,
+  NATIVE_GPT62_SOL_MODEL,
+  NATIVE_GPT62_ASTRA_MODEL,
   NATIVE_OPENAI_CAPABILITY_ALIAS_MODELS,
   NATIVE_OPENAI_MODELS,
   SELF_DESCRIBED_NATIVE_OPENAI_MODELS,
@@ -96,6 +106,10 @@ export const DOCUMENTED_NATIVE_OPENAI_ADDITIONS = [
   NATIVE_GPT6_SOL_MODEL, NATIVE_GPT6_LUNA_MODEL,
   // GPT-6.1 Sol needs client_version >= 0.153.0 upstream; older installed catalogs lack it.
   NATIVE_GPT61_SOL_MODEL,
+  // Terra's pinned row has the same client floor and backfills older installed catalogs too.
+  NATIVE_GPT61_TERRA_MODEL,
+  NATIVE_GPT62_SOL_MODEL,
+  NATIVE_GPT62_ASTRA_MODEL,
 ];
 
 export function configuredNativeAliasSlugs(
@@ -111,15 +125,14 @@ export function configuredNativeAliasSlugs(
 }
 
 /**
- * Bare native rows that must be absent, rather than merely hidden, while Desktop native-alias
- * compatibility is active. Codex Desktop's remote allowlist can ignore `visibility: "hide"`;
- * omitting disabled native rows is therefore part of the explicit native-alias opt-in.
+ * Bare native rows omitted by native-alias compatibility or explicit native-omission opt-in.
+ * Codex Desktop's remote allowlist can ignore `visibility: "hide"`.
  */
 export function desktopAllowlistSuppressedNativeSlugs(
-  config: Pick<OcxConfig, "combos" | "disabledModels">,
+  config: Pick<OcxConfig, "combos" | "disabledModels" | "omitDisabledNativeModels">,
 ): Set<string> {
   const suppressed = configuredNativeAliasSlugs(config);
-  if (suppressed.size === 0) return suppressed;
+  if (suppressed.size === 0 && config.omitDisabledNativeModels !== true) return suppressed;
   const disabled = disabledNativeSlugs(config);
   for (const slug of NATIVE_OPENAI_MODELS) {
     if (disabled.has(slug)) suppressed.add(slug);
@@ -206,6 +219,9 @@ export const NATIVE_OPENAI_CONTEXT_OVERRIDES: Record<string, { contextWindow?: n
   // GPT-6.1 Sol's row (openai/codex models.json after #49318) ships 272,000 / 872,000, but OpenAI
   // raised its Codex & Work default to 500,000 on 2026-10-11; the 872,000 ceiling is unchanged.
   [NATIVE_GPT61_SOL_MODEL]: { ...NATIVE_GPT61_SOL_CONTEXT },
+  [NATIVE_GPT61_TERRA_MODEL]: { ...NATIVE_GPT61_TERRA_CONTEXT },
+  [NATIVE_GPT62_SOL_MODEL]: { ...NATIVE_GPT6_CONTEXT, contextWindow: 500_000 },
+  [NATIVE_GPT62_ASTRA_MODEL]: { ...NATIVE_GPT6_CONTEXT },
   // Astra Minor borrows Astra's row, so it inherits Astra's numbers. No account we hold can reach
   // it, so this is inheritance, not a measurement.
   [NATIVE_GPT6_ASTRA_MINOR_MODEL]: { ...NATIVE_GPT6_CONTEXT },
@@ -239,6 +255,13 @@ const PINNED_NATIVE_CAPABILITY_ENTRIES: Map<string, RawEntry> = new Map(
     return entry ? [[slug, entry] as const] : [];
   }),
 );
+
+export function pinnedNativeCapabilityFlag(
+  slug: string, flag: "supports_reasoning_effort_updates" | "supports_experimental_context",
+): boolean | undefined {
+  const value = PINNED_NATIVE_CAPABILITY_ENTRIES.get(slug)?.[flag];
+  return typeof value === "boolean" ? value : undefined;
+}
 
 /**
  * The user-owned levers that set a native window, carried together.
@@ -332,14 +355,15 @@ function longWindowOptInCeiling(slug: string): number | undefined {
   return longWindow;
 }
 
-function narrowToLimits(raw: number | undefined, slug: string, input: NativeContextLimitsInput): number | undefined {
+/** Apply the same per-model opt-in policy to pinned or confirmed roster windows. */
+export function narrowNativeOpenAiContextWindow(raw: number | undefined, slug: string, input: NativeContextLimitsInput): number | undefined {
   if (raw === undefined) return undefined;
   const limit = nativeOpenAiConfiguredContextLimit(slug, input);
+  // A confirmed default is already authoritative. The shipped opt-in ceiling
+  // constrains only a user-requested increase, never that default or a lower cap.
+  if (limit === undefined || limit <= raw) return limit ?? raw;
   const optInCeiling = longWindowOptInCeiling(slug);
-  if (optInCeiling !== undefined) {
-    return Math.min(limit ?? raw, optInCeiling);
-  }
-  return applyProviderContextCap(raw, limit);
+  return optInCeiling === undefined ? raw : Math.max(raw, Math.min(limit, optInCeiling));
 }
 
 export function nativeOpenAiContextWindow(slug: string, limits?: NativeContextLimitsInput): number | undefined {
@@ -347,7 +371,7 @@ export function nativeOpenAiContextWindow(slug: string, limits?: NativeContextLi
     ?? (typeof PINNED_NATIVE_CAPABILITY_ENTRIES.get(slug)?.context_window === "number"
       ? PINNED_NATIVE_CAPABILITY_ENTRIES.get(slug)!.context_window as number
       : undefined);
-  return narrowToLimits(raw, slug, limits);
+  return narrowNativeOpenAiContextWindow(raw, slug, limits);
 }
 
 export function nativeOpenAiMaxOutputTokens(slug: string): number | undefined {
@@ -394,7 +418,7 @@ export function nativeOpenAiMaxInputTokens(slug: string, limits?: NativeContextL
   const raw = NATIVE_OPENAI_CONTEXT_OVERRIDES[slug]?.maxInputTokens;
   if (raw === undefined) return undefined;
   const window = nativeOpenAiContextWindow(slug, limits);
-  const narrowed = narrowToLimits(raw, slug, limits) ?? raw;
+  const narrowed = narrowNativeOpenAiContextWindow(raw, slug, limits) ?? raw;
   return window === undefined ? narrowed : Math.min(narrowed, window);
 }
 
@@ -480,6 +504,24 @@ export function shouldIncludeAccountBoundNativeOpenAi(
     ? { ...provider, authMode: "forward" as const }
     : provider;
   return isCanonicalOpenAiForwardProvider(canonical);
+}
+
+/**
+ * Whether the canonical OpenAI provider can route a bare native selector at all.
+ *
+ * This is the router's own admission for a bare `gpt-*` model (`routeModelInternal`): the
+ * provider is present and not disabled, whatever its auth mode. It is deliberately weaker than
+ * `shouldIncludeAccountBoundNativeOpenAi`, whose exact-account routes additionally require
+ * canonical forward auth, and it deliberately omits `shouldIncludeNativeOpenAi`'s
+ * no-enabled-provider bootstrap exception, which keeps the Codex catalog listable rather than
+ * claiming that any native row can be served.
+ *
+ * Everything that promises a client a selectable model has to use this: a disabled provider is
+ * what makes `NoEnabledOpenAiProviderError` the answer for every bare native id.
+ */
+export function isNativeOpenAiProviderEnabled(config: Pick<OcxConfig, "providers">): boolean {
+  const provider = config.providers[OPENAI_CODEX_PROVIDER_ID];
+  return provider !== undefined && provider.disabled !== true;
 }
 
 /** Whether native ChatGPT/Codex rows belong in this provider configuration. */
@@ -599,6 +641,13 @@ function upstreamNativeEntryForSlug(slug: string): RawEntry | undefined {
   if (!presentation) return undefined; // an alias with no product identity must not ship a wrong one
   alias.display_name = presentation.displayName;
   alias.description = presentation.description;
+  neutralizeBorrowedInstructions(alias);
+  delete alias.availability_nux;
+  return alias;
+}
+
+/** A borrowed row must not claim the source model's identity in its instructions. */
+function neutralizeBorrowedInstructions(alias: RawEntry): void {
   if (typeof alias.base_instructions === "string") {
     alias.base_instructions = neutralizeIdentity(alias.base_instructions);
   }
@@ -611,8 +660,6 @@ function upstreamNativeEntryForSlug(slug: string): RawEntry | undefined {
       };
     }
   }
-  delete alias.availability_nux;
-  return alias;
 }
 
 /** Account-specific grants and prompts are projected from entitlement evidence, never a shared row. */
@@ -716,10 +763,50 @@ export function shouldUpgradeToUpstreamEntry(entry: RawEntry): boolean {
   if (typeof entry.slug !== "string" || !UPSTREAM_NATIVE_ENTRIES.has(entry.slug)) return false;
   if (discoveredNativeOpenAiRow(entry.slug)) return true;
   if (entry.display_name === entry.slug) return true;
+  if (isUnchangedHistoricalConfiguredFallback(entry)) return true;
   // A row this project authored from a guess is not evidence of upstream truth, however genuine
   // its display name looks. Replace it once, from the pin.
   return SELF_AUTHORED_NATIVE_ROWS.has(entry.slug)
     && entry.display_name !== UPSTREAM_NATIVE_ENTRIES.get(entry.slug)?.display_name;
+}
+
+// Before a model had its own pinned row (GPT-6.2 until #8893), a providers.openai.models entry for
+// it borrowed an older Sol row. Promote that fallback to the model's own pin only while every
+// field still holds what the earlier build wrote, so any user edit keeps the row: borrowed fields
+// must equal the template, and build-derived fields must hold the exact values those builds wrote
+// (checked against rows generated at c320932c19^, the commit before GPT-6.2 was pinned).
+const HISTORICAL_CONFIGURED_TEMPLATES = [NATIVE_GPT61_SOL_MODEL, NATIVE_GPT6_SOL_MODEL] as const;
+const HISTORICAL_CONFIGURED_DESCRIPTION = /^OpenAI native model added through providers\.openai\.models; uses GPT-[0-9.]+-Sol capabilities\.$/;
+const IDENTITY_FALLBACK_FIELDS: ReadonlySet<string> = new Set(["slug", "display_name", "description"]);
+// A Map, so a persisted key such as `constructor` never resolves to an inherited property.
+const HISTORICAL_DERIVED_FALLBACK_VALUES: ReadonlyMap<string, ReadonlyArray<unknown>> = new Map<string, ReadonlyArray<unknown>>([
+  ["shell_type", ["unified_exec"]],
+  ["effective_context_window_percent", [95]],
+  ["opencodex_native_source_priority", [1]],
+  // 90% of the 272,000-token window configured natives received.
+  ["auto_compact_token_limit", [244_800]],
+  // Written only when WebSockets were enabled, and then as the template's own value.
+  ["prefer_websockets", [undefined, true]],
+  // Account prompts never reach a borrowed row.
+  ["availability_nux", [undefined]],
+]);
+
+function isUnchangedHistoricalConfiguredFallback(entry: RawEntry): boolean {
+  const slug = entry.slug as string;
+  if (entry.display_name !== configuredNativeOpenAiDisplayName(slug)) return false;
+  if (typeof entry.description !== "string" || !HISTORICAL_CONFIGURED_DESCRIPTION.test(entry.description)) return false;
+  return HISTORICAL_CONFIGURED_TEMPLATES.some(template => {
+    // The projected template is what an earlier build copied, minus fields catalog rows never carry.
+    const borrowed = template === slug ? null : upstreamNativeEntry(template);
+    if (!borrowed) return false;
+    neutralizeBorrowedInstructions(borrowed);
+    const fields = new Set([...Object.keys(entry), ...Object.keys(borrowed)]);
+    return [...fields].every(field => {
+      if (IDENTITY_FALLBACK_FIELDS.has(field)) return true;
+      const derived = HISTORICAL_DERIVED_FALLBACK_VALUES.get(field);
+      return derived ? derived.includes(entry[field]) : Bun.deepEquals(entry[field], borrowed[field]);
+    });
+  });
 }
 
 export function nativeOpenAiSlugs(): string[] {
@@ -813,6 +900,7 @@ export function observedReserveCatalogSource(
   }
   source.slug = NATIVE_RESERVE_MODEL;
   delete source.opencodex_catalog_kind;
+  delete source[ROUTED_ORIGIN_FIELD];
   delete source[RESERVE_METADATA_SOURCE_FIELD];
   delete source[ACCOUNT_BOUND_OBSERVED_NATIVE_MARKER];
   delete source[ACCOUNT_BOUND_OBSERVED_SELECTORS_MARKER];
@@ -850,11 +938,11 @@ export function observedAccountBoundNativeEntries(
  */
 export function accountBoundNativeOpenAiSlugs(
   observedEntries: readonly RawEntry[] = [
-    ...(readCurrentCodexModelsCache()?.models ?? []),
+    ...(readCurrentCodexModelsCache()?.models ?? []).filter(isPlainObject),
     // Existing generated rows are also safe to reuse after a process starts without a cache
     // invalidation pass; bare user-authored catalog rows are intentionally not trusted here.
     ...(readCurrentCodexCatalog()?.models ?? []).filter(entry =>
-      trustedAccountBoundNativeCatalogSlug(entry) !== undefined),
+      isPlainObject(entry) && trustedAccountBoundNativeCatalogSlug(entry) !== undefined),
   ],
 ): string[] {
   const observed = observedEntries.flatMap(entry => {
@@ -875,9 +963,9 @@ export function accountBoundNativeOpenAiSlugs(
 export function accountBoundNativeOpenAiSlugsBySelector(
   config: AccountSelectorConfig,
   observedEntries: readonly RawEntry[] = [
-    ...(readCurrentCodexModelsCache()?.models ?? []),
+    ...(readCurrentCodexModelsCache()?.models ?? []).filter(isPlainObject),
     ...(readCurrentCodexCatalog()?.models ?? []).filter(entry =>
-      trustedAccountBoundNativeCatalogSlug(entry) !== undefined),
+      isPlainObject(entry) && trustedAccountBoundNativeCatalogSlug(entry) !== undefined),
   ],
 ): ReadonlyMap<string, readonly string[]> {
   const selectors = visibleCodexAccountSelectors(config);
@@ -918,7 +1006,7 @@ export function observedAccountBoundNativeOpenAiSlugs(
 
 function catalogNativeSlugs(): string[] {
   const cat = readCurrentCatalogOrCache();
-  const models = cat?.models ?? [];
+  const models = (cat?.models ?? []).filter(isPlainObject);
   const live = models.flatMap(entry => {
     const slug = typeof entry.slug === "string" ? entry.slug : "";
     return !slug.includes("/") && SUPPORTED_NATIVE_OPENAI_SLUGS.has(slug) ? [slug] : [];

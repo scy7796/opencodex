@@ -3,6 +3,9 @@
 import { normalizeHashPath, splitHashQuery } from "./hash-routing";
 
 export type Page =
+  | "home"
+  | "setup"
+  | "advanced"
   | "dashboard"
   | "startup"
   | "providers"
@@ -19,6 +22,9 @@ export type Page =
   | "claude";
 
 export const VALID_PAGES = new Set<Page>([
+  "home",
+  "setup",
+  "advanced",
   "dashboard",
   "startup",
   "providers",
@@ -61,7 +67,8 @@ export function readPageFromHash(hash?: string): Page {
   if (raw === "integrations/claude" || raw === "integrations/claude/desktop") return "claude";
   // Claude accounts live on Providers now; the old Account sub-tab bookmark opens them there.
   if (raw === "claude/account") return "providers";
-  return VALID_PAGES.has(pageId) ? pageId : "dashboard";
+  // No hash (or an unknown one) opens Home, the v2 landing page.
+  return VALID_PAGES.has(pageId) ? pageId : "home";
 }
 
 /**
@@ -85,11 +92,11 @@ export function canonicalHashPath(hash: string): string {
 export const DASHBOARD_TAB_HASHES = ["dashboard/providers", "dashboard/models"] as const;
 
 /**
- * Models owns four tabs: the catalog, Combos, Routing, and Compatibility. The catalog
- * is the bare `#models`, so it has no suffix entry here - same convention Dashboard
+ * Models owns five tabs: the catalog, Overall, Combos, Routing, and Compatibility. The
+ * catalog is the bare `#models`, so it has no suffix entry here - same convention Dashboard
  * uses for Overview and Logs uses for the log list.
  */
-export const MODELS_TAB_HASHES = ["models/combos", "models/routing", "models/compatibility"] as const;
+export const MODELS_TAB_HASHES = ["models/overall", "models/combos", "models/routing", "models/compatibility"] as const;
 /** Action deep link that opens the editable JEV Auto template in the Combos tab. */
 export const JEV_AUTO_CREATE_HASH = "models/combos/jev-auto";
 
@@ -129,6 +136,7 @@ export const INTEGRATION_TAB_HASHES = [
   "integrations/claude/desktop",
   "integrations/grok",
   "integrations/cursor",
+  "integrations/antigravity",
   "integrations/opencode",
   "integrations/pi",
   "integrations/gentle-shell",
@@ -149,6 +157,10 @@ export const INTEGRATION_TAB_HASHES = [
   "integrations/kilo",
   "integrations/droid",
   "integrations/qoder",
+  "integrations/qoder-cn",
+  "integrations/workbuddy",
+  "integrations/workbuddy-ai",
+  "integrations/t3code",
 ] as const;
 
 /**
@@ -167,8 +179,9 @@ export function hashBelongsToPage(rawHash: string, page: Page): boolean {
   return rawHash === page
     || (page === "claude" && ["claude/code", "claude/desktop"].includes(rawHash))
     || (page === "logs" && rawHash === "logs/debug")
+    || (page === "startup" && rawHash === "startup/desktop")
     || (page === "usage" && rawHash === "usage/companion")
-    || (page === "codex-set" && (rawHash === "codex-set/prompt" || rawHash === "codex-set/desktop"))
+    || (page === "codex-set" && (rawHash === "codex-set/prompt" || rawHash === "codex-set/desktop" || rawHash === "codex-set/cli"))
     || (page === "models" && (
       (MODELS_TAB_HASHES as readonly string[]).includes(rawHash)
       || rawHash === JEV_AUTO_CREATE_HASH

@@ -1,9 +1,11 @@
 import { clearableDeadline } from "../lib/abort";
+import { inheritAdapterSupportExecutor } from "../lib/executor-physical-send-receipt";
 import { sendTrackingRequestSlot } from "../providers/request-pacing";
 import type { ProviderFetch } from "../server/responses/fetch-helpers";
 
 /** One iteration's cumulative header budget; only local pacing admission pauses its clock. */
 export function pacingHeaderDeadline(timeoutMs: number, parent: AbortSignal) {
+  const disabled = timeoutMs <= 0;
   const controller = new AbortController();
   const signal = AbortSignal.any([parent, controller.signal]);
   let remainingMs = timeoutMs;
@@ -18,7 +20,7 @@ export function pacingHeaderDeadline(timeoutMs: number, parent: AbortSignal) {
   current.signal.addEventListener("abort", relayExpiry, { once: true });
 
   const pause = () => {
-    if (cleared || pacingWaits++ > 0) return;
+    if (disabled || cleared || pacingWaits++ > 0) return;
     remainingMs = Math.max(0, remainingMs - (performance.now() - armedAt));
     current.clear();
     current.signal.removeEventListener("abort", relayExpiry);
@@ -26,7 +28,7 @@ export function pacingHeaderDeadline(timeoutMs: number, parent: AbortSignal) {
     if (remainingMs === 0 && !signal.aborted) controller.abort(timeoutReason);
   };
   const resume = () => {
-    if (cleared || --pacingWaits > 0 || signal.aborted) return;
+    if (disabled || cleared || --pacingWaits > 0 || signal.aborted) return;
     armedAt = performance.now();
     current = clearableDeadline(remainingMs, parent);
     current.signal.addEventListener("abort", relayExpiry, { once: true });
@@ -41,9 +43,17 @@ export function pacingHeaderDeadline(timeoutMs: number, parent: AbortSignal) {
       current.signal.removeEventListener("abort", relayExpiry);
     },
     /** Preserve the pacing seams used by adapter physical-send helpers, without double admission. */
-    pacedFetch(executor: typeof globalThis.fetch): typeof globalThis.fetch {
+    pacedFetch(executor: typeof globalThis.fetch, onDispatch?: () => void): typeof globalThis.fetch {
       const pacing = executor as ProviderFetch;
-      if (!pacing.waitForPacing) return executor;
+      if (!pacing.waitForPacing) {
+        if (!onDispatch) return executor;
+        return ((input, init) => {
+          signal.throwIfAborted();
+          init?.signal?.throwIfAborted();
+          onDispatch();
+          return executor(input, init);
+        }) as typeof globalThis.fetch;
+      }
       const waitForPacing: NonNullable<ProviderFetch["waitForPacing"]> = async (sendSignal) => {
         pause();
         try {
@@ -58,10 +68,12 @@ export function pacingHeaderDeadline(timeoutMs: number, parent: AbortSignal) {
         return sendTrackingRequestSlot(slot, () => {
           signal.throwIfAborted();
           init?.signal?.throwIfAborted();
+          onDispatch?.();
           return unpacedFetch(input, init);
         });
       };
-      return Object.assign(wrapped, { preconnect: executor.preconnect, waitForPacing, unpacedFetch }) as ProviderFetch;
+      const paced = Object.assign(wrapped, { preconnect: executor.preconnect, waitForPacing, unpacedFetch }) as ProviderFetch;
+      return inheritAdapterSupportExecutor(paced, executor);
     },
   };
 }

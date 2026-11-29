@@ -7,6 +7,7 @@ import { LanguageProvider } from "../src/i18n/provider";
 import { clearClientResourceStoresForTests, invalidateClientResource } from "../src/client-resource";
 import { readSessionListCacheEntry, writeSessionListCacheEntry } from "../src/session-list-cache";
 import { parseComboList } from "../src/combo-workspace-data";
+import { chooseOption, selectOptionValues, selectTrigger, selectValue } from "./helpers/custom-select";
 
 const API_BASE = "http://localhost";
 const CACHE_KEY = `ocx.combos.workspace.v2:${API_BASE}`;
@@ -115,19 +116,15 @@ function imageSwitch(scope: ParentNode = container) {
 }
 function expectImages(supported: boolean, scope: ParentNode = container) {
   expect(imageSwitch(scope).disabled).toBe(!supported);
-  expect(imageSwitch(scope).getAttribute("aria-pressed")).toBe(String(supported));
+  expect(imageSwitch(scope).getAttribute("aria-checked")).toBe(String(supported));
 }
-function effortValues(selector = "#cwi-effort") {
-  const control = container.querySelector<HTMLSelectElement>(selector);
-  expect(control).not.toBeNull();
-  return [...control!.options].map(option => option.value);
+/** The effort picker's option values (the app's Select, opened and closed to read them). */
+async function effortValues(selector = "#cwi-effort") {
+  return selectOptionValues(selectTrigger(container, selector));
 }
+const MODEL = '[role="combobox"][aria-label="Model"]';
 async function chooseProvider(provider: string, scope: ParentNode = container) {
-  const control = scope.querySelector<HTMLSelectElement>('select[aria-label="Provider"]')!;
-  await act(async () => {
-    control.value = provider;
-    control.dispatchEvent(new testWindow.Event("change", { bubbles: true }));
-  });
+  await chooseOption(selectTrigger(scope, '[role="combobox"][aria-label="Provider"]'), provider);
 }
 
 test("a disabled image-capable target enables the Image switch and stays visible in its selected row", async () => {
@@ -135,8 +132,8 @@ test("a disabled image-capable target enables the Image switch and stays visible
   await mount();
   await openDetail();
   expectImages(true);
-  expect(container.querySelector<HTMLSelectElement>('select[aria-label="Model"]')!.value).toBe("hidden");
-  expect(effortValues()).toEqual(["", "low", "high"]);
+  expect(selectValue(selectTrigger(container, MODEL))).toBe("hidden");
+  expect(await effortValues()).toEqual(["", "low", "high"]);
 });
 
 // Text-capable members are covered by the Vision Sidecar, so they keep images on.
@@ -177,7 +174,7 @@ for (const provider of ["vision", "text"]) {
     // The text row is sidecar-eligible, so both resolve to an enabled Image switch;
     // the provider still decides which reasoning ladder applies.
     expectImages(true);
-    expect(effortValues()).toEqual(provider === "vision" ? ["", "low", "high"] : ["", "high", "xhigh"]);
+    expect(await effortValues()).toEqual(provider === "vision" ? ["", "low", "high"] : ["", "high", "xhigh"]);
   });
 }
 
@@ -185,7 +182,7 @@ test("disabled targets contribute their differing reasoning ladders to the inter
   mockCatalog([hiddenImage, { ...textModel, disabled: true }], [target(hiddenImage), target(textModel)]);
   await mount();
   await openDetail();
-  expect(effortValues()).toEqual(["", "high"]);
+  expect(await effortValues()).toEqual(["", "high"]);
 });
 
 for (const mode of ["strict", "adaptive"] as const) {
@@ -194,10 +191,10 @@ for (const mode of ["strict", "adaptive"] as const) {
       [target(hiddenImage), target(textModel)], { reasoningEffortMode: mode });
     await mount();
     await openDetail();
-    expect(effortValues()).toEqual(mode === "strict" ? [""] : ["", "low", "high"]);
+    expect(await effortValues()).toEqual(mode === "strict" ? [""] : ["", "low", "high"]);
     const adaptive = container.querySelector<HTMLButtonElement>('button[aria-label="Adaptive reasoning ladder"]')!;
     await act(async () => { adaptive.click(); });
-    expect(effortValues()).toEqual(mode === "strict" ? ["", "low", "high"] : [""]);
+    expect(await effortValues()).toEqual(mode === "strict" ? ["", "low", "high"] : [""]);
   });
 }
 
@@ -213,18 +210,15 @@ test("hidden models including the provider default appear once in new and existi
   mockCatalog([hiddenImage, { ...hiddenImage, id: "visible", disabled: false }], [target(hiddenImage)], {}, { vision: "hidden" });
   await mount();
   await openDetail();
-  expect(container.querySelector<HTMLSelectElement>('select[aria-label="Model"]')!.value).toBe("hidden");
+  expect(selectValue(selectTrigger(container, MODEL))).toBe("hidden");
   await act(async () => { container.querySelector<HTMLButtonElement>('button[aria-label="Add combo"]')!.click(); });
   const dialog = container.querySelector("dialog")!;
   await chooseProvider("vision", dialog);
-  const options = [...dialog.querySelector<HTMLSelectElement>('select[aria-label="Model"]')!.options].map(option => option.value);
+  const options = await selectOptionValues(selectTrigger(dialog, MODEL));
   expect(options).toEqual(["", "hidden", "visible"]);
-  const model = dialog.querySelector<HTMLSelectElement>('select[aria-label="Model"]')!;
-  await act(async () => {
-    model.value = "hidden";
-    model.dispatchEvent(new testWindow.Event("change", { bubbles: true }));
-  });
-  expect(model.value).toBe("hidden");
+  const model = selectTrigger(dialog, MODEL);
+  await chooseOption(model, "hidden");
+  expect(selectValue(model)).toBe("hidden");
   expectImages(true, dialog);
 });
 
@@ -239,7 +233,7 @@ test("all-hidden catalogs remain selectable and old filtered caches are ignored"
   await act(async () => { container.querySelector<HTMLButtonElement>('button[aria-label="Add combo"]')!.click(); });
   const dialog = container.querySelector("dialog")!;
   await chooseProvider("vision", dialog);
-  expect([...dialog.querySelector<HTMLSelectElement>('select[aria-label="Model"]')!.options].map(option => option.value))
+  expect(await selectOptionValues(selectTrigger(dialog, MODEL)))
     .toEqual(["", "hidden", "other"]);
 });
 
@@ -257,18 +251,104 @@ test("editing can select and save a hidden model without changing its visibility
   }) as typeof fetch;
   await mount();
   await openDetail();
-  const model = container.querySelector<HTMLSelectElement>('select[aria-label="Model"]')!;
-  expect([...model.options].map(option => option.value)).toEqual(["", "hidden", "visible"]);
-  await act(async () => {
-    model.value = "hidden";
-    model.dispatchEvent(new testWindow.Event("change", { bubbles: true }));
-  });
+  const model = selectTrigger(container, MODEL);
+  expect(await selectOptionValues(model)).toEqual(["", "hidden", "visible"]);
+  await chooseOption(model, "hidden");
   const save = container.querySelector<HTMLButtonElement>("#cwi-edit-save")!;
   expect(save.disabled).toBe(false);
   await act(async () => { save.click(); });
   expect(writes).toHaveLength(1);
   expect(writes[0]).toMatchObject({ path: "/api/combos", body: { combo: { targets: [target(hiddenImage)] } } });
   expect(hiddenImage.disabled).toBe(true);
+});
+
+test("revision conflict reloads and keeps the dashboard draft", async () => {
+  const visible = { ...hiddenImage, id: "visible", disabled: false };
+  mockCatalog([hiddenImage, visible], [target(visible)], { revision: "old" });
+  const fetchCatalog = globalThis.fetch;
+  let writes = 0;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (init?.method === "PUT") {
+      writes++;
+      expect(JSON.parse(String(init.body)).ifRevision).toBe("old");
+      return Response.json({ code: "combo_revision_conflict" }, { status: 409 });
+    }
+    if (writes && new URL(String(input)).pathname === "/api/combos") return Response.json({ combos: [combo([target(visible)], { revision: "new" })] });
+    return fetchCatalog(input, init);
+  }) as typeof fetch;
+  await mount();
+  await openDetail();
+  await chooseOption(selectTrigger(container, MODEL), "hidden");
+  await act(async () => { container.querySelector<HTMLButtonElement>("#cwi-edit-save")!.click(); });
+  await act(async () => { await new Promise<void>(resolve => testWindow.setTimeout(resolve, 0)); });
+  expect(writes).toBe(1);
+  expect(selectValue(selectTrigger(container, MODEL))).toBe("hidden");
+  expect(container.textContent).toContain("The saved settings changed on this server while you were editing");
+});
+
+test("a combo removed on the server keeps the draft and Recreate creates it only if the id is free", async () => {
+  const visible = { ...hiddenImage, id: "visible", disabled: false };
+  mockCatalog([hiddenImage, visible], [target(visible)], { revision: "old" });
+  const fetchCatalog = globalThis.fetch;
+  const bodies: Array<Record<string, unknown>> = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (init?.method === "PUT") {
+      const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+      bodies.push(body);
+      if (bodies.length === 1) return Response.json({ code: "combo_revision_conflict" }, { status: 409 });
+      return Response.json({ success: true, id: body.id, model: "combo/" + String(body.id), combo: { ...(body.combo as object), revision: "recreated" } });
+    }
+    if (bodies.length === 1 && new URL(String(input)).pathname === "/api/combos") return Response.json({ combos: [] });
+    return fetchCatalog(input, init);
+  }) as typeof fetch;
+  await mount();
+  await openDetail();
+  await chooseOption(selectTrigger(container, MODEL), "hidden");
+  await act(async () => { container.querySelector<HTMLButtonElement>("#cwi-edit-save")!.click(); });
+  await act(async () => { await new Promise<void>(resolve => testWindow.setTimeout(resolve, 0)); });
+  expect(bodies[0]!.ifRevision).toBe("old");
+  expect(selectValue(selectTrigger(container, MODEL))).toBe("hidden");
+  expect(container.textContent).toContain("This combo was removed on this server while you were editing");
+  expect(container.querySelector("#cwi-edit-save")?.textContent).toBe("Recreate");
+  await act(async () => { container.querySelector<HTMLButtonElement>("#cwi-edit-save")!.click(); });
+  await act(async () => { await new Promise<void>(resolve => testWindow.setTimeout(resolve, 0)); });
+  expect(bodies).toHaveLength(2);
+  expect(bodies[1]).not.toHaveProperty("ifRevision");
+  expect(bodies[1]).not.toHaveProperty("renameFrom");
+  expect(bodies[1]!.ifAbsent).toBe(true);
+  expect((bodies[1]!.combo as { targets: Array<{ model: string }> }).targets.map(t => t.model)).toEqual(["hidden"]);
+});
+
+test("Add creates only if the id is free and keeps the dialog when another client took it", async () => {
+  const visible = { ...hiddenImage, id: "visible", disabled: false };
+  mockCatalog([hiddenImage, visible], [target(visible)]);
+  const fetchCatalog = globalThis.fetch;
+  const bodies: Array<Record<string, unknown>> = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (init?.method === "PUT") {
+      bodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+      return Response.json({ code: "combo_revision_conflict" }, { status: 409 });
+    }
+    return fetchCatalog(input, init);
+  }) as typeof fetch;
+  await mount();
+  await act(async () => { container.querySelector<HTMLButtonElement>('button[aria-label="Add combo"]')!.click(); });
+  const dialog = container.querySelector("dialog")!;
+  const idInput = dialog.querySelector<HTMLInputElement>("#cwi-new-id")!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(testWindow.HTMLInputElement.prototype, "value")!.set!.call(idInput, "fresh");
+    idInput.dispatchEvent(new testWindow.Event("input", { bubbles: true }));
+  });
+  await chooseProvider("vision", dialog);
+  await chooseOption(selectTrigger(dialog, MODEL), "visible");
+  const create = [...dialog.querySelectorAll<HTMLButtonElement>(".cwi-modal-actions button")].find(button => button.textContent === "Create combo")!;
+  await act(async () => { create.click(); });
+  await act(async () => { await new Promise<void>(resolve => testWindow.setTimeout(resolve, 0)); });
+  expect(bodies).toHaveLength(1);
+  expect(bodies[0]).toMatchObject({ id: "fresh", ifAbsent: true });
+  expect(bodies[0]).not.toHaveProperty("ifRevision");
+  expect(container.querySelector("dialog")).not.toBeNull();
+  expect(container.querySelector("dialog")!.textContent).toContain("A combo with this id already exists.");
 });
 
 test("JEV decision model suggestions include hidden models but exclude the JEV combo itself", async () => {
@@ -287,7 +367,7 @@ test("a default missing from the catalog still gets a picker placeholder", async
   await act(async () => { container.querySelector<HTMLButtonElement>('button[aria-label="Add combo"]')!.click(); });
   const dialog = container.querySelector("dialog")!;
   await chooseProvider("lagged", dialog);
-  expect([...dialog.querySelector<HTMLSelectElement>('select[aria-label="Model"]')!.options].map(option => option.value)).toEqual(["", "missing-default"]);
+  expect(await selectOptionValues(selectTrigger(dialog, MODEL))).toEqual(["", "missing-default"]);
   expectImages(false, dialog);
 });
 
@@ -317,7 +397,29 @@ test("cache remount and live revalidation preserve hidden-target capabilities", 
   await act(async () => { release(); });
   expect(container.querySelector(".combos-workspace-shell-body")!.getAttribute("aria-busy")).toBe("false");
   expectImages(true);
-  expect(effortValues()).toEqual(["", "low", "high"]);
+  expect(await effortValues()).toEqual(["", "low", "high"]);
+});
+
+test("the open workspace refreshes routing revision on its polling tick", async () => {
+  const api = mockCatalog([hiddenImage], [target(hiddenImage)]);
+  const originalSetInterval = globalThis.setInterval;
+  const ticks: Array<() => void> = [];
+  globalThis.setInterval = ((callback: TimerHandler, delay?: number, ...args: unknown[]) => {
+    if (delay === 60_000 && typeof callback === "function") ticks.push(() => callback(...args));
+    return originalSetInterval(callback, delay, ...args);
+  }) as typeof setInterval;
+  try {
+    await mount();
+    await openDetail();
+    const before = readSessionListCacheEntry<{ routingRevision: string }>(CACHE_KEY)!.data.routingRevision;
+    expect(ticks.length).toBeGreaterThan(0);
+    await act(async () => { for (const tick of ticks) tick(); });
+    expect(api.requests()).toBe(2);
+    const after = readSessionListCacheEntry<{ routingRevision: string }>(CACHE_KEY)!.data.routingRevision;
+    expect(Number(after)).toBeGreaterThan(Number(before));
+  } finally {
+    globalThis.setInterval = originalSetInterval;
+  }
 });
 
 test("an older cache entry without capabilityModels uses its models metadata", async () => {
@@ -329,7 +431,7 @@ test("an older cache entry without capabilityModels uses its models metadata", a
   await mount(false);
   await openDetail();
   expectImages(true);
-  expect(effortValues()).toEqual(["", "low", "high"]);
+  expect(await effortValues()).toEqual(["", "low", "high"]);
 });
 
 test("the add panel retains image and effort metadata after a selected model becomes disabled", async () => {
@@ -340,13 +442,13 @@ test("the add panel retains image and effort metadata after a selected model bec
   const dialog = container.querySelector("dialog")!;
   await chooseProvider("vision", dialog);
   expectImages(true, dialog);
-  expect(effortValues("#cwi-new-effort")).toEqual(["", "low", "high"]);
+  expect(await effortValues("#cwi-new-effort")).toEqual(["", "low", "high"]);
   row.disabled = true;
   row.reasoningEfforts = [];
   await act(async () => { invalidateClientResource(CACHE_KEY); });
   expectImages(true, dialog);
-  expect(effortValues("#cwi-new-effort")).toEqual([""]);
-  expect(dialog.querySelector<HTMLSelectElement>('select[aria-label="Model"]')!.value).toBe("hidden");
+  expect(await effortValues("#cwi-new-effort")).toEqual([""]);
+  expect(selectValue(selectTrigger(dialog, MODEL))).toBe("hidden");
   await act(async () => { dialog.querySelector<HTMLButtonElement>('button[aria-label="Adaptive reasoning ladder"]')!.click(); });
-  expect(effortValues("#cwi-new-effort")).toEqual(["", "low", "medium", "high", "xhigh", "max", "ultra"]);
+  expect(await effortValues("#cwi-new-effort")).toEqual(["", "low", "medium", "high", "xhigh", "max", "ultra"]);
 });

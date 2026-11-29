@@ -8,22 +8,45 @@ import type { ProviderRequestSlot } from "../providers/request-pacing";
 /** Metadata about the caller's incoming request, for auth-forwarding adapters. */
 export interface IncomingMeta {
   headers: Headers;
+  /** Client ingress transport, carried from the Responses bridge. */
+  inboundTransport?: "websocket";
+  /** Internal ACP refusal signal from the original HTTP turn. */
+  agyAcpUnattendedHttpTurn?: boolean;
   /** Canonical routed provider identity for provider-specific wire fields. */
   providerName?: string;
+  /** Trusted caller has durable structural replay ownership for earlier completed tools. */
+  completedToolBlocks?: boolean;
   translatorBudget: TranslatorBudget;
   abortSignal?: AbortSignal;
   /** Lease acquired before the response is committed; the physical send transfers it to its body. */
   pacingSlot?: ProviderRequestSlot;
+  /** Internal queued rebuild already owns the outer provider fetch admission. */
+  dispatchPacingHeld?: boolean;
   /** Combo children must surface a pre-output refusal so the selector can try the next target. */
   comboAttempt?: boolean;
+  /**
+   * Subagent fallback selected this route (request-prepare records the decision). A typed fact, never
+   * inferred from headers or models; the Antigravity ACP provider refuses such turns (plan 080).
+   */
+  subagentFallback?: boolean;
+  /**
+   * A combo's internal decision call (JEV) dispatched this turn. Combo machinery, not a person; it is
+   * not a combo member, so it has its own fact. The Antigravity ACP provider refuses it (plan 080).
+   */
+  internalDecisionCall?: boolean;
   /**
    * Provider-scoped fetch prepared by the Responses router. Stateful transports that emit more
    * than one physical HTTP request per logical turn must reuse it so every request participates in
    * the same pacing queue and custom provider fetch seam.
+   * Native sockets require explicit socket-route authority; HTTP transparency is insufficient.
    */
   providerFetch?: typeof globalThis.fetch;
   /** Synchronous selection fence for adapter-owned sends; call after async setup, before dispatch. */
   beforePhysicalSend?: () => void;
+  /** Recheck credential authority without recording a physical dispatch. */
+  beforeCredentialSend?: () => void;
+  /** Router-owned receipt at the guarded provider executor's physical dispatch boundary. */
+  onGuardedDispatch?: () => void;
   /**
    * Image-normalization ladder bias for upstream-413 tightened retries: every image
    * starts one tier lower (devlog/260714_image_normalization_pipeline/030). Consumed by
@@ -53,12 +76,18 @@ export interface IncomingMeta {
   onRecoveryWithheld?: (withheld: { reason: AttemptRecoveryWithheld }) => void;
 }
 
+export interface AdapterStreamContext {
+  /** Per-exchange authority: this parser feeds a bridge with signed structural output IDs. */
+  completedToolBlocks?: boolean;
+}
+
 export interface ProviderAdapter {
   name: string;
 
   /**
-   * This adapter reports every physical inference send through `IncomingMeta.onPhysicalSend`,
-   * including its first.
+   * This adapter reports every physical inference send, including its first, through
+   * `IncomingMeta.onPhysicalSend`. A `fetchResponse` adapter using its own executor can also
+   * opt in by calling `AdapterFetchContext.onPhysicalSend` after its final dispatch guards.
    *
    * The caller normally logs the first send before handing control over, which is correct for a
    * transport whose sends it can see. An adapter that admits its own sends through the shared
@@ -67,6 +96,9 @@ export interface ProviderAdapter {
    * boundary where it is actually dispatched.
    */
   reportsPhysicalSends?: boolean;
+
+  /** Upper bound on physical sends for one hosted-tool model iteration. */
+  hostedIterationSendLimit?: number;
 
   /**
    * Convert an already-read provider HTTP error into client-safe text. This hook must be pure and
@@ -106,6 +138,7 @@ export interface ProviderAdapter {
     response: Response,
     budget: TranslatorBudget,
     tierMetadata?: AdapterTierMetadata,
+    streamContext?: AdapterStreamContext,
   ): AsyncGenerator<AdapterEvent>;
   parseResponse?(
     response: Response,
@@ -127,6 +160,10 @@ export interface AdapterRequest {
     method: string;
     headers: Record<string, string>;
     body: string;
+    /** Caller tool identities replaced by hosted tools in this exact build; empty clears prior builds. */
+    hostedToolSubstitutions?: ReadonlyArray<{ name: string; namespace?: string; callType: string }>;
+    /** Exact final wire model, captured before serialization for model-scoped transport gates. */
+    outboundModelId?: string;
     /** Final upstream wire names of custom tools lowered to functions while building this request. */
     convertedRoutedCustomToolNames?: ReadonlySet<string>;
     /** Native custom-tool wire names authorized for representation-only response repair. */
@@ -177,7 +214,7 @@ export interface AdapterFetchContext {
   kiroPreferAccountFailover?: boolean;
   /** Remains attached to the returned response body after the response headers arrive. */
   abortSignal?: AbortSignal;
-  /** Deadline for receiving response headers on each attempt, not for consuming the response body. */
+  /** Response-header deadline per attempt; non-positive disables it. Body cancellation stays linked. */
   timeoutMs?: number;
   /** Return final non-2xx responses untouched so the caller can own the error-body read. */
   returnRawErrors?: boolean;

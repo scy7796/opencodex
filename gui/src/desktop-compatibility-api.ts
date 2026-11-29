@@ -1,6 +1,9 @@
+import { fetchApiSessionValidation, fetchDesktopSession } from "./api";
+import { discardResponseBody, withFetchDeadline } from "./bounded-fetch";
+import { PairingError } from "./connect-pairing-transport";
 export type CertificateState = "missing" | "invalid" | "expired" | "renewal-required" | "prepared" | "trusted" | "unknown";
 export interface CompatibilityCertificate {
-  supported: boolean; state: CertificateState; fingerprint?: string; expiresAt?: number; renewalDue: boolean; busy: string | null;
+  supported: boolean; state: CertificateState; fingerprint?: string; expiresAt?: number; renewalDue: boolean; busy: string | null; mutationAuthorized?: boolean;
 }
 export interface CompatibilityRuntime {
   supported: boolean; phase: "off" | "starting" | "running" | "stopping" | "cleanup-required"; running: boolean;
@@ -23,6 +26,7 @@ export class CompatibilityApiError extends Error {
   constructor(code: string) { super(code); this.code = code; }
 }
 async function reply(response: Response): Promise<Record<string, unknown>> {
+  if (response.status === 401) { await response.body?.cancel(); throw new CompatibilityApiError("desktop_authorization_required"); }
   let value: unknown; try { value = await response.json(); } catch { throw new CompatibilityApiError("invalid_response"); }
   if (!object(value)) throw new CompatibilityApiError("invalid_response");
   if (!response.ok || value.ok !== true) {
@@ -40,7 +44,7 @@ export async function readCompatibilityStartupSettings(apiBase: string, signal: 
   return parseStartupSettings((await reply(await fetch(apiBase + ROOT + "settings", { signal }))).settings);
 }
 export async function saveCompatibilityStartupSettings(apiBase: string, current: CompatibilityStartupSettings, enabled: boolean, signal: AbortSignal): Promise<CompatibilityStartupSettings> {
-  return parseStartupSettings((await reply(await fetch(apiBase + ROOT + "settings", { method: "POST", signal,
+  return parseStartupSettings((await reply(await fetchDesktopSession(apiBase + ROOT + "settings", { method: "POST", signal,
     headers: { "content-type": "application/json" }, body: JSON.stringify({ startOnProxyStart: enabled, revision: current.revision, confirmed: true }) }))).settings);
 }
 export function parseCompatibilityCertificate(value: unknown): CompatibilityCertificate {
@@ -49,6 +53,7 @@ export function parseCompatibilityCertificate(value: unknown): CompatibilityCert
   if (value.fingerprint !== undefined && (typeof value.fingerprint !== "string" || !/^[A-F0-9]{64}$/.test(value.fingerprint))) throw new CompatibilityApiError("invalid_certificate_status");
   if (value.expiresAt !== undefined && (typeof value.expiresAt !== "number" || !Number.isFinite(value.expiresAt) || Math.abs(value.expiresAt) > 8.64e15)) throw new CompatibilityApiError("invalid_certificate_status");
   return { supported: value.supported, state: value.state as CertificateState, busy: value.busy,
+    ...(typeof value.mutationAuthorized === "boolean" ? { mutationAuthorized: value.mutationAuthorized } : {}),
     ...(value.fingerprint === undefined ? {} : { fingerprint: value.fingerprint as string }),
     ...(value.expiresAt === undefined ? {} : { expiresAt: value.expiresAt as number }), renewalDue: value.renewalDue === true };
 }
@@ -70,7 +75,7 @@ export function parseCompatibilityRuntime(value: unknown): CompatibilityRuntime 
         || !(assessment.observedVersion === null || version(assessment.observedVersion))
         || typeof assessment.verified !== "boolean"
         || !Number.isSafeInteger(assessment.completedAt) || Number(assessment.completedAt) < 0 || Number(assessment.completedAt) > 8.64e15
-        || assessment.verified === true && assessment.observedVersion !== assessment.assessedVersion) throw new CompatibilityApiError("invalid_runtime_status");
+        || assessment.verified === true && assessment.observedVersion === null) throw new CompatibilityApiError("invalid_runtime_status");
       runtime.buildAssessment = { assessedVersion: assessment.assessedVersion as string,
         observedVersion: assessment.observedVersion === null ? null : assessment.observedVersion as string,
         verified: assessment.verified as boolean, completedAt: assessment.completedAt as number };
@@ -99,6 +104,22 @@ export async function readCompatibilityRuntime(apiBase: string, signal: AbortSig
 export async function readCompatibilityCertificate(apiBase: string, signal: AbortSignal): Promise<CompatibilityCertificate> {
   return parseCompatibilityCertificate((await reply(await fetch(apiBase + ROOT + "certificate", { signal }))).certificate);
 }
+/** Read the candidate session's authority without automatic renewal or a mutation. */
+export async function validateCompatibilityPairing(apiBase: string, signal: AbortSignal): Promise<void> {
+  try {
+    await withFetchDeadline(10000, signal, async deadline => {
+      const response = await fetchApiSessionValidation("machine", apiBase + ROOT + "certificate", { signal: deadline });
+      if (response.status === 401 || response.status === 403) { discardResponseBody(response); throw new PairingError("refused"); }
+      const certificate = parseCompatibilityCertificate((await reply(response)).certificate);
+      deadline.throwIfAborted();
+      if (certificate.mutationAuthorized !== true) throw new PairingError("refused");
+    });
+  } catch (error) {
+    signal.throwIfAborted();
+    if (error instanceof PairingError) throw error;
+    throw new PairingError(error instanceof CompatibilityApiError ? "invalid-response" : "unreachable");
+  }
+}
 export async function readCompatibilitySnapshot(apiBase: string, signal: AbortSignal): Promise<CompatibilitySnapshot> {
   const [certificate, runtime] = await Promise.all([
     readCompatibilityCertificate(apiBase, signal),
@@ -109,9 +130,25 @@ export async function readCompatibilitySnapshot(apiBase: string, signal: AbortSi
 /** Exactly one POST. Network ambiguity is resolved by a later status read, never automatic replay. */
 export async function runCompatibilityAction(apiBase: string, action: CompatibilityAction, signal: AbortSignal): Promise<void> {
   if (action.target === "certificate" && action.action !== "prepare" && (!action.fingerprint || !/^[A-F0-9]{64}$/.test(action.fingerprint))) throw new CompatibilityApiError("certificate_fingerprint_required");
-  await reply(await fetch(apiBase + ROOT + action.target, { method: "POST", signal, headers: { "content-type": "application/json" },
+  await reply(await fetchDesktopSession(apiBase + ROOT + action.target, { method: "POST", signal, headers: { "content-type": "application/json" },
     body: JSON.stringify({ action: action.action, confirmed: true,
       ...(action.target === "certificate" && action.action !== "prepare" ? { fingerprint: action.fingerprint } : {}),
       ...(action.target === "runtime" && action.action === "apply" ? { accountWideConsent: true } : {}) }),
   }));
+}
+
+export interface DesktopAuthorization { supported: boolean; authorized: boolean; rememberedSession?: boolean }
+export async function readDesktopAuthorization(apiBase: string, signal: AbortSignal): Promise<DesktopAuthorization> {
+  const value = await reply(await fetchDesktopSession(apiBase + ROOT + "authorization", { signal, cache: "no-store" }));
+  if (typeof value.authorized !== "boolean" || typeof value.supported !== "boolean") throw new CompatibilityApiError("invalid_response");
+  return { supported: value.supported, authorized: value.authorized, rememberedSession: value.rememberedSession === true };
+}
+/** Consumes a fresh code once, then checks Desktop scope; it never repeats the user's old action. */
+export async function authorizeDesktop(apiBase: string, grant: string, signal: AbortSignal): Promise<DesktopAuthorization> {
+  if (!/^ocx_pair_[A-Za-z0-9_-]{43}$/.test(grant)) throw new CompatibilityApiError("invalid_request");
+  await reply(await fetchDesktopSession(apiBase + ROOT + "authorization", { method: "POST", signal,
+    headers: { "content-type": "application/json" }, body: JSON.stringify({ grant }) }));
+  const actual = await readDesktopAuthorization(apiBase, signal);
+  if (!actual.authorized) throw new CompatibilityApiError("desktop_authorization_required");
+  return actual;
 }

@@ -50,7 +50,7 @@ import {
 import type { OcxClaudeCodeConfig, OcxClaudeDesktopProfile, OcxConfig, OcxCustomModel, OcxProviderConfig } from "../types";
 import type { DesktopProfileModel } from "../claude/desktop-profile";
 import { drainAndShutdown } from "./lifecycle";
-import { noteExplicitShutdownRequested } from "./management/system-restart";
+import { acquireExplicitShutdownIntent, noteExplicitShutdownRequested } from "./management/system-restart";
 import { filterRequestLogs, getRequestLogEntries, type RequestLogEntry } from "./request-log";
 import { estimateComboCost, estimateRequestCost, normalizeCostTokens, tokensPerSecond } from "../usage/cost";
 import type { PersistedUsageAttempt } from "../usage/log";
@@ -83,6 +83,7 @@ import { handleClaudeDesktopPickerRoutes } from "./management/claude-desktop-pic
 import { handleDesktopCompatibilityRoutes } from "./management/desktop-compatibility-routes";
 import { handleDesktopCompatibilityRuntimeRoutes } from "./management/desktop-compatibility-runtime-routes";
 import { handleDesktopCompatibilitySettingsRoutes } from "./management/desktop-compatibility-settings-routes";
+import { handleCodexCliUpdateRoutes } from "./management/codex-cli-update-routes";
 import { handleCursorIntegrationRoutes } from "./management/cursor-integration-routes";
 import type { ManagementContext } from "./management/context";
 import type { ManagementPrincipal, ManagementSessionControl } from "./management-auth";
@@ -93,7 +94,7 @@ import { CatalogGatherBusyError } from "../codex/catalog/provider-fetch";
 import type { CatalogDisposition, ConvergeCodex } from "../codex/convergence-types";
 import { normalizeCatalogDisposition } from "../codex/catalog-refresh-status";
 import { managementBodyTooLargeResponse } from "./management/body";
-import { handleSessionRoutes } from "./management/session-routes";
+import { handleSessionRoutes, SESSION_REMEMBER_PATH } from "./management/session-routes";
 import { siblingRefusesManagementRequest } from "./management/sibling-guard";
 import { siblingOfLivePort, siblingSkipMessage } from "../codex/sibling-start";
 import { packageVersion } from "../lib/package-version";
@@ -161,6 +162,33 @@ async function handleLowQuotaRoutesOnDemand(ctx: ManagementContext): Promise<Res
   return handleLowQuotaRoutes(ctx);
 }
 
+/** Lazy for the same reason: the quota-pool assembler pulls every quota cache reader. */
+async function handleQuotaPoolRoutesOnDemand(ctx: ManagementContext): Promise<Response | null> {
+  if (!pathInManagementNamespace(ctx.url.pathname, "/api/quota-pool", false)) return null;
+  const { handleQuotaPoolRoutes } = await import("./management/quota-pool-routes");
+  return handleQuotaPoolRoutes(ctx);
+}
+
+/** Lazy: the OCX-11 fallback state view and its write live off the dashboard's common path. */
+async function handleFallbackRoutesOnDemand(ctx: ManagementContext): Promise<Response | null> {
+  if (!pathInManagementNamespace(ctx.url.pathname, "/api/fallback", false)) return null;
+  const { handleFallbackRoutes } = await import("./management/fallback-routes");
+  return handleFallbackRoutes(ctx);
+}
+
+/** Lazy: per-account OAuth diagnostics read routing state the account list does not need. */
+async function handleAccountDiagnosticsRoutesOnDemand(ctx: ManagementContext): Promise<Response | null> {
+  if (!pathInManagementNamespace(ctx.url.pathname, "/api/oauth/accounts/diagnostics", false)) return null;
+  const { handleAccountDiagnosticsRoutes } = await import("./management/account-diagnostics-routes");
+  return handleAccountDiagnosticsRoutes(ctx);
+}
+
+async function handleRouteToRoutesOnDemand(ctx: ManagementContext): Promise<Response | null> {
+  if (!pathInManagementNamespace(ctx.url.pathname, "/api/route-to")) return null;
+  const { handleRouteToRoutes } = await import("./management/route-to-routes");
+  return handleRouteToRoutes(ctx);
+}
+
 /**
  * Lazy like the Lab and routing-profile handlers, and for the same recorded reason: this file is
  * mounted for every dashboard request, so a static import would put the workflow-budget ledger
@@ -223,6 +251,19 @@ async function handleLinkRoutesOnDemand(ctx: ManagementContext): Promise<Respons
   return handleLinkRoutes(ctx);
 }
 
+async function handleTelemetryRoutesOnDemand(ctx: ManagementContext): Promise<Response | null> {
+  if (!pathInManagementNamespace(ctx.url.pathname, "/api/telemetry")) return null;
+  const { handleTelemetryRoutes } = await import("./management/telemetry-routes");
+  return handleTelemetryRoutes(ctx);
+}
+
+/** Lazy: the Connections projections read Codex and Claude state no other request needs. */
+async function handleConnectionStatusRoutesOnDemand(ctx: ManagementContext): Promise<Response | null> {
+  if (!pathInManagementNamespace(ctx.url.pathname, "/api/connections", false)) return null;
+  const { handleConnectionStatusRoutes } = await import("./management/connection-status-routes");
+  return handleConnectionStatusRoutes(ctx);
+}
+
 export async function handleManagementAPI(
   req: Request,
   url: URL,
@@ -233,7 +274,9 @@ export async function handleManagementAPI(
   requestIngress: ManagementRequestIngress = { trustedLoopback: false },
 ): Promise<Response | null> {
   if (!isAllowedManagementOrigin(req, config)) {
-    return jsonResponse({ error: "cross-origin request blocked" }, 403, req, config);
+    // A proxied dashboard reaches Remember through this gate first; name the reason (#8338).
+    const remember = url.pathname === SESSION_REMEMBER_PATH ? { code: "remember_requires_direct_origin" } : {};
+    return jsonResponse({ error: "cross-origin request blocked", ...remember }, 403, req, config);
   }
   if (principal === "local-account-switch-capability") {
     if (req.method !== "PUT" || !isLocalAccountSwitchPath(url.pathname) || url.search !== "") {
@@ -351,6 +394,10 @@ export async function handleManagementAPI(
     ??     (await handleRequestHistoryRoutes(ctx))
     ??     (await handleQuotaResetRoutesOnDemand(ctx))
     ??     (await handleLowQuotaRoutesOnDemand(ctx))
+    ??     (await handleQuotaPoolRoutesOnDemand(ctx))
+    ??     (await handleFallbackRoutesOnDemand(ctx))
+    ??     (await handleAccountDiagnosticsRoutesOnDemand(ctx))
+    ??     (await handleRouteToRoutesOnDemand(ctx))
     ??     (await handleWorkflowBudgetRoutesOnDemand(ctx))
     ??     (await handleCodexAgentRoleRoutesOnDemand(ctx))
     ??     (await handleProtocolRoutesOnDemand(ctx))
@@ -363,11 +410,13 @@ export async function handleManagementAPI(
     ??     (await handleModelRoutes(ctx))
     ??     (await handleIntegrationRoutes(ctx))
     ??     (await handleNativeIntegrationRoutes(ctx))
+    ??     (await handleConnectionStatusRoutesOnDemand(ctx))
     ??     (await handleCursorIntegrationRoutes(ctx))
     ??     (await handleClaudeDesktopPickerRoutes(ctx))
     ??     (await handleDesktopCompatibilityRoutes(ctx))
     ??     (await handleDesktopCompatibilityRuntimeRoutes(ctx))
     ??     (await handleDesktopCompatibilitySettingsRoutes(ctx))
+    ??     (await handleCodexCliUpdateRoutes(ctx))
     ??     (await handleAgentSettingsRoutes(ctx))
     ??     (await handleCodexPromptRoutes(ctx))
     ??     (await handleOauthAccountRoutes(ctx))
@@ -375,6 +424,7 @@ export async function handleManagementAPI(
     ??     (await handleComboRoutes(ctx))
     ??     (await handleSystemRoutes(ctx))
     ??     (await handleLabRoutesOnDemand(ctx))
+      ?? (await handleTelemetryRoutesOnDemand(ctx))
       ?? (await handleUsageTimelineRoutes(ctx))
       ?? (await handleCompanionRoutes(ctx))
       ?? (await handleSidebarRoutes(ctx));
@@ -395,6 +445,11 @@ export async function handleManagementAPI(
   }
   if (routed) return routed;
 
+  if (url.pathname === "/api/stop" && req.method === "GET") {
+    const response = jsonResponse((await import("./stop-teardown")).stopCapabilities(), 200, req, config);
+    response.headers.set("Cache-Control", "no-store");
+    return response;
+  }
   if (url.pathname === "/api/stop" && req.method === "POST") {
     const { installedServiceRespawnRisk, stopServiceIfInstalledDetailed, isServiceOwnershipError } = await import("../service");
     // `ocx stop` performs its own shared teardown AFTER verifying the scheduler did not
@@ -413,12 +468,17 @@ export async function handleManagementAPI(
     // outcome. This process cannot verify its own post-exit respawn window; only the
     // receipt-backed parent `ocx stop` can, which is what the deferral exists for.
     const { deferralMatchesReceipt } = await import("../config/pending-teardown");
-    const { deferralHonored, desktopSupervisedStopRefusal, performStopTeardown } = await import("./stop-teardown");
+    const { deferralHonored, desktopSupervisedStopRefusal, performStopTeardown, preflightStopTeardownOwnership } = await import("./stop-teardown");
     // The desktop app would start this proxy again within seconds; refuse before anything is
     // touched and point at its tray, whose Stop it honours (#3008 refuses an undone stop the same way).
     const desktopRefusal = desktopSupervisedStopRefusal(principal);
     if (desktopRefusal) return jsonResponse(desktopRefusal, 409, req, config);
-    const holdsReceipt = deferralHonored(url, deferralMatchesReceipt);
+    // Only a receipt for the port this listener is actually bound to defers its teardown (#8416);
+    // before it serves there is no such port, and no receipt is honoured.
+    const { boundServerPort } = await import("./lifecycle");
+    const servedPort = boundServerPort();
+    const ownsThisReceipt = (nonce: string | null) => deferralMatchesReceipt(nonce, servedPort);
+    const holdsReceipt = deferralHonored(url, ownsThisReceipt);
     // A sibling never runs under a service manager, and the installed service is the live
     // owner's: asking the manager to stop from here would refuse, or boot the owner's job out.
     const sibling = siblingOfLivePort() !== null;
@@ -454,58 +514,66 @@ export async function handleManagementAPI(
         message: "The Windows Task Scheduler state could not be read, so this proxy cannot tell whether a wrapper would respawn it. Nothing was changed. Run `ocx service status` to see the query error, repair Task Scheduler access, then retry.",
       }, 409, req, config);
     }
-    let serviceStop: import("../service").ServiceStopOutcome;
+    // Block automatic handoff while deciding, without committing a refused stop.
+    const releaseStopIntent = acquireExplicitShutdownIntent();
     try {
-      serviceStop = sibling ? "absent" : stopServiceIfInstalledDetailed();
-    } catch (err) {
-      if (isServiceOwnershipError(err)) {
-        // The installed service belongs to another CODEX_HOME/OPENCODEX_HOME: it would respawn
-        // this proxy immediately, and its shared config is not ours to tear down. Refuse the
-        // stop instead of half-performing it. 409, not 500 — the request is well-formed.
-        return jsonResponse({ success: false, message: err.message }, 409, req, config);
+      if (!holdsReceipt && !sibling) {
+        const refusal = preflightStopTeardownOwnership();
+        if (refusal) return jsonResponse(refusal, 409, req, config);
       }
-      throw err;
-    }
-    // The boolean helper collapses "failed" into the same false as "no service installed",
-    // so this route used to tear down shared config and exit while a manager that refused
-    // to stop was still there to respawn the proxy (#3008).
-    if (serviceStop === "failed") {
-      return jsonResponse({
-        success: false,
-        message: "The installed service manager did not stop; it may respawn the proxy. Shared client config was left alone. Run `ocx stop` from the home that owns the service.",
-      }, 409, req, config);
-    }
-    if (serviceStop === "state-unknown") {
-      // Same case, same remedy as the pre-check: the query is what needs fixing.
-      return jsonResponse({
-        success: false,
-        code: "service_state_unknown",
-        message: "The Windows Task Scheduler state could not be read, so this proxy cannot tell whether a wrapper would respawn it. Shared client config was left alone. Run `ocx service status` to see the query error, repair Task Scheduler access, then retry.",
-      }, 409, req, config);
-    }
-    // The pre-check above already refused the respawnable case without a receipt, so
-    // reaching here with one means the parent owns the verification.
-    // Both managed configs come down together on an explicit teardown. The daemon's own
-    // syncCleanup skips this when OCX_SERVICE is set (so a crash/respawn keeps the fence),
-    // which is exactly why an intentional stop has to do it here — unless the caller is
-    // `ocx stop`, which does it itself once the proxy is proven down.
-    // Mark the stop before the first await after acceptance, so an automatic restart draining
-    // concurrently cannot reach its handoff while teardown is still pending.
-    noteExplicitShutdownRequested();
-    const teardown = await performStopTeardown(url, { ownsReceipt: deferralMatchesReceipt });
-    setTimeout(async () => {
-      let shutdownSucceeded = false;
+      let serviceStop: import("../service").ServiceStopOutcome;
       try {
-        shutdownSucceeded = await drainAndShutdown(undefined, config.shutdownTimeoutMs ?? 5000);
-      } catch {
-        console.warn("[opencodex] shutdown drain failed");
+        // #7771: on Windows the route skips Part A for a receipt that records it, caps it at
+        // 6 s for one that does not, and sweeps a deleted task's stray wrapper in 4 s.
+        serviceStop = sibling ? "absent" : await (await import("./stop-service-route")).routeServiceStop(url, holdsReceipt);
+      } catch (err) {
+        if (isServiceOwnershipError(err)) {
+          // The installed service belongs to another CODEX_HOME/OPENCODEX_HOME: it would respawn
+          // this proxy immediately, and its shared config is not ours to tear down. Refuse the
+          // stop instead of half-performing it. 409, not 500 — the request is well-formed.
+          return jsonResponse({ success: false, message: err.message }, 409, req, config);
+        }
+        throw err;
       }
-      // A drained proxy whose shared teardown failed did not finish the job. Exiting 0
-      // told a supervisor the stop was clean while native Codex or the Grok fence was
-      // still pointed at this process (#3008).
-      process.exit(shutdownSucceeded && teardown.success ? 0 : 1);
-    }, 200);
-    return jsonResponse(teardown);
+      // The boolean helper collapses "failed" into the same false as "no service installed",
+      // so this route used to tear down shared config and exit while a manager that refused
+      // to stop was still there to respawn the proxy (#3008).
+      if (serviceStop === "failed") {
+        return jsonResponse({
+          success: false,
+          message: "The installed service manager did not stop; it may respawn the proxy. Shared client config was left alone. Run `ocx stop` from the home that owns the service.",
+        }, 409, req, config);
+      }
+      if (serviceStop === "state-unknown") {
+        return jsonResponse({
+          success: false,
+          code: "service_state_unknown",
+          message: "The Windows service or process state could not be verified, so the stop could not be confirmed. Shared client config was left alone.",
+        }, 409, req, config);
+      }
+      // The pre-check above already refused the respawnable case without a receipt, so
+      // reaching here with one means the parent owns the verification.
+      // Both managed configs come down together on an explicit teardown. The daemon's own
+      // syncCleanup skips this when OCX_SERVICE is set (so a crash/respawn keeps the fence),
+      // which is exactly why an intentional stop has to do it here — unless the caller is
+      // `ocx stop`, which does it itself once the proxy is proven down.
+      const teardown = await performStopTeardown(url, { ownsReceipt: ownsThisReceipt });
+      if (teardown.sharedTeardown === "refused") return jsonResponse(teardown, 409, req, config);
+      noteExplicitShutdownRequested(); // Accepted stops and signals remain irreversible.
+      setTimeout(async () => {
+        let shutdownSucceeded = false;
+        try {
+          shutdownSucceeded = await drainAndShutdown(undefined, config.shutdownTimeoutMs ?? 5000);
+        } catch {
+          console.warn("[opencodex] shutdown drain failed");
+        }
+        // A drained proxy whose shared teardown failed did not finish the job. Exiting 0
+        // told a supervisor the stop was clean while native Codex or the Grok fence was
+        // still pointed at this process (#3008).
+        process.exit(shutdownSucceeded && teardown.success ? 0 : 1);
+      }, 200);
+      return jsonResponse(teardown);
+    } finally { releaseStopIntent(); }
   }
 
   if (url.pathname.startsWith("/api/native-main-profiles")) {
@@ -525,7 +593,8 @@ export async function handleManagementAPI(
     const { ConfigMutationLockError } = await import("../config");
     const { CodexCredentialRefreshLockTimeoutError } = await import("../codex/account-store");
     try {
-      return await handleCodexAuthAPI(req, url, config, convergeCodexCatalog, principal);
+      // Remembered sessions retain admin-token consent authority for account refresh.
+      return await handleCodexAuthAPI(req, url, config, convergeCodexCatalog, ctx.guiSessionIssuance === "remembered-admin" ? "admin-token" : principal);
     } catch (error) {
       // Credential writers remap ConfigMutationLockError to CodexCredentialRefreshLockTimeoutError;
       // treat both as the same retryable busy response.

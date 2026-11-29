@@ -6,6 +6,7 @@
 import { describe, expect, test } from "bun:test";
 import { createAnthropicAdapter } from "../../../src/adapters/anthropic";
 import { captureAnthropicClientIdentity } from "../../../src/adapters/anthropic/client-identity";
+import { claudeCodeSessionId } from "../../../src/adapters/client-fingerprint";
 import {
   anthropicMessagesNativeWireBody,
   anthropicOAuthWireBody,
@@ -104,6 +105,20 @@ describe("buildAnthropicMessagesPassthroughRequest with OAuth", () => {
     expect(Object.keys(built.headers).sort()).toEqual(Object.keys(adapterHeaders).sort());
   });
 
+  test("derives conversation-scoped X-Claude-Code-Session-Id from sessionKey or caller metadata.user_id.session_id", () => {
+    const a = buildAnthropicMessagesPassthroughRequest(oauthProvider(), "claude-wire", SOURCE, undefined, { sessionKey: "conv-alpha" });
+    const b = buildAnthropicMessagesPassthroughRequest(oauthProvider(), "claude-wire", SOURCE, undefined, { sessionKey: "conv-beta" });
+    const fromMeta = buildAnthropicMessagesPassthroughRequest(
+      oauthProvider(),
+      "claude-wire",
+      { ...SOURCE, metadata: { user_id: JSON.stringify({ session_id: "conv-alpha" }) } },
+    );
+    expect(a.headers["X-Claude-Code-Session-Id"]).toBe(claudeCodeSessionId(ACCESS, "conv-alpha"));
+    expect(fromMeta.headers["X-Claude-Code-Session-Id"]).toBe(claudeCodeSessionId(ACCESS, "conv-alpha"));
+    expect(a.headers["X-Claude-Code-Session-Id"]).not.toBe(b.headers["X-Claude-Code-Session-Id"]);
+    expect(a.headers["X-Claude-Code-Session-Id"]).not.toBe(claudeCodeSessionId(ACCESS));
+  });
+
   test("an OAuth token is refused for any destination but api.anthropic.com", () => {
     for (const baseUrl of [
       "https://compatible.example",
@@ -163,12 +178,16 @@ describe("buildAnthropicMessagesPassthroughRequest with OAuth", () => {
     expect(counted.wireBody.system).toBe(system);
     expect(built.wireBody.system).toBe(system);
     expect(counted.wireBody).toEqual(built.wireBody);
-    expect([...counted.oauthToolNames!]).toEqual([["custom_lookup", "lookup"]]);
-    expect([...shaped.toolNames]).toEqual([...counted.oauthToolNames!]);
+    // The observed client keeps its own tool names: nothing is renamed, nothing to map back.
+    expect(counted.oauthToolNames?.size ?? 0).toBe(0);
+    expect(shaped.toolNames.size).toBe(0);
+    expect(built.wireBody.messages).toBe(source.messages);
+    expect(built.wireBody.tool_choice).toBe(source.tool_choice);
     expect(JSON.stringify(source)).toBe(before);
-    // Omitting the new options keeps the existing synthesized SDK prefix.
+    // Omitting the new options keeps the existing synthesized SDK prefix and the prefixed names.
     const generic = anthropicMessagesNativeWireBody(oauthProvider(), "m", source);
     expect(generic.wireBody.system).toEqual([{ type: "text", text: CLAUDE_CODE_SYSTEM_INSTRUCTION }, ...system]);
+    expect([...generic.oauthToolNames!]).toEqual([["custom_lookup", "lookup"]]);
     // Even a captured handle cannot select first-party behavior for a compatible destination.
     const foreign = anthropicMessagesNativeWireBody(oauthProvider({ baseUrl: "https://compatible.example" }), "m", source, { clientIdentity });
     expect(foreign.wireBody.system).toEqual(generic.wireBody.system);

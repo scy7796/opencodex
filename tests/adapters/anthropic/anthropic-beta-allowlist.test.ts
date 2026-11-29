@@ -106,7 +106,7 @@ describe("the builder applies the allowlist", () => {
 });
 
 describe('observed native client feature betas', () => {
-  const nativeBetas = ['advisor-tool-2026-03-01', 'per-turn-control-2026-07-01', 'redact-thinking-2026-02-12', 'inline-tools-2026-09-15', 'thinking-display-updates-2026-08-18', 'prompt-caching-scope-2026-01-05', 'mid-conversation-system-2026-04-07'];
+  const nativeBetas = ['advisor-tool-2026-03-01', 'per-turn-control-2026-07-01', 'redact-thinking-2026-02-12', 'inline-tools-2026-09-15', 'thinking-display-updates-2026-08-18', 'prompt-caching-scope-2026-01-05', 'mid-conversation-system-2026-04-07', 'thinking-token-count-2026-05-13', 'mid-conversation-tool-changes-2026-07-01', 'advanced-tool-use-2025-11-20', 'effort-2025-11-24', 'extended-cache-ttl-2025-04-11'];
   test('keeps required schemas only for an observed first-party native client', () => {
     expect(allowlistAnthropicBetas(nativeBetas.join(','), 'first-party', { observedNativeClient: true })).toMatchObject({betas:nativeBetas, dropped:false});
     expect(allowlistAnthropicBetas(nativeBetas.join(','), 'first-party')).toMatchObject({betas:[], dropped:true});
@@ -159,15 +159,24 @@ describe("context management (#7042)", () => {
       tools: [{ name: "lookup", input_schema: { type: "object" } }, { type: "web_search_20250305", name: "web_search" }],
       context_management: { edits: [{ type: "clear_tool_uses_20250919", exclude_tools: ["lookup", "web_search", "undeclared"] }] },
     };
+    // A generic OAuth caller gets the field only from the operator header; its client tools are prefixed.
     const oauth = buildAnthropicMessagesPassthroughRequest(
-      provider({ authMode: "oauth", apiKey: "fixture-oauth-access" }), "claude-wire", managed, undefined,
-      { callerAnthropicBeta: CONTEXT_MANAGEMENT_BETA, clientIdentity: observed },
+      provider({ authMode: "oauth", apiKey: "fixture-oauth-access", headers: { "anthropic-beta": CONTEXT_MANAGEMENT_BETA } }),
+      "claude-wire", managed,
     );
     const wireTool = (oauth.wireBody.tools as Array<{ name: string }>)[0]!.name;
     expect(wireTool).not.toBe("lookup");
     expect(oauth.wireBody.context_management).toEqual({
       edits: [{ type: "clear_tool_uses_20250919", exclude_tools: [wireTool, "web_search", "undeclared"] }],
     });
+    // An observed Claude Code client keeps its tool names, so its edits are forwarded as sent.
+    const native = buildAnthropicMessagesPassthroughRequest(
+      provider({ authMode: "oauth", apiKey: "fixture-oauth-access" }), "claude-wire", managed, undefined,
+      { callerAnthropicBeta: CONTEXT_MANAGEMENT_BETA, clientIdentity: observed },
+    );
+    expect((native.wireBody.tools as Array<{ name: string }>)[0]!.name).toBe("lookup");
+    expect(native.wireBody.context_management).toBe(managed.context_management);
+    expect(native.oauthToolNames?.size ?? 0).toBe(0);
     // The caller's body is never mutated.
     expect(managed.context_management.edits[0]!.exclude_tools).toEqual(["lookup", "web_search", "undeclared"]);
     const key = buildAnthropicMessagesPassthroughRequest(provider(), "claude-wire", managed, undefined,

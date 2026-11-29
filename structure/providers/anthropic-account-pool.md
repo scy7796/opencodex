@@ -39,12 +39,28 @@ Regression coverage: `tests/providers/provider-anthropic-instance.test.ts`,
 `src/oauth/anthropic-identity.ts` reads organization tiers from the authenticated profile
 without changing bearer-bound UUID proof. Browser login, refresh, local import and proven
 CLI rotation persist a validated display-only `plan`; both Anthropic instances project it
-through `src/oauth/index.ts`. Rate-limit tiers strip `default_claude_`, with organization
-kinds stripping `claude_` as fallback. Unknown tiers remain null and never come from quota
-percentages. Same-account refreshes retain an unobserved plan; observed unknown tiers clear it.
+through `src/oauth/index.ts`. Known tiers strip `default_claude_` or `claude_`, with organization
+kinds as fallback. Safe future tier strings retain their original spelling; malformed
+or absent tiers project null and never come from quota percentages. Same-account refreshes
+retain an unobserved plan; an observed invalid tier clears it.
 Refresh gives the profile read a 2-second deadline because a refresh can sit on a request path;
 a missed read leaves the stored label in place.
-An account replacement cannot inherit another account's label.
+An account replacement cannot inherit another account's label. `src/providers/anthropic-subscription.ts`
+projects optional management `planLabel`: Pro, Max 5x, Ultra (both `ultra` and `max_20x`),
+or the original unfamiliar validated tier. Dashboard OAuth rows prefer a user alias, then the
+management roster's `accountLabel`, then its always-masked `maskedLabel`, then a localized
+ordinal. `accountLabel` follows `privacy.maskEmails` (#8286): the validated masked identity by
+default, the trimmed stored email when the operator sets the flag to `false`. The same
+policy in `gui/src/provider-workspace/auth.ts` covers reset-grant dialogs and account mutation
+confirmations/notifications through `gui/src/hooks/useProviderAccountPools.ts`. The roster label
+`maskedLabel`, which tray surfaces read, never follows the unmasked email projection; malformed
+identities are omitted from both labels in masked mode.
+`gui/src/pages/providers-page-utils.ts` also strips
+Claude email metadata from the catalog/Add Provider account-status projection without mutating
+the source OAuth status; generic/custom account-status labels remain intact. The current quota section keeps
+that label even if usage is unavailable. Pro, Max 5x and Team retain measured five-hour and
+weekly windows regardless of which is binding. An explicitly null five-hour bucket permits
+a session meter only when its finite measurement is explicitly active.
 
 `src/oauth/google-antigravity.ts` persists `loadCodeAssist`'s `paidTier.id`, falling back
 to `currentTier.id` (paid accounts report `free-tier` there), alongside the discovered project
@@ -53,6 +69,14 @@ only a parsed body can clear it. `src/oauth/plan.ts` accepts only trimmed lowerc
 most 64 characters in `[a-z0-9_.-]`. `src/oauth/store.ts` preserves this allowlisted metadata and
 `src/oauth/index.ts` projects validated stored labels for every provider, with explicit null for
 an unknown subscription. Subscription labels never establish identity, entitlement or quota capacity.
+
+Antigravity failed-login text includes a content-free discovery summary from
+`src/oauth/antigravity-discovery-diagnostics.ts`: stage, HTTP status, root category, done/error
+presence and types of only the three known project fields at the root and fixed `response` container.
+Only the last response per stage is retained; values and arbitrary keys never enter the summary.
+`AntigravityProjectDiscoveryError` constructs this public text only from sanitizer outputs;
+the public OAuth mapper preserves it for CLI reporting and background login/status settlement.
+Project-required admission, import codes, polling and request budgets remain unchanged.
 
 ## Discovery credential ownership
 
@@ -78,15 +102,20 @@ Pool 2 selector leaves `anthropic2` only through an operator blocked-model redir
 selection, affinity, quorum, manual preference, cooldown and rotation to one
 instance. Legacy named exports mean the primary pool. Model routes widen only
 within that instance's roster. Pure protocol/model transformations remain shared.
+Responses dispatch, continuation, sidecar and native Messages share the [finite funded-roster
+and physical-send intersection](../transports/responses-spend.md#credential-hop-reservations).
+Cooldown writes cannot shrink that request's snapshot; new accounts cannot enlarge it.
+`tests/adapters/anthropic/anthropic-funded-roster.test.ts` exercises local HTTP dispatch and native Messages;
+`tests/adapters/anthropic/anthropic-sidecar-account-failover.test.ts` covers the sidecar hook.
 Pause, policy and selection notifications affect only the matching existing state.
 
-`src/oauth/anthropic-model-quota.ts`, `src/oauth/anthropic-rate-limit-policy.ts`
-and `src/providers/quota/anthropic-cooldown-recovery.ts` expose corresponding
-instance-bound owners. Family leases, admission pauses and probe generations
-include the instance and account. Clear/removal fences prevent an older claim from
-becoming current after the same account ID is re-added.
-`src/lib/state-store-registrations.ts` sweeps and reconciles existing instance
-buckets without starting dormant pools.
+`src/oauth/anthropic-model-quota.ts`, `src/oauth/anthropic-rate-limit-policy.ts` and `src/providers/quota/anthropic-cooldown-recovery.ts`
+expose corresponding instance-bound owners. Family leases, admission pauses and probe generations include the instance and
+account. Clear/removal fences prevent an older claim from becoming current after the same account ID is re-added.
+`src/lib/state-store-registrations.ts` sweeps and reconciles existing instance buckets without starting dormant pools. On that
+sweep `src/providers/quota/anthropic-cooldown-recovery-worker.ts` forces the usage read that lifts a claimable 429 quota cooldown
+(#6989) on enabled OAuth instances only; a windowless `Retry-After` cooldown is unclaimable and waits for its deadline. Retained
+reads back off per account (one sweep, doubling to ten minutes); a newer refusal resets it; a deadline due first is never read for.
 
 Responses and native Messages retain the configured instance and authorized
 target through preparation, retries and continuations. Named Pool 2 OAuth routes
@@ -96,9 +125,10 @@ generation; native also checks its UUID. The header writer's numeric config
 generation is separate from the credential-generation string and preserves the
 existing live-roster exception. Explicit combos retain their declared targets;
 direct Pool 2 account recovery never selects the primary pool.
+Translated Responses [hosted Advisor ceiling checks](../transports/responses-spend.md#prepaid-initial-sends) use the admitted credential snapshot's provider and account ID, independently of display tags and the ambient active account; equal account IDs in different instances retain separate identities. Every selected adapter builder checks the captured hosted-work policy again after an admitted account replacement, including sidecar request copies; an earlier withholding remains in force for the turn. This read-only binding does not change ordinary main-model accounting scopes.
 
 `src/oauth/anthropic-send-ownership.ts` captures the account incarnation and
-login identity before the physical fetch. Header publication and refusal binding
+credential revision before the physical fetch. Header publication and refusal binding
 retain that same owner after the await; response arrival cannot adopt a newly
 registered row with identical credentials. Ordinary cooldown observations do not
 invalidate the send incarnation. Numeric config generation remains a separate
@@ -140,7 +170,8 @@ model-route admission, account selection and credential snapshot through
 pool's selection without promoting the active account, so a helper never moves the
 active pointer or spends a one-dispatch manual preference. `fetchAnthropicHelper`
 rechecks the configured row, captured target, live account and bearer before each
-physical send, so a removed, paused or replaced account refuses rather than sending.
+physical send, so a removed, paused or replaced account refuses rather than sending. Primary-pool
+quota headers carry the validated send owner's credential generation to the advisory snapshot.
 Callers and the send fence build the Messages URL with the same
 `anthropicHelperMessagesUrl`, so a trailing slash on `baseUrl` cannot split them.
 Generated image descriptions are cached per resolved pool, model and reasoning;
@@ -165,13 +196,51 @@ preserves, `null` deletes and an instance sets; an unset choice is never written
 
 ## Pool-bound quota and reset grants
 
+`src/providers/quota/anthropic-usage-windows.ts` selects windows for both `src/providers/claude-cli-usage.ts`
+and the raw advisory projection in `src/providers/quota/anthropic-decision-windows.ts`. Recognized `limits`
+rows (`session`, `weekly_all`, and model-scoped `weekly_scoped`) supersede legacy counterparts before selection.
+Duplicates, malformed shared measurements, unknown kinds or families, and non-boolean active flags make family
+enumeration incomplete. Finite shared readings inform routing and cooldown recovery even when inactive.
+With explicit legacy `five_hour: null`, a five-hour meter requires a finite session marked active.
+
+Usage-based seats such as Enterprise can report an undated monthly fallback from enabled `extra_usage`.
+Any recognized plan row, including an inactive or skipped row, suppresses the fallback. The bar shows the
+higher of reported utilization and the share of a positive monthly credit cap consumed, clamped to 0–100.
+Plan evidence from usage probes or serving headers retires the fallback. A recognized row without a meter or
+explicit `extra_usage.is_enabled: false` retires only monthly. Without either signal, an unusable response keeps
+the last good reading. A monthly-only response replaces older plan bars, yields to later plan commits, and
+supersedes older probes. It informs display and advisory ranking. Plan admission and wallet availability are independent.
+
+Only active scoped rows inform routing. Inactive rows go into `AccountQuota.displayWindows` for display
+alone, with routed labels taking precedence. `gui/src/components/QuotaBars.tsx` marks them as not in
+effect (`gui/tests/quota-display-only-window.test.tsx`). An authoritative inactive family row can retire
+a previous passive family refusal. Shared cooldown recovery requires finite headroom for each rejected window.
+
+`weekly_scoped_shares[]` identifies a routed or display-only scoped row by its raw `limits` index and
+gives its share of the weekly limit. The bar shows the family's own `percent` with the allowance
+(`weeklyAllowancePercent`) below the label. Shares come from upstream. Conflicting shares, shares outside
+(0, 100], and shares without a recognized scoped row are ignored.
+`tests/providers/provider-anthropic-usage-windows.test.ts` covers source precedence, scoped admission, raw precision, pool projection, weekly shares and legacy compatibility.
+
+Profile tiers in `src/oauth/anthropic-identity.ts` accept both `default_claude_`
+and `claude_` prefixes and the Ultra display spelling. `max_20x` remains the legacy
+Ultra alias. Unknown safe tier strings remain display metadata and never grant
+quota, reset eligibility, billing credit or routing capacity.
+
 `src/providers/quota/anthropic-account-quota.ts` probes per-account usage for either
 instance. It refuses an unconfigured instance, resolves token renewal before keying its
 flight on the credential actually dispatched, and publishes only while the instance's
-quota epoch, configured row, account incarnation and login identity are unchanged.
+quota epoch, configured row, account incarnation and credential revision are unchanged. `src/oauth/store.ts` advances the persisted revision under the auth store lock when a login or credential replacement changes its owner. Alias edits preserve the revision.
 `captureProviderAccountQuotaEpoch(instance)` and the cache keys in
 `src/providers/quota/account-cache.ts` are per instance, so clearing Pool 2 quota never
-invalidates the primary pool.
+invalidates the primary pool. With the pool on and two or more accounts, `fetchAnthropicQuota` (`src/providers/quota/vendor-probes-oauth.ts`) reports a display-only estimate via `aggregateCodexPoolCapacity`: seats weigh 1, inactive seats use their last-good row (no extra probes), paused, reauth or stale seats count as incomplete coverage. Report ownership includes the pool switch, each seat's credential revision and routing status, and the active selection. Quota reset detection observes the active seat's own reading (`observedQuotaFor`), never the estimate, which has no reset times (`tests/providers/provider-anthropic-pool-capacity.test.ts`).
+
+Each failed probe names one closed `quotaFailure` code from `src/providers/quota/failure-codes.ts`: `account_unavailable` if a credential is unusable (no request is sent), the HTTP status class (`access_denied`, `rate_limited`, `upstream_error`, `redirect_blocked`), `response_unusable` for a body without usable quota, or `timeout` or `transport_error` for a thrown dispatch.
+Both probe writers cache `unavailable: true` and `quotaFailure: "response_unusable"` on retirement-only responses.
+Ownership and cooldown refusals set no code. The code requires a current flight, carries no upstream text and never changes account health or `needsReauth`.
+Live bars kept after a failed or retirement-only probe retain their original credential fence. The disk cache drops owned rows whose opaque revision binding differs from the current auth store. Legacy display rows carry no weighted routing evidence.
+A retirement-only result preserves the original observation times of unchanged plan bars for
+[weighted routing](reset-near-weighted.md).
 
 `src/providers/anthropic-reset-grant-ledger.ts` names the journal by instance:
 `anthropic-reset-grant-ledger.json` keeps the primary pool's existing bytes and records,
@@ -252,31 +321,35 @@ Regression coverage: `tests/adapters/anthropic/anthropic-account-pause.test.ts`,
 
 ## Claude credential identity
 
-`src/oauth/anthropic-identity.ts` observes only authenticated `account.uuid` from the exact
-bearer's fixed-origin profile response or the token exchange in `src/oauth/anthropic.ts`.
-Its private versioned proof binds the UUID to SHA-256 of the access bearer. Store normalization
-in `src/oauth/store.ts` drops malformed or stale proofs; account summaries omit the entire field.
-Profile observations reject redirects and use a ten-second deadline and 64 KiB body limit.
-Organization, email, generic account ID, disk location and active selection do not establish proof.
+`src/oauth/anthropic-identity.ts` binds authenticated `account.uuid` to the access bearer's SHA-256. The fixed-origin profile rejects redirects
+and applies a ten-second deadline and 64 KiB body limit. `src/oauth/store.ts` drops invalid or stale proofs, and summaries omit the proof.
+Each grant serves one organization. Its proof may carry `organizationUuid` (a lowercase UUID) as slot scope. Browser login and refresh in
+`src/oauth/anthropic.ts` fill missing token-response proof from the same bearer's profile. The exchange's validated organization constrains enrichment even when the exchange omits the account UUID. A conflicting account or organization leaves token evidence and labels untouched. If the exchange attests an organization without an account UUID and the profile attests a different organization, browser login fails before account selection and refresh keeps the rotated grant with the exchange scope. Both paths keep private, bearer-bound exchange scope when the profile is unavailable and the exchange supplies only organization proof.
+For an identified account, `src/oauth/anthropic-login-slot.ts` prefers a row in the same organization for login and CLI import, with an unknown row as a fallback. A proven other organization gets a new row.
+When browser login provides email and proven organization scope without an account UUID, a unique email match within that proven organization reuses its row without carrying over account UUID proof. The matcher trims surrounding whitespace, compares the local part and internationalized domains exactly, and ignores ASCII case in other domains. With no proven match, sign-in appends a slot and preserves legacy rows, including an unidentified active row. Multiple matches in the proven organization are refused under the store lock. A later login with account UUID proof can recover a unique UUID-less slot with matching email and proven organization if it shares a refresh token or the slot's own bearer proves the same account UUID. The writer rechecks the slot and bearer under lock, including the token match when used. Unavailable, conflicting or stale continuity preserves the existing slot and permits an append with a distinct token. Sign-in and explicit reauthentication check refresh-token ownership under the writer lock. If another slot in the same pool holds the incoming token, the write stops and asks the user to sign in again.
+For a normal login without an account UUID or email, `src/oauth/store.ts` checks the active row under the writer lock. Different proven organizations get separate rows. The login can still replace the active row when the organizations agree or either scope is unknown.
+`src/oauth/reauth-precheck.ts` checks account identity before observation. Login, CLI import and reauth probe unknown same-account rows with their own unexpired bearers before the store lock. Each write checks observations against
+the current bearer and account and stops if a relevant observation goes stale and current proof cannot resolve it. Reauth refuses a different proven organization or one a sibling proves. With a scoped email-only grant, reauth also probes a target with a stored account UUID, matching email and no organization through its own bearer. Under the writer lock it requires the target's current email to match by the same rules, the target's organization to be proven and equal, and no other row of that organization to share the email. Own-grant refresh retains scope until fresh proof names one.
 
-`src/oauth/anthropic-continuity.ts` permits usable changed local-CLI generations with a shared
-nonempty token. A fully rotated pair instead requires matching authenticated account UUIDs.
-The old bearer may use its stored bound proof or a fresh observation; independent old/new
-observations run in parallel. Shared-refresh adoption cannot copy proof to a new access bearer.
-A provider refresh also drops proof unless its new bearer carries fresh authenticated evidence;
-conflicting authenticated UUIDs refuse persistence. Generic display metadata is not promoted to proof.
+`src/oauth/anthropic-continuity.ts` accepts usable changed CLI generations with a shared nonempty token. Full rotation requires matching authenticated account UUIDs.
+The old bearer uses stored or fresh proof. Independent old/new reads run in parallel, and stored proof missing its organization may prompt one profile read.
+Full rotation requires matching organizations whenever either pool has a same-account sibling. The writer checks both current rosters and refuses adoption when a sibling already proves the incoming organization or the other pool's registration rule refuses the new grant.
+Shared-refresh adoption cannot copy proof to a new bearer. Provider refresh needs new bearer proof and refuses a conflicting authenticated account UUID.
 
 The refresh owner captures login ID, token generation and identity metadata before observation.
-It rechecks them, pause/removal, CLI generation and selection revision after observation and inside
-serialized persistence. Superseding writes win. An unresolved full rotation leaves the row and
-pending intent intact, without replaying a possibly consumed refresh or setting reauthentication
-solely from the identity failure. A proven different account may use its own stored refresh only
-when no pending intent blocks it. Intent cleanup follows successful durable adoption.
+It rechecks them, pause/removal and selection revision after observation and inside serialized persistence.
+The CLI generation is re-read by an awaited `claudeCredentialGenerationCurrent`. A `different` or `unresolved` observation re-reads it once right after observation. Adoption skips that read and checks the generation only inside the serialized writer through `afterPrePersistRead`, so a rotation while the writer was queued is caught (the read is async, so the synchronous predicate only consumes its result and fails closed on a missing, unreadable, near-expiry or different generation). A read that arrives while a metadata probe holds the Keychain slot waits for that probe instead of reading as absent. Superseding writes win. An unresolved full rotation leaves the row and
+pending intent intact, without replaying a possibly consumed refresh or setting reauthentication solely from the identity failure.
+A proven different account may use its own stored refresh only when no pending intent blocks it. Intent cleanup follows successful durable adoption.
 An unsent token request proven by structured `getaddrinfo` `ENOTFOUND` for the token host,
 with no outbound proxy configured in either the startup or current environment and a single
 HTTP/1.1 attempt without keep-alive reuse or redirect following, releases its intent as
-`pre-dispatch`; redirects and every other transport failure keep the intent.
-`tests/oauth/oauth-refresh.test.ts` covers this boundary.
+`pre-dispatch`. So does a refused first connection (#8577), in either transport's exact shape:
+Bun fetch's `ECONNREFUSED` naming this token URL in `path` (direct or through an HTTP proxy that
+is not listening), or the SOCKS5 transport's node `ECONNREFUSED` on `syscall: "connect"` to its
+proxy. Redirects, message text, a refusal for another URL or outside connect, and every other
+transport failure keep the intent. `tests/oauth/oauth-refresh.test.ts` and
+`tests/oauth/oauth-refresh-connection-refused.test.ts` cover this boundary.
 An already-expired identityless row whose old bearer no longer authenticates cannot establish
 continuity to a fully rotated pair automatically; explicit import can create a separate slot.
 
@@ -287,9 +360,14 @@ recovery limitation. These rules do not authenticate the local host owner who ca
 
 Regression coverage: `tests/oauth/oauth-anthropic-identity.test.ts`, `tests/oauth/oauth-refresh.test.ts`.
 
+On macOS the local Claude Code credential is read from the Keychain with `security -w`, and `src/oauth/claude-keychain-read.ts` never signals that child: killing `security` while an unlock prompt is pending can crash `securityd` and re-lock the keychain (#8161).
+Every lookup is asynchronous, because a synchronous child can only be bounded by killing it. A credential read resolves null after five seconds and leaves the child to exit on its own, keeps one child per process, and backs off for sixty seconds after a timeout; a child that never exits keeps that slot, so the process stays on the credentials file rather than raising a second prompt. Only the child's own close frees the slot once it has a process: an error event after spawn does not prove it ended.
+The metadata probe (`probe()`, no `-w` or `-g`, output discarded) shares that slot and backoff: exit 0 is `present`, 44 is `absent`, and a 1.5-second deadline, busy slot, active backoff or other failure is `unknown`, never `absent`. `resolveClaudeKeychainPresence` in `src/claude/auth-detect.ts` runs it once per asynchronous boundary (`GET /api/claude-code`, system-env injection and its shell env file, `ocx claude`) and hands the result to the synchronous detector through `defaultAuthDetectDeps`, which reads `unknown` on macOS when none was resolved. Every null falls back to the credentials file.
+`tests/oauth/claude-keychain-read.test.ts`, `tests/oauth/local-token-detect.test.ts` and `tests/claude-integration/claude-auth-detect.test.ts` cover the reader and detectors; `tests/claude-integration/claude-keychain-healthz.test.ts` holds a probe open in a separate server process and requires `/healthz` to answer within 750 ms.
+
 ## Model routes
 
-For Anthropic OAuth, `src/oauth/anthropic-routing.ts` applies the first matching `anthropicAccountPool.routes` rule to every eligible pick. The declared account order is stable while its candidates remain eligible; active, manual, affinity, quota and strategy preferences only choose inside that set. A healthy session affinity outside a model route is ignored for that request and retained for later unrouted or differently routed models; the routed commit does not overwrite it. An explicit fallback widens an empty route to the ordinary pool, and fill-first then advances in ordinary pool order from the active account. A missing eligible route fails locally without that fallback. The rules are operator allowlists, not provider entitlement evidence. Request logs use `route:#<n>` for the 1-based rule position, not the operator name.
+For Anthropic OAuth, `src/oauth/anthropic-routing.ts` applies the first matching `anthropicAccountPool.routes` rule to every eligible pick. The declared account order is stable while its candidates remain eligible. Active, manual, affinity, quota and strategy preferences, including [reset-near-weighted](reset-near-weighted.md), choose inside that set. A healthy session affinity outside a model route is ignored for that request and retained for later unrouted or differently routed models; the routed commit does not overwrite it. An explicit fallback widens an empty route to the ordinary pool, and fill-first then advances in ordinary pool order from the active account. A missing eligible route fails locally without that fallback. The rules are operator allowlists, not provider entitlement evidence. Request logs use `route:#<n>` for the 1-based rule position, not the operator name.
 
 ## Quota labels
 
@@ -360,10 +438,11 @@ rejection does not assert shared exhaustion. A transient Retry-After pauses acco
 without clearing affinity; a request gets one same-account wait up to one second and at most
 one eligible sibling detour. Timer rounding at the captured retry deadline permits that
 retry, while a concurrent admission-pause extension still blocks it. Headerless/invalid-hint
-refusals get at most one short same-account
-retry and never cool the roster or invent a client Retry-After. Main, pre-output continuation
-and sidecars share the request-local allowance and physical-send budget. Cancellation,
-ambiguous-send markers, replaced credentials and committed streaming output forbid replay.
+refusals get at most one short same-account retry and never cool the roster or invent a
+client Retry-After. Main, pre-output continuation and sidecars share the request-local
+allowance and physical-send budget. Cancellation, ambiguous-send markers, replaced credentials
+and committed streaming output forbid replay. Inline retries add a send to the current attempt.
+Native Messages, translated Responses, continuations and sidecars split the attempt on a credential change.
 Default single-account users acquire no new retry or admission pause.
 
 Regression coverage: `tests/adapters/anthropic/anthropic-429-policy.test.ts`.
@@ -415,6 +494,14 @@ statuses retain soft utilization without creating a hard family refusal.
 strategy, reactive selection and physical dispatch use that model. A family-only refusal
 preserves unrelated sessions and account-wide health. Numeric thresholds stay soft: zero
 and the all-drained fallback remain preferences, with no hard billing cap introduced.
+Under the `weekly` and `max-utilization` windows, lowest-usage ranking restates a family window
+that carries a weekly allowance on the shared weekly scale (`anthropicModelRankPercent`): Fable
+at 60% of a 50% allowance ranks at 80, because it has 20 weekly points left. The default
+`five-hour` window has no five-hour tie-break, so it keeps the family's own percent rather than
+let a fresh seat's 50 mask lower five-hour readings. Auto-switch thresholds keep it too, so
+a fresh Fable seat does not read as half spent. Exhaustion is unchanged, since both scales
+reach 100 together, and a passive header reading keeps the allowance the last usage probe read.
+`tests/adapters/anthropic/anthropic-account-threshold.test.ts` covers both sides.
 
 Passive family evidence expires after thirty minutes or its known reset. An expired
 exclusion admits one request-driven revalidation send at a time, released at response
@@ -461,3 +548,52 @@ reload and are not represented as a successful save. The GUI checkbox is a saved
 than a promise that a route is eligible; explicit rollout opt-outs still apply.
 
 The shared conversation-key precedence is implemented by `src/oauth/session-affinity-key.ts` and re-exported as `anthropicSessionKeyFromParts`; Anthropic routing semantics remain owned here. [Generic OAuth affinity](generic-account-pool.md#conversation-affinity) uses independent request-local receipts.
+
+### Durable session affinity
+
+`src/oauth/anthropic-session-affinity-store.ts` lazily hydrates a versioned `anthropic-affinity-<instance-digest>.json`
+under the current config home before affinity selection. Each row contains only a domain-separated SHA-256
+session digest, opaque account ID, last-use timestamp and hashed persistent login identity. Legacy accounts
+without `loginId` retain runtime-only affinity. Token refresh preserves the fence; replacement login,
+removal/re-add, pause and reauthentication invalidate it. Invalid, oversized, future and expired rows are ignored;
+the newest 2,000 entries survive, with a 24-hour idle lifetime. A restored binding precedes the startup active
+preference; a confirmed management selection clears bindings and persists the reset.
+
+Temporary throttle and model-route/family detours retain a valid original binding and refresh its idle timestamp.
+Commit preserves a binding excluded by the route, an active admission pause or family rejection, or a transient
+pause recorded within `ANTHROPIC_DETOUR_GRACE_MS` (five minutes), even if that pause expired during preparation.
+Measured shared or model-specific exhaustion rebinds to the committed replacement; shared-quota and entitlement
+refusals explicitly invalidate bindings. Hydration and pause, selection, removal and reconciliation events validate
+rows against one auth snapshot, deriving each account's login fence once. Hot reads and writes validate only the
+touched row; ordinary publication does not reread auth or revalidate every binding. Structural writes use the config
+ACL settlement barrier and private no-follow atomic publisher; bounded hydration rejects final-entry symlinks,
+junctions and non-regular files with identifier-free warnings. Aliases above the config root remain supported.
+Memory and pending writes belong to the resolved config home; reset or an observed home change retires that scope.
+Ordinary routing mutations coalesce behind a one-second publication timer so caller-selected session keys cannot trigger
+synchronous snapshot writes. Manual management selection and pause-induced selection changes explicitly await confirmed
+reset publication before reporting success. Inactive management pauses hydrate and confirm targeted invalidation as well,
+preserving unrelated eligible bindings even when no routing owner observed the pause event. A failed publication leaves the account mutation committed and returns
+503 `affinity_reset_not_persisted` with `selectionCommitted` or `pauseCommitted` and `retryable: true`; repeating the
+selection request finishes the pending reset; pause retries preserve the account and desired state and add `retryAffinityReset: true` to rebuild reset intent even after restart. Without an active-account change, this uses reset-only confirmation and creates no manual one-dispatch preference or rotation-ring seed. The synchronous routing-reset API is preserved. Account deletion with that explicit retry flag and the provider-only affinity-reset endpoint re-arm and confirm a global reset independently of the removed account, including an empty roster; failure after deletion reports `deletionCommitted` while retaining a retryable warning. This explicit retry also clears bindings formed since the first failure but never selects or resumes an account. Plain deletion preserves surviving bindings and only flushes an already pending reset. UI absence is not proof of durable publication, and a reset-only response must carry `affinityResetConfirmed: true` before its warning clears.
+Explicit best-effort and shutdown flushes remain distinct from confirmed operator publication. Failures emit identifier-free
+warnings and preserve the previous snapshot. `tests/adapters/anthropic/anthropic-affinity-restart.test.ts` and
+`tests/adapters/anthropic/anthropic-affinity-store.test.ts` exercise routing and persistence boundaries.
+Responses captures the routing-reset generation before credential resolution and checks it before and after the asynchronous OAuth commit. A changed generation rejects obsolete admission or recovery rather than restoring an old session binding; a fresh request can admit under the new generation. This does not roll back a completed OAuth selection commit or cancel sends already admitted to transport. `tests/adapters/anthropic/anthropic-quota-dispatch.test.ts` covers reset interleavings during credentials, commit and refusal recovery.
+
+## JEV advisory publication
+
+While a live JEV combo enables quota signals, auth-store load/persist and accepted quota producer
+boundaries hand bounded secret-free rosters/windows to the core slot `src/lib/decision-quota-sink.ts`,
+which forwards them to the activation-owned snapshot; otherwise those calls are no-ops
+([activation](jev-decision.md#loaded-advisory-quota)). These owner-observed generations are separate from display caches and serving-account selection. Request decisions consume only
+loaded evidence; cold or mismatched generations remain unknown. Usability, partial-window clocks
+and late-writer fences follow [loaded advisory quota](jev-decision.md#loaded-advisory-quota). Only the primary `anthropic` pool publishes. The `anthropic2` pool stays unknown.
+
+## Permanent refusal auto-pause
+
+The separate `providers.<instance>.accountAutoPause` policy is default off. Physical
+Responses and native Messages sends observe their captured bearer before recovery. Exact
+organization/OAuth or subscription refusals can persist `pauseDetails` with a fixed reason
+and timestamp through `src/oauth/store.ts`, with a sibling `pauseEvidence` (`statusCode` plus an optional redacted message of at most 300 characters) stored beside it. `pauseRevision` changes on resume, so late
+pre-resume responses cannot pause the resumed account. The existing selectors rebuild an
+eligible sibling within their send budgets; proactive-pool activation is not required.

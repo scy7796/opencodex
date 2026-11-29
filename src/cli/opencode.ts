@@ -26,6 +26,7 @@ import {
   OPENCODE_PROVIDER_BLOCK_DEFAULT_CONFIG,
   OPENCODE_PROVIDER_ID,
   buildOpencodeProviderBlockFromCatalog,
+  isBareNativeRow,
   opencodeGlobalConfigPath,
   opencodeProviderBlocks,
   opencodeProxyBaseUrl,
@@ -40,7 +41,8 @@ import type {
   OpencodeV2ProviderBlock,
 } from "../clients/config-export";
 import type { EffectiveModelExportMetadata } from "../clients/config-export/contracts";
-import { filterCatalogVisibleModels, visibleNativeSlugs } from "../codex/catalog";
+import { resolveExportReasoningAxes } from "../clients/config-export/reasoning-metadata";
+import { filterCatalogVisibleModels, isNativeOpenAiProviderEnabled, visibleNativeSlugs } from "../codex/catalog";
 import { commandInvocation } from "../lib/win-exec";
 import { configuredAdminToken, opencodeCatalogToken } from "../lib/admin-secrets";
 import { localManagementOrigin } from "../lib/local-destinations";
@@ -53,6 +55,7 @@ import { withProcessRuntimeProvenance } from "../lib/bun-runtime";
 import { selfLaunchArgv } from "../lib/self-launch-argv";
 import { withoutSiblingMarker } from "../codex/sibling-start";
 import { parseJsonc } from "../lib/jsonc";
+import { withoutSupervisorMarkers } from "../lib/supervisor-markers";
 export { parseJsonc };
 
 /**
@@ -91,6 +94,11 @@ export interface OpencodeRoutedModel {
   displayName?: string;
   /** Declared effort ladder; exported as opencode model variants when present. */
   reasoningEfforts?: readonly string[];
+  supportsReasoning?: boolean;
+  supportsThinkingToggle?: boolean;
+  supportsReasoningEffort?: boolean;
+  defaultThinkingEnabled?: boolean;
+  defaultReasoningEffort?: string;
 }
 
 /** Row shape from authenticated GET /api/models on the running proxy. */
@@ -120,6 +128,9 @@ export interface OpencodeProxyModelRow {
   inputModalities?: string[];
   /** Declared effort ladder from `/api/models`; carried into opencode model variants. */
   reasoningEfforts?: string[];
+  supportsThinkingToggle?: boolean;
+  supportsReasoningEffort?: boolean;
+  defaultThinkingEnabled?: boolean;
   /** Declared default effort from `/api/models`. */
   defaultReasoningEffort?: string;
   /**
@@ -151,10 +162,16 @@ export function opencodeModelKey(provider: string, id: string): string {
 }
 
 /**
- * Native OpenAI slugs advertised to opencode. Omitted in Codex Direct mode because native
- * chat-completions require the caller's real ChatGPT OAuth bearer, not proxy admission.
+ * Native OpenAI slugs advertised to opencode.
+ *
+ * Omitted in Codex Direct mode because native chat-completions require the caller's real
+ * ChatGPT OAuth bearer, not proxy admission — the same reason the Pi, DSH and shared export
+ * rosters drop them. Also omitted when the canonical OpenAI provider is disabled, because then
+ * the router refuses every bare `gpt-*` selector with `NoEnabledOpenAiProviderError` no matter
+ * which account mode is configured.
  */
 export function opencodeLaunchNativeSlugs(config: OcxConfig): string[] {
+  if (!isNativeOpenAiProviderEnabled(config)) return [];
   if (providerCodexAccountMode("openai", config.providers?.openai) === "direct") return [];
   return [...visibleNativeSlugs(config)];
 }
@@ -180,9 +197,14 @@ function opencodeLaunchCatalog(
       id: model.id,
       contextWindow: model.contextWindow,
       displayName: model.displayName,
-      ...(model.reasoningEfforts && model.reasoningEfforts.length > 0
+      ...(model.reasoningEfforts !== undefined
         ? { reasoningEfforts: [...model.reasoningEfforts] }
         : {}),
+      ...(model.supportsReasoning !== undefined ? { supportsReasoning: model.supportsReasoning } : {}),
+      ...(model.supportsThinkingToggle !== undefined ? { supportsThinkingToggle: model.supportsThinkingToggle } : {}),
+      ...(model.supportsReasoningEffort !== undefined ? { supportsReasoningEffort: model.supportsReasoningEffort } : {}),
+      ...(model.defaultThinkingEnabled !== undefined ? { defaultThinkingEnabled: model.defaultThinkingEnabled } : {}),
+      ...(model.defaultReasoningEffort !== undefined ? { defaultReasoningEffort: model.defaultReasoningEffort } : {}),
     })),
   ];
 }
@@ -354,7 +376,8 @@ export function opencodeCatalogFromProxyRows(
   rows: readonly OpencodeProxyModelRow[],
   config: OcxConfig,
 ): OpencodeCatalogModel[] {
-  const omitNative = providerCodexAccountMode("openai", config.providers?.openai) === "direct";
+  const omitAllNative = !isNativeOpenAiProviderEnabled(config);
+  const omitBareNative = providerCodexAccountMode("openai", config.providers?.openai) === "direct";
   const routedRows = rows.filter((row): row is OpencodeProxyModelRow & { provider: string; id: string } =>
     row.native !== true && typeof row.provider === "string" && typeof row.id === "string");
   const visibleRouted = new Set<OpencodeProxyModelRow>(filterCatalogVisibleModels(routedRows, config));
@@ -363,7 +386,7 @@ export function opencodeCatalogFromProxyRows(
   for (const row of rows) {
     const namespaced = row.namespaced?.trim();
     if (!namespaced || row.disabled === true) continue;
-    if (omitNative && row.native === true) continue;
+    if (row.native === true && (omitAllNative || (omitBareNative && isBareNativeRow({ native: true, namespaced }, config)))) continue;
     if (row.native !== true && typeof row.provider === "string" && typeof row.id === "string"
       && !visibleRouted.has(row)) continue;
     if (seen.has(namespaced)) continue;
@@ -372,14 +395,8 @@ export function opencodeCatalogFromProxyRows(
     const maxTokens = effective?.maxTokens ?? row.maxOutputTokens;
     const maxInputTokens = effective?.maxInputTokens ?? row.maxInputTokens;
     const inputModalities = effective?.inputModalities ?? row.inputModalities;
-    const reasoningEfforts = effective?.reasoningEfforts ?? row.reasoningEfforts;
-    // The projection is the authority on the default: when it exists, an absent default means
-    // NO declared default, and falling back to the row would reintroduce the picker's
-    // synthetic medium/low value. Rows without one (older hubs, hand-built rows) keep the
-    // row's own value.
-    const defaultReasoningEffort = effective !== undefined
-      ? effective.defaultReasoningEffort
-      : row.defaultReasoningEffort;
+    const { supportsThinkingToggle, supportsReasoningEffort, defaultThinkingEnabled,
+      reasoningEfforts, defaultReasoningEffort } = resolveExportReasoningAxes(effective, row);
     const supportsTools = effective?.supportsTools ?? row.supportsTools;
     const supportsReasoning = effective?.supportsReasoning ?? row.supportsReasoning;
     const supportsReasoningSummaries = effective?.supportsReasoningSummaries ?? row.supportsReasoningSummaries;
@@ -398,6 +415,9 @@ export function opencodeCatalogFromProxyRows(
       ...(typeof row.fastRowAvailable === "boolean" ? { fastRowAvailable: row.fastRowAvailable } : {}),
       // `[]` is a declaration, not an absence: an explicit no-rungs ladder stays empty here.
       ...(Array.isArray(reasoningEfforts) ? { reasoningEfforts: [...reasoningEfforts] } : {}),
+      ...(typeof supportsThinkingToggle === "boolean" ? { supportsThinkingToggle } : {}),
+      ...(typeof supportsReasoningEffort === "boolean" ? { supportsReasoningEffort } : {}),
+      ...(typeof defaultThinkingEnabled === "boolean" ? { defaultThinkingEnabled } : {}),
       ...(typeof defaultReasoningEffort === "string" && defaultReasoningEffort.length > 0
         ? { defaultReasoningEffort }
         : {}),
@@ -564,7 +584,8 @@ export function opencodeProxyStartEnv(base: OpencodeLaunchEnv = process.env): Op
   const withTokenFile = base.OPENCODEX_API_AUTH_TOKEN?.trim()
     ? base
     : serviceTokenLookupEnv(base);
-  return { ...withTokenFile, OCX_SERVICE: "1" };
+  // A shell a supervised runtime handed to a tool carries its supervisor's markers; this proxy is not its.
+  return withoutSupervisorMarkers({ ...withTokenFile, OCX_SERVICE: "1" });
 }
 
 /**

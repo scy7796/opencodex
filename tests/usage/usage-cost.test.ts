@@ -55,6 +55,19 @@ describe("normalizeCostTokens", () => {
     expect(cost.input).not.toBeCloseTo(160 * 3 / 1e6, 12);
   });
 
+  test("2b. 1-hour cache writes are priced at 2x base input, the rest at the 5m rate", () => {
+    const tokens = normalizeCostTokens({
+      inputTokens: 160, outputTokens: 10, cacheReadInputTokens: 40,
+      cacheCreationInputTokens: 20, cacheCreation1hInputTokens: 15,
+    });
+    expect(tokens).toEqual({ input: 100, output: 10, cacheRead: 40, cacheWrite: 20, cacheWrite1h: 15 });
+    const cost = calculateCost(tokens!, RATE);
+    // 5 tokens at 3.75 (1.25x) + 15 tokens at 6 (2x of input 3).
+    expect(cost.cacheWrite).toBeCloseTo((5 * 3.75 + 15 * 6) / 1e6, 12);
+    // A 1h share larger than the reported write is clamped to it.
+    expect(normalizeCostTokens({ inputTokens: 30, outputTokens: 0, cacheCreationInputTokens: 10, cacheCreation1hInputTokens: 50 })?.cacheWrite1h).toBe(10);
+  });
+
   test("3. read-only partial detail", () => {
     const tokens = normalizeCostTokens({ inputTokens: 100, outputTokens: 5, cacheReadInputTokens: 30 });
     expect(tokens).toEqual({ input: 70, output: 5, cacheRead: 30, cacheWrite: 0 });
@@ -446,6 +459,20 @@ describe("resolveMatchedPrice", () => {
         expect(price?.sourceRef).toContain("default 5-minute cache-write");
         expect(price?.sourceRef).toContain("not Code Plan billing/quota");
       }
+      // K3.1 Pro: official table 2026-10-24, flat 1M pricing, default 5-minute cache write.
+      for (const [model, cost4] of [
+        ["k3.1-pro", { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2 }],
+        ["k3.1-pro-highspeed", { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 4 }],
+      ] as const) {
+        const price = resolveMatchedPrice(provider, model, undefined, []);
+        expect(price).toMatchObject({ cost4, source: "expected", status: "verified-derived", verifiedAt: "2026-10-24" });
+        expect(price?.sourceRef).toContain("not Code Plan billing/quota");
+        // inputTokens is the raw prompt, cached parts included: 1M uncached + 1M read + 1M written.
+        const usage = { inputTokens: 3_000_000, outputTokens: 1_000_000, cacheReadInputTokens: 1_000_000, cacheCreationInputTokens: 1_000_000 };
+        const estimate = estimateRequestCost({ provider, model, usageStatus: "reported" as const, usage }, undefined, []);
+        expect(estimate?.contextTier).toBeUndefined();
+        expect(estimate?.cost.total).toBeCloseTo(cost4.input + cost4.output + cost4.cacheRead + cost4.cacheWrite, 9);
+      }
       const usage = { inputTokens: 100, outputTokens: 10 };
       const input = { provider, model: "kimi-for-coding", usageStatus: "reported" as const, usage };
       expect(resolveMatchedPrice(provider, input.model, undefined, [])).toBeNull();
@@ -464,18 +491,33 @@ describe("resolveMatchedPrice", () => {
     }
   });
 
+  test("Moonshot platform API prices K3.1 Pro under its kimi- ids only", () => {
+    expect(resolveMatchedPrice("moonshot", "kimi-k3.1-pro", undefined, [])?.cost4).toEqual({ input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2 });
+    expect(resolveMatchedPrice("moonshot", "kimi-k3.1-pro-highspeed", undefined, [])?.cost4).toEqual({ input: 4, output: 20, cacheRead: 0.2, cacheWrite: 4 });
+    // The coding endpoint's bare ids are not platform API ids.
+    expect(findExpectedPriceOverlay("moonshot", "k3.1-pro")).toBeUndefined();
+    // kimi-k2.5 left the official table (discontinued 2026-08-31): its row keeps the dated snapshot.
+    expect(findExpectedPriceOverlay("moonshot", "kimi-k2.5")).toMatchObject({ verifiedAt: "2026-07-20" });
+    expect(findExpectedPriceOverlay("moonshot", "kimi-k2.5")?.source).toContain("discontinued 2026-08-31");
+  });
+
   test("16. shipped overlay membership: unique keys, including canonical Fable 5.1, Opus 5, Opus 5.5, Sonnet 5.5, GPT-6.1 Sol, OpenCode Go and compatibility prices", () => {
     expect(EXPECTED_PRICE_OVERLAYS.some(row => row.status === "unverified")).toBe(false);
     const keys = new Set(EXPECTED_PRICE_OVERLAYS.map(row => `${row.provider}/${row.modelId}`));
     expect(keys.size).toBe(EXPECTED_PRICE_OVERLAYS.length);
     for (const expected of [
-      "openai-apikey/gpt-6.1-sol",
-      "openai/gpt-6.1-sol",
-      "devin/gpt-6-1-sol",
-      "devin-cli/gpt-6-1-sol",
+      "openai-apikey/gpt-6.1-sol", "openai-apikey/gpt-6.1-terra",
+      "openai/gpt-6.1-sol", "openai/gpt-6.1-terra",
+      "devin/gpt-6-1-sol", "devin/gpt-6-1-terra",
+      "devin-cli/gpt-6-1-sol", "devin-cli/gpt-6-1-terra",
       "anthropic/claude-fable-5-1",
       "anthropic-apikey/claude-fable-5-1",
       "cursor/claude-fable-5-1",
+      "anthropic/claude-fable-5-2",
+      "anthropic-apikey/claude-fable-5-2",
+      "cursor/claude-fable-5-2",
+      "devin/claude-fable-5-2",
+      "devin-cli/claude-fable-5-2",
       "anthropic/claude-opus-5",
       "cursor/claude-opus-5",
       "kiro/claude-opus-5",
@@ -544,11 +586,15 @@ describe("resolveMatchedPrice", () => {
       "kimi/k3",
       "kimi/k3[1m]",
       "kimi/k3-256k",
+      "kimi/k3.1-pro",
+      "kimi/k3.1-pro-highspeed",
       "kimi/kimi-k2.7-code",
       "kimi/kimi-k2.7-code-highspeed",
       "kimi/kimi-k2.6",
       "kimi/kimi-k2.5",
       "moonshot/kimi-k3",
+      "moonshot/kimi-k3.1-pro",
+      "moonshot/kimi-k3.1-pro-highspeed",
       "moonshot/kimi-k2.7-code",
       "moonshot/kimi-k2.7-code-highspeed",
       "moonshot/kimi-k2.6",
@@ -556,6 +602,8 @@ describe("resolveMatchedPrice", () => {
       "kimi-code/k3",
       "kimi-code/k3[1m]",
       "kimi-code/k3-256k",
+      "kimi-code/k3.1-pro",
+      "kimi-code/k3.1-pro-highspeed",
       "kimi-code/kimi-k2.7-code",
       "kimi-code/kimi-k2.7-code-highspeed",
       "kimi-code/kimi-k2.6",
@@ -563,6 +611,8 @@ describe("resolveMatchedPrice", () => {
       "kimi-responses/k3",
       "kimi-responses/k3[1m]",
       "kimi-responses/k3-256k",
+      "kimi-responses/k3.1-pro",
+      "kimi-responses/k3.1-pro-highspeed",
       "alibaba-token-plan/qwen3.8-max",
       "alibaba-token-plan-intl/qwen3.8-max",
       // OpenCode Go — served ids with no jawcode bundle row; each reuses the
@@ -604,6 +654,8 @@ describe("resolveMatchedPrice", () => {
       // exact provider id; tuples come from the official docs.devin.ai
       // modelCostData table (2026-09-13).
       "devin-cli/swe-2",
+      "devin-cli/swe-2-1",
+      "devin-cli/swe-2-1-lightning",
       "devin-cli/swe-1-7",
       "devin-cli/swe-1-7-lightning",
       "devin-cli/swe-1-6",
@@ -617,6 +669,8 @@ describe("resolveMatchedPrice", () => {
       "devin-cli/gemini-3-8-flash",
       "devin-cli/grok-4-6",
       "devin/swe-2",
+      "devin/swe-2-1",
+      "devin/swe-2-1-lightning",
       "devin/swe-1-7",
       "devin/swe-1-7-lightning",
       "devin/swe-1-6",
@@ -664,6 +718,13 @@ describe("resolveMatchedPrice", () => {
     // time-boxed $0 promos are deliberately not baked in.
     for (const [provider, modelId, cost4] of [
       ["devin-cli", "swe-2", { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 0 }],
+      ["devin", "swe-2-1", { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 0 }],
+      ["devin-cli", "swe-2-1-lightning", { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 0 }],
+      ["devin", "swe-2-1-xhigh-lightning", { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 0 }],
+      ["devin-cli", "swe-2-1-low-lightning", { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 0 }],
+      ["devin", "swe-2-1-low", { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 0 }],
+      ["devin-cli", "swe-2-1-max", { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 0 }],
+      ["devin", "swe-2-1-xhigh", { input: 2, output: 10, cacheRead: 0.2, cacheWrite: 0 }],
       ["devin", "swe-1-7-lightning", { input: 2.5, output: 12.5, cacheRead: 1, cacheWrite: 0 }],
       ["devin", "gpt-5-6-luna", { input: 0.2, output: 1.2, cacheRead: 0.02, cacheWrite: 0.25 }],
     ] as const) {
@@ -1035,7 +1096,7 @@ describe("priority (Fast) service tier multiplier", () => {
   });
 
   test("P9. PRIORITY_MULTIPLIERS table has expected entries", () => {
-    expect(Object.keys(PRIORITY_MULTIPLIERS)).toHaveLength(9);
+    expect(Object.keys(PRIORITY_MULTIPLIERS)).toHaveLength(10); // incl. gpt-6.1-terra (gpt61-terra-pricing.test.ts)
     expect(PRIORITY_MULTIPLIERS["gpt-5.6-sol"]).toBe(2);
     expect(PRIORITY_MULTIPLIERS["gpt-daybreak-blue-latest"]).toBe(2);
     expect(PRIORITY_MULTIPLIERS["daybreak-blue-latest"]).toBe(2);

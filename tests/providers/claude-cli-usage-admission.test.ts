@@ -4,6 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ChildProcess } from "node:child_process";
+import { Readable, Writable } from "node:stream";
 import { buildChildEnv, createClaudeCliAdapter } from "../../src/adapters/claude-cli/adapter";
 import { CLAUDE_CLI_PROFILE } from "../../src/adapters/claude-cli/profiles";
 import {
@@ -15,6 +16,7 @@ import {
 } from "../../src/adapters/claude-cli/usage-admission";
 import { getAdapterDefinition } from "../../src/adapters/registry";
 import { getConfigDir } from "../../src/config/paths";
+import { readClaudeCliUsageQuota } from "../../src/providers/claude-cli-usage";
 import { handleResponses } from "../../src/server/responses";
 import type { AdapterEvent, OcxConfig, OcxParsedRequest, OcxProviderConfig } from "../../src/types";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
@@ -53,6 +55,36 @@ describe("Claude usage admission cache", () => {
     let probes = 0;
     const status = await checkClaudeUsageAdmission("claude-sonnet-5-5", { now: () => now, identity, probe: async () => { probes++; return freshQuota; }, statePath });
     expect(status.state).toBe("available");
+    expect(probes).toBe(1);
+  });
+
+  test("three checks share a fresh reading that still reports a past reset", async () => {
+    const now = Date.UTC(2026, 9, 8, 12, 0);
+    const weeklyResetAt = now + 86_400_000;
+    const quota = { updatedAt: now, fiveHourPercent: 100, fiveHourResetAt: now - 1000, weeklyPercent: 100, weeklyResetAt };
+    const statePath = tempState();
+    let probes = 0;
+    const probe = async () => { probes++; return quota; };
+    for (const elapsed of [0, 1000, 2000]) {
+      const status = await checkClaudeUsageAdmission("claude-sonnet-5-5", { now: () => now + elapsed, identity, probe, statePath });
+      expect(status).toMatchObject({ state: "exhausted", resetAt: weeklyResetAt });
+    }
+    expect(probes).toBe(1);
+  });
+
+  test("a reset after the cached check triggers exactly one early refresh", async () => {
+    const resetAt = Date.UTC(2026, 9, 8, 12, 0);
+    const weeklyResetAt = resetAt + 86_400_000;
+    const quota = { updatedAt: resetAt - 11_000, fiveHourPercent: 100, fiveHourResetAt: resetAt, weeklyPercent: 100, weeklyResetAt };
+    const statePath = seed(quota, resetAt - 1000);
+    let probes = 0;
+    const probe = async () => { probes++; return { ...quota, updatedAt: resetAt }; };
+    const checkAt = (now: number) => checkClaudeUsageAdmission("claude-sonnet-5-5", { now: () => now, identity, probe, statePath });
+    expect(await checkAt(resetAt - 1)).toMatchObject({ state: "exhausted", checkedAt: quota.updatedAt, resetAt: weeklyResetAt });
+    expect(probes).toBe(0);
+    expect(await checkAt(resetAt)).toMatchObject({ state: "exhausted", checkedAt: resetAt, resetAt: weeklyResetAt });
+    expect(probes).toBe(1);
+    expect((await checkAt(resetAt + 1000)).checkedAt).toBe(resetAt);
     expect(probes).toBe(1);
   });
 
@@ -138,6 +170,114 @@ describe("Claude usage admission cache", () => {
   });
 });
 
+describe("Claude paid usage", () => {
+  async function withPaidUsageResponse<T>(extra: unknown, now: number, read: () => Promise<T>): Promise<T> {
+    const previous = globalThis.fetch;
+    globalThis.fetch = (async () => Response.json({
+      seven_day: { utilization: 100, resets_at: new Date(now + 86_400_000).toISOString() },
+      extra_usage: extra,
+    })) as typeof fetch;
+    try { return await read(); }
+    finally { globalThis.fetch = previous; }
+  }
+
+  function parsedQuota(extra: unknown, now: number) {
+    return withPaidUsageResponse(extra, now, () => readClaudeCliUsageQuota("synthetic-paid-usage-bearer"));
+  }
+
+  test("stale subscription exhaustion is rechecked before its future reset", async () => {
+    const now = Date.now();
+    const statePath = seed({ ...freshQuota, weeklyPercent: 100 }, now - 120_000);
+    let probes = 0;
+    const status = await checkClaudeUsageAdmission("claude-opus-5-5", {
+      now: () => now, identity, statePath,
+      probe: async () => { probes++; return parsedQuota({ is_enabled: true, utilization: 12 }, now); },
+    });
+    expect(probes).toBe(1);
+    // Enabled extra usage is not proof of wallet funds: the official CLI decides.
+    expect(status.state).toBe("unknown");
+    expect(JSON.parse(readFileSync(statePath, "utf8")).quota.claudeExtraUsage).toBe("enabled");
+    const again = await checkClaudeUsageAdmission("claude-opus-5-5", {
+      now: () => now + 1000, identity, statePath,
+      probe: async () => { probes++; return null; },
+    });
+    expect(again.state).toBe("unknown");
+    expect(probes).toBe(1);
+  });
+
+  const paidUsageCases = [
+    [undefined, undefined, "exhausted"],
+    [null, undefined, "exhausted"],
+    [{ is_enabled: "true" }, undefined, "exhausted"],
+    [{ is_enabled: false, utilization: 100 }, "disabled", "exhausted"],
+    [{ is_enabled: true, utilization: 100, monthly_limit: 1000, used_credits: 200 }, "exhausted", "exhausted"],
+    [{ is_enabled: true, monthly_limit: "0" }, "exhausted", "exhausted"],
+    [{ is_enabled: true, utilization: 30, monthly_limit: 1000, used_credits: 1000 }, "exhausted", "exhausted"],
+    [{ is_enabled: true, utilization: "30", monthly_limit: "1000", used_credits: "1100" }, "exhausted", "exhausted"],
+    [{ is_enabled: true, monthly_limit: "1000", used_credits: "999" }, "enabled", "unknown"],
+    [{ is_enabled: true, monthly_limit: "invalid", used_credits: 1100 }, "enabled", "unknown"],
+  ] as const;
+  for (const [extra, paidState, admissionState] of paidUsageCases) {
+    test(`classifies ${JSON.stringify(extra)} as ${paidState} with exhausted-plan admission ${admissionState}`, async () => {
+      const now = Date.now();
+      const statePath = tempState();
+      const status = await withPaidUsageResponse(extra, now, () =>
+        checkClaudeUsageAdmission("claude-opus-5-5", { now: () => now, identity, statePath }));
+      expect(JSON.parse(readFileSync(statePath, "utf8")).quota.claudeExtraUsage).toBe(paidState);
+      expect(status.state).toBe(admissionState);
+    });
+  }
+
+  test("a null paid-usage cap leaves wallet enforcement to the official CLI", async () => {
+    const now = Date.now();
+    const quota = await parsedQuota({ is_enabled: true, monthly_limit: null, utilization: null }, now);
+    expect((await checkClaudeUsageAdmission("claude-opus-5-5", { now: () => now, identity,
+      statePath: tempState(), probe: async () => quota })).state).toBe("unknown");
+  });
+
+  test("included quota becoming available returns to ordinary admission even while extra usage remains enabled", async () => {
+    const now = Date.now();
+    const paid = await parsedQuota({ is_enabled: true, utilization: 12 }, now);
+    const statePath = seed(paid, now - 120_000);
+    expect((await checkClaudeUsageAdmission("claude-opus-5-5", { now: () => now, identity,
+      statePath, probe: async () => ({ ...paid!, weeklyPercent: 0 }) })).state).toBe("available");
+    expect(JSON.parse(readFileSync(statePath, "utf8")).quota.weeklyPercent).toBe(0);
+  });
+
+  test("an exhausted paid cap does not block remaining included usage", async () => {
+    const now = Date.now();
+    const paid = await parsedQuota({ is_enabled: true, utilization: 100 }, now);
+    expect((await checkClaudeUsageAdmission("claude-opus-5-5", { now: () => now, identity,
+      statePath: tempState(), probe: async () => ({ ...paid!, weeklyPercent: 10 }) })).state).toBe("available");
+  });
+
+  test("paid usage cannot erase a real CLI refusal racing its probe", async () => {
+    const now = Date.UTC(2026, 9, 8, 12, 0);
+    const statePath = tempState();
+    let recorded = false;
+    const racing = async (fresh?: boolean) => {
+      if (fresh && !recorded) {
+        recorded = true;
+        await recordClaudeUsageRefusal("You've hit your limit · resets 3pm (UTC)", { now: () => now, identity, statePath });
+      }
+      return identity();
+    };
+    const quota = await parsedQuota({ is_enabled: true, utilization: 12 }, now);
+    const status = await checkClaudeUsageAdmission("claude-opus-5-5", { now: () => now, identity: racing,
+      statePath, probe: async () => quota });
+    expect(status).toMatchObject({ state: "exhausted", resetAt: Date.UTC(2026, 9, 8, 15, 0) });
+  });
+
+  test("paid usage from an account switched during the probe is discarded", async () => {
+    const now = Date.now(), statePath = tempState();
+    const quota = await parsedQuota({ is_enabled: true, utilization: 12 }, now);
+    const switching = (fresh?: boolean) => fresh ? { key: "account-b", access: "b" } : identity();
+    expect((await checkClaudeUsageAdmission("claude-opus-5-5", { now: () => now, identity: switching,
+      statePath, probe: async () => quota })).state).toBe("unknown");
+    expect(existsSync(statePath)).toBe(false);
+  });
+});
+
 describe("Claude-reported limits", () => {
   test("a parsed CLI reset pauses later launches until that time", async () => {
     const now = Date.UTC(2026, 9, 8, 12, 0);
@@ -157,6 +297,221 @@ describe("Claude-reported limits", () => {
 describe("claude-cli adapter admission", () => {
   const provider = { adapter: "claude-cli", baseUrl: CLAUDE_CLI_PROFILE.canonicalBaseUrl } as OcxProviderConfig;
   const parsed = { modelId: "claude-sonnet-5-5", stream: true, options: {}, context: { messages: [{ role: "user", content: "hello", timestamp: 0 }] } } as OcxParsedRequest;
+
+  const limit = "You've hit your limit · resets 3pm (UTC)";
+  const now = Date.UTC(2026, 9, 8, 12, 0);
+  const child = (lines: unknown[], stderr = "", exitCode = 0, failure?: "spawn" | "stream" | "stdin") => {
+    const proc = new EventEmitter() as unknown as ChildProcess;
+    proc.stdout = failure === "stream" ? Readable.from((async function* () { throw new Error(limit); })())
+      : Readable.from(lines.map(line => new TextEncoder().encode(JSON.stringify(line) + "\n")));
+    proc.stderr = Readable.from(stderr ? [stderr] : []);
+    proc.stdin = new Writable({ write(_chunk, _encoding, done) { done(); } });
+    if (failure === "stdin") proc.stdin.write = () => { throw new Error(limit); };
+    proc.kill = () => true;
+    proc.exitCode = null;
+    setTimeout(() => {
+      if (failure === "spawn") proc.emit("error", new Error(limit));
+      proc.exitCode = exitCode;
+      proc.emit("close", exitCode);
+    }, 3);
+    return proc;
+  };
+
+  for (const failure of ["spawn", "stream", "stdin"] as const) {
+    test(`local ${failure} errors do not persist a CLI refusal`, async () => {
+      const statePath = tempState();
+      const writes: Promise<void>[] = [];
+      const adapter = createClaudeCliAdapter(provider, {
+        usageAdmission: async () => ({ state: "available", checkedAt: now }),
+        usageRefusal: message => { writes.push(recordClaudeUsageRefusal(message, { now: () => now, identity, statePath })); },
+        which: () => process.execPath,
+        spawn: () => child([], "", 0, failure),
+        killGraceMs: 10,
+        reapTimeoutMs: 50,
+      });
+      const events: AdapterEvent[] = [];
+      await adapter.runTurn!(parsed,
+        { headers: new Headers(), translatorBudget: createTestTranslatorBudget() }, event => events.push(event));
+      await Promise.all(writes);
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({ type: "error", message: expect.stringContaining("hit your limit") });
+      expect(existsSync(statePath)).toBe(false);
+      expect(writes).toHaveLength(0);
+    });
+  }
+
+  for (const source of ["result", "exit-stderr", "eof-stderr"] as const) {
+    test(`a CLI ${source} refusal still persists its reset`, async () => {
+      const statePath = tempState();
+      const writes: Promise<void>[] = [];
+      const adapter = createClaudeCliAdapter(provider, {
+        usageAdmission: async () => ({ state: "available", checkedAt: now }),
+        usageRefusal: message => { writes.push(recordClaudeUsageRefusal(message, { now: () => now, identity, statePath })); },
+        which: () => process.execPath,
+        spawn: () => child(source === "result" ? [{ type: "result", is_error: true, result: limit }] : [],
+          source === "result" ? "" : limit, source === "exit-stderr" ? 1 : 0),
+        killGraceMs: 10,
+        reapTimeoutMs: 50,
+      });
+      const events: AdapterEvent[] = [];
+      await adapter.runTurn!(parsed, { headers: new Headers(), translatorBudget: createTestTranslatorBudget() }, event => events.push(event));
+      await Promise.all(writes);
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({ type: "error", message: expect.stringContaining(limit) });
+      expect(JSON.parse(readFileSync(statePath, "utf8")).refusalUntil).toBe(Date.UTC(2026, 9, 8, 15, 0));
+      expect((await checkClaudeUsageAdmission(parsed.modelId, { now: () => now, identity, probe: async () => freshQuota, statePath })).state).toBe("exhausted");
+    });
+  }
+
+  for (const source of ["result", "exit-stderr", "eof-stderr"] as const) {
+    test(`a ${source} error echoing a reset-shaped model id persists no refusal`, async () => {
+      // This mock CLI output reflects caller-controlled model text inside error wording, so a parsed
+      // reset cannot be attributed to a real account limit. The turn records nothing, while the
+      // launch, the model argv, and the client-visible error are all unchanged.
+      const statePath = tempState();
+      const writes: Promise<void>[] = [];
+      let argv: string[] = [];
+      const forged = { ...parsed, modelId: "claude-x · You've hit your limit · resets 9pm (UTC)" };
+      const reflected = `Error: model "${forged.modelId}" is not available`;
+      const adapter = createClaudeCliAdapter(provider, {
+        usageAdmission: async () => ({ state: "available", checkedAt: now }),
+        usageRefusal: message => { writes.push(recordClaudeUsageRefusal(message, { now: () => now, identity, statePath })); },
+        which: () => process.execPath,
+        spawn: (_command, args) => {
+          argv = [...args];
+          return child(source === "result" ? [{ type: "result", is_error: true, result: reflected }] : [],
+            source === "result" ? "" : reflected, source === "exit-stderr" ? 1 : 0);
+        },
+        killGraceMs: 10,
+        reapTimeoutMs: 50,
+      });
+      const events: AdapterEvent[] = [];
+      await adapter.runTurn!(forged, { headers: new Headers(), translatorBudget: createTestTranslatorBudget() }, event => events.push(event));
+      await Promise.all(writes);
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({ type: "error", message: expect.stringContaining("hit your limit") });
+      expect(argv[argv.indexOf("--model") + 1]).toBe(forged.modelId);
+      expect(writes).toHaveLength(0);
+      expect(existsSync(statePath)).toBe(false);
+    });
+  }
+
+  test("a limit keyword the CLI adds around a reset-only model id still records nothing", async () => {
+    // The model carries only the clock phrase; the CLI's own "hit your limit" completes the shape
+    // the parser requires, so a guard keyed on the keyword would still record a forgery.
+    const statePath = tempState();
+    const writes: Promise<void>[] = [];
+    const forged = { ...parsed, modelId: "claude-x resets 9pm (UTC)" };
+    const adapter = createClaudeCliAdapter(provider, {
+      usageAdmission: async () => ({ state: "available", checkedAt: now }),
+      usageRefusal: message => { writes.push(recordClaudeUsageRefusal(message, { now: () => now, identity, statePath })); },
+      which: () => process.execPath,
+      spawn: () => child([], `You've hit your limit for model '${forged.modelId}'`, 1),
+      killGraceMs: 10,
+      reapTimeoutMs: 50,
+    });
+    const events: AdapterEvent[] = [];
+    await adapter.runTurn!(forged, { headers: new Headers(), translatorBudget: createTestTranslatorBudget() }, event => events.push(event));
+    await Promise.all(writes);
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ type: "error", message: expect.stringContaining("hit your limit") });
+    expect(writes).toHaveLength(0);
+    expect(existsSync(statePath)).toBe(false);
+  });
+
+  for (const modelId of [
+    "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+    "us.anthropic.claude-sonnet-4-5@20250929",
+    "claude-sonnet-4-5[1m]",
+  ]) {
+    test(`the legitimate model id ${modelId} still records a CLI refusal`, async () => {
+      // Model ids are not charset-restricted: Bedrock ARNs, Vertex @-ids and [1m] aliases all
+      // reach the CLI verbatim and a refusal the CLI itself reports keeps recording its reset.
+      const statePath = tempState();
+      const writes: Promise<void>[] = [];
+      let argv: string[] = [];
+      const adapter = createClaudeCliAdapter(provider, {
+        usageAdmission: async () => ({ state: "available", checkedAt: now }),
+        usageRefusal: message => { writes.push(recordClaudeUsageRefusal(message, { now: () => now, identity, statePath })); },
+        which: () => process.execPath,
+        spawn: (_command, args) => { argv = [...args]; return child([], limit, 1); },
+        killGraceMs: 10,
+        reapTimeoutMs: 50,
+      });
+      const events: AdapterEvent[] = [];
+      await adapter.runTurn!({ ...parsed, modelId }, { headers: new Headers(), translatorBudget: createTestTranslatorBudget() }, event => events.push(event));
+      await Promise.all(writes);
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject({ type: "error", message: expect.stringContaining(limit) });
+      expect(argv[argv.indexOf("--model") + 1]).toBe(modelId);
+      expect(JSON.parse(readFileSync(statePath, "utf8")).refusalUntil).toBe(Date.UTC(2026, 9, 8, 15, 0));
+    });
+  }
+
+  test("a reset-shaped model id does not weaken the preflight cooldown", async () => {
+    let spawned = 0;
+    const adapter = createClaudeCliAdapter(provider, {
+      usageAdmission: async () => ({ state: "exhausted", checkedAt: 0, resetAt: Date.now() + 60_000, message: "paused" }),
+      which: () => "/usr/bin/claude",
+      spawn: () => { spawned++; return new EventEmitter() as unknown as ChildProcess; },
+    });
+    const events: AdapterEvent[] = [];
+    await adapter.runTurn!({ ...parsed, modelId: "claude-x resets 9pm (UTC)" },
+      { headers: new Headers(), translatorBudget: createTestTranslatorBudget() }, event => events.push(event));
+    expect(events).toEqual([expect.objectContaining({ type: "error", status: 429, code: "claude_subscription_cooldown", message: "paused" })]);
+    expect(spawned).toBe(0);
+  });
+
+  test("a reset-shaped model id runs an ordinary turn unchanged", async () => {
+    const statePath = tempState();
+    const writes: Promise<void>[] = [];
+    const adapter = createClaudeCliAdapter(provider, {
+      usageAdmission: async () => ({ state: "available", checkedAt: now }),
+      usageRefusal: message => { writes.push(recordClaudeUsageRefusal(message, { now: () => now, identity, statePath })); },
+      which: () => process.execPath,
+      spawn: () => child([
+        { type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: "ok" } } },
+        { type: "result", subtype: "success", is_error: false, usage: { input_tokens: 3, output_tokens: 1 } },
+      ]),
+      killGraceMs: 10,
+      reapTimeoutMs: 50,
+    });
+    const events: AdapterEvent[] = [];
+    await adapter.runTurn!({ ...parsed, modelId: "claude-x resets 9pm (UTC)" },
+      { headers: new Headers(), translatorBudget: createTestTranslatorBudget() }, event => events.push(event));
+    await Promise.all(writes);
+    expect(events.some(event => event.type === "error")).toBe(false);
+    expect(events.at(-1)).toMatchObject({ type: "done", usage: { inputTokens: 3, outputTokens: 1, totalTokens: 4 } });
+    expect(writes).toHaveLength(0);
+    expect(existsSync(statePath)).toBe(false);
+  });
+
+  test("successful output and a bridge rejection do not promote stderr into a refusal", async () => {
+    for (const bridge of [false, true]) {
+      const statePath = tempState();
+      const writes: Promise<void>[] = [];
+      const adapter = createClaudeCliAdapter(provider, {
+        usageAdmission: async () => ({ state: "available", checkedAt: now }),
+        usageRefusal: message => { writes.push(recordClaudeUsageRefusal(message, { now: () => now, identity, statePath })); },
+        which: () => process.execPath,
+        spawn: () => child(bridge
+          ? [{ type: "system", subtype: "init", mcp_servers: [] }, { type: "result", is_error: true, result: limit }]
+          : [{ type: "result", result: limit }], limit),
+        killGraceMs: 10,
+        reapTimeoutMs: 50,
+      });
+      const events: AdapterEvent[] = [];
+      const request: OcxParsedRequest = bridge ? { ...parsed, context: { ...parsed.context,
+        tools: [{ name: "read", description: "Read", parameters: { type: "object" } }],
+      } } : parsed;
+      await adapter.runTurn!(request, { headers: new Headers(), translatorBudget: createTestTranslatorBudget() }, event => events.push(event));
+      await Promise.all(writes);
+      expect(events).toHaveLength(1);
+      expect(events[0]).toMatchObject(bridge ? { type: "error", code: "tool_bridge_init_mismatch" } : { type: "done" });
+      expect(writes).toHaveLength(0);
+      expect(existsSync(statePath)).toBe(false);
+    }
+  });
 
   test("an exhausted subscription is refused with a 429 cooldown before any spawn", async () => {
     let spawned = 0;

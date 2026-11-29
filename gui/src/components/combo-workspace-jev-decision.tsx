@@ -1,4 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  JEV_SESSION_PIN_TTL_MIN_MS,
+  JEV_SESSION_PIN_TTL_MAX_MS,
+  normalizeJevSessionPin,
+  type JevSessionPinConfig,
+} from "../../../src/combos/jev-session-pin-config";
 import { JEV_DECISION_ISSUE_LABEL_KEYS, jevDecisionServiceOptions } from "../combo-workspace-data";
 import { type TKey, useT } from "../i18n/shared";
 import {
@@ -11,11 +17,13 @@ import {
   jevDecisionModelOptions,
 } from "../jev-decision-service";
 import type { ModelOption, ProviderOption } from "./combo-workspace-types";
+import { Select } from "../ui";
 
 export type JevDecisionPatch = {
   decisionProvider?: string | null;
   decisionModel?: string | null;
   decisionTimeoutMs?: number | null;
+  sessionPin?: JevSessionPinConfig | null;
 };
 
 type DecisionTestResult =
@@ -46,6 +54,7 @@ export function ComboJevDecisionSection({
   decisionProvider,
   decisionModel,
   decisionTimeoutMs,
+  sessionPin,
   disabled,
   onChange,
 }: {
@@ -59,11 +68,13 @@ export function ComboJevDecisionSection({
   decisionProvider: string | null;
   decisionModel: string | null;
   decisionTimeoutMs: number | null;
+  sessionPin?: JevSessionPinConfig | null;
   disabled?: boolean;
   onChange: (patch: JevDecisionPatch) => void;
 }) {
   const t = useT();
   const method = jevDecisionMethod({ decisionProvider, decisionModel });
+  const pinInvalid = sessionPin != null && !normalizeJevSessionPin(sessionPin);
   const servers = useMemo(
     () => jevDecisionServiceOptions(providers, decisionProvider).filter(option => option.id !== null),
     [providers, decisionProvider],
@@ -176,29 +187,26 @@ export function ComboJevDecisionSection({
       {method === "systemone" && servers.length > 0 && (
         <div className="cwi-field" style={{ marginTop: 8 }}>
           <label htmlFor={`${idPrefix}-decision-provider`}>{t("cws.jev.decisionService")}</label>
-          <select
+          <Select
             id={`${idPrefix}-decision-provider`}
-            className="input"
+            fullWidth
             value={decisionProvider?.trim() ?? ""}
             disabled={disabled}
-            aria-describedby={selectedServer?.issue
-              ? `${idPrefix}-decision-provider-hint ${idPrefix}-decision-provider-issue`
-              : `${idPrefix}-decision-provider-hint`}
-            aria-invalid={selectedServer?.issue ? true : undefined}
-            onChange={(e) => onChange({ decisionProvider: e.target.value, decisionModel: null })}
-          >
-            {!selectedServer && <option value="" disabled>—</option>}
-            {servers.map(option => (
+            describedBy={selectedServer?.issue
+              ? idPrefix + "-decision-provider-hint " + idPrefix + "-decision-provider-issue"
+              : idPrefix + "-decision-provider-hint"}
+            invalid={selectedServer?.issue !== undefined}
+            onChange={(next) => onChange({ decisionProvider: next, decisionModel: null })}
+            options={[
+              ...(selectedServer ? [] : [{ value: "", label: "—", disabled: true }]),
               // An unusable row stays visible with its reason; only the stored one stays selectable.
-              <option
-                key={option.id!}
-                value={option.id!}
-                disabled={option.issue !== undefined && option.id !== selectedServer?.id}
-              >
-                {option.issue ? `${option.id} (${t(JEV_DECISION_ISSUE_LABEL_KEYS[option.issue])})` : option.id}
-              </option>
-            ))}
-          </select>
+              ...servers.map(option => ({
+                value: option.id!,
+                label: option.issue ? `${option.id} (${t(JEV_DECISION_ISSUE_LABEL_KEYS[option.issue])})` : option.id!,
+                disabled: option.issue !== undefined && option.id !== selectedServer?.id,
+              })),
+            ]}
+          />
           <p id={`${idPrefix}-decision-provider-hint`} className="muted" style={{ fontSize: 12, margin: "8px 0 0", overflowWrap: "anywhere" }}>
             {t("cws.jev.decisionServiceHint")}
             {selectedServer?.baseUrl && <> <code>{selectedServer.baseUrl}</code></>}
@@ -269,6 +277,51 @@ export function ComboJevDecisionSection({
             max: JEV_DECISION_TIMEOUT_MAX_MS,
           })}
         </p>
+      </div>
+
+      <div className="cwi-field" style={{ marginTop: 8 }}>
+        <label htmlFor={`${idPrefix}-session-pin`}>
+          <input
+            id={`${idPrefix}-session-pin`}
+            type="checkbox"
+            checked={sessionPin != null}
+            disabled={disabled}
+            aria-describedby={`${idPrefix}-session-pin-hint`}
+            onChange={(e) => onChange({ sessionPin: e.target.checked ? { ttlMs: JEV_SESSION_PIN_TTL_MIN_MS } : null })}
+          /> {t("cws.jev.sessionPin")}
+        </label>
+        <p id={`${idPrefix}-session-pin-hint`} className="muted text-label">
+          {t("cws.jev.sessionPinHint", { min: JEV_SESSION_PIN_TTL_MIN_MS, max: JEV_SESSION_PIN_TTL_MAX_MS })}
+        </p>
+        {sessionPin != null && <>
+          <label htmlFor={`${idPrefix}-session-pin-ttl`}>{t("cws.jev.sessionPinTtl")}</label>
+          <input
+            id={`${idPrefix}-session-pin-ttl`}
+            className="input mono"
+            type="number"
+            inputMode="numeric"
+            min={JEV_SESSION_PIN_TTL_MIN_MS}
+            max={JEV_SESSION_PIN_TTL_MAX_MS}
+            step={1}
+            value={sessionPin.ttlMs || ""}
+            disabled={disabled}
+            aria-invalid={pinInvalid || undefined}
+            aria-describedby={pinInvalid ? `${idPrefix}-session-pin-hint ${idPrefix}-session-pin-error` : `${idPrefix}-session-pin-hint`}
+            onChange={(e) => {
+              // Editing the idle window keeps a per-turn effort mode set through the CLI or API.
+              const kept = sessionPin.effort ? { effort: sessionPin.effort } : {};
+              if (e.target.value === "") {
+                onChange({ sessionPin: { ttlMs: 0, ...kept } });
+                return;
+              }
+              const ttlMs = Number(e.target.value);
+              onChange({ sessionPin: { ttlMs: Number.isFinite(ttlMs) ? ttlMs : 0, ...kept } });
+            }}
+          />
+          {pinInvalid && <p id={`${idPrefix}-session-pin-error`} className="notice-err text-label" role="alert">
+            {t("cws.err.invalidSessionPin", { min: JEV_SESSION_PIN_TTL_MIN_MS, max: JEV_SESSION_PIN_TTL_MAX_MS })}
+          </p>}
+        </>}
       </div>
 
       <div className="cwi-jev-decision-test" style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginTop: 8 }}>

@@ -60,7 +60,6 @@ import { getDebugLogEntries } from "../../src/lib/debug-log-buffer";
 import { setDebugSettings } from "../../src/lib/debug-settings";
 import { watchdogMs } from "../helpers/ci-watchdog";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
-import { deferredResetSseUpstream } from "../helpers/deferred-reset-sse-upstream";
 import { serverAuthConfig as config } from "../helpers/server-auth-config";
 import { POOL_RETRY_TEST_DIR, redirectCanonicalCodexTo } from "../helpers/pool-retry-harness";
 const previousApiToken = process.env.OPENCODEX_API_AUTH_TOKEN;
@@ -715,12 +714,6 @@ describe("server local API auth", () => {
     const dto = safeConfigDTO({
       ...config("127.0.0.1"),
       providers: {
-        "opencode-free": {
-          adapter: "openai-chat",
-          baseUrl: "https://opencode.ai/zen/v1",
-          authMode: "key",
-          keyOptional: true,
-        },
         "mimo-free": {
           adapter: "mimo-free",
           baseUrl: "https://api.xiaomimimo.com/api/free-ai/openai/chat",
@@ -732,13 +725,6 @@ describe("server local API auth", () => {
       providers: Record<string, Record<string, unknown>>;
     };
 
-    expect(dto.providers["opencode-free"]).toMatchObject({
-      adapter: "openai-chat",
-      authMode: "key",
-      keyOptional: true,
-      hasApiKey: false,
-    });
-    expect(dto.providers["opencode-free"].note).toBeTruthy();
     expect(dto.providers["mimo-free"]).toMatchObject({
       adapter: "mimo-free",
       authMode: "key",
@@ -922,7 +908,10 @@ describe("server local API auth", () => {
       const health = await fetch(`http://127.0.0.1:${server.port}/healthz`);
       expect(health.status).toBe(200);
       const healthBody = await health.json() as Record<string, unknown>;
-      expect(Object.keys(healthBody).sort()).toEqual([
+      // OCX-2: the opaque Home instance id is the one identity field, present once the install
+      // identity exists and always in its fixed random shape.
+      if ("instanceId" in healthBody) expect(healthBody.instanceId).toMatch(/^home_[0-9a-f]{32}$/);
+      expect(Object.keys(healthBody).filter(key => key !== "instanceId").sort()).toEqual([
         "asideSyncCapability",
         "guiPairCapability",
         "pid",
@@ -1488,8 +1477,9 @@ describe("server local API auth", () => {
       }
       return originalGlobalFetch(input, init);
     }) as typeof fetch;
+    // Keep native WSS inside this HTTP fixture instead of contacting chatgpt.com.
+    redirectCanonicalCodexTo(upstream.url.toString());
     globalThis.fetch = matrixFetch;
-
     const request = (server: ReturnType<typeof startServer>, headers?: HeadersInit, model = "gpt-test") => {
       const requestHeaders = new Headers(headers);
       requestHeaders.set("content-type", "application/json");
@@ -1528,7 +1518,6 @@ describe("server local API auth", () => {
         ws.addEventListener("error", () => reject(new Error("tier websocket failed")), { once: true });
       });
     };
-
     try {
       const directConfig = {
         port: 0,
@@ -2574,6 +2563,59 @@ describe("server local API auth", () => {
       expect(response.status).toBe(400);
       expect(await response.text()).toBe(body);
       expect(harness.dispatches).toEqual(Array(8).fill("acct-pool-a"));
+    } finally {
+      await stopPoolRetryHarness(harness);
+    }
+  });
+
+  test("an explicit five-send cap includes the initial sends and gated-model recovery", async () => {
+    const model = "gpt-daybreak-blue-latest";
+    const body = unsupportedModelBody(model);
+    let sends = 0;
+    const harness = await startPoolRetryHarness(
+      () => ++sends <= 2
+        ? Response.json({ error: { code: "server_is_overloaded" } }, { status: 503, headers: { "Retry-After": "0" } })
+        : rejectionResponse(body),
+      {
+        secondAccount: false,
+        modelRosterByAccount: { "acct-pool-a": ["gpt-5.6-sol", model] },
+        transientRetryAttempts: 5,
+      },
+    );
+    try {
+      const response = await harness.request({ model });
+      expect(response.status).toBe(400);
+      expect(await response.text()).toBe(body);
+      expect(harness.dispatches).toEqual(Array(5).fill("acct-pool-a"));
+    } finally {
+      await stopPoolRetryHarness(harness);
+    }
+  });
+
+  test("an explicit one-send cap preserves a Pool quota refusal without rotating", async () => {
+    const refusal = { error: { code: "usage_limit_reached", message: "Usage limit reached" } };
+    const harness = await startPoolRetryHarness(account => account === "acct-pool-a"
+      ? Response.json(refusal, { status: 429, headers: { "Retry-After": "600" } })
+      : Response.json({ id: "alternate", status: "completed", output: [] }), { transientRetryAttempts: 1 });
+    try {
+      const response = await harness.request();
+      expect(harness.dispatches).toEqual(["acct-pool-a"]);
+      expect(response.status).toBe(429);
+      expect(await response.json()).toEqual(refusal);
+    } finally {
+      await stopPoolRetryHarness(harness);
+    }
+  });
+
+  test("an explicit one-send cap preserves a Pool 401 without replaying the request", async () => {
+    const refusal = { error: { code: "invalid_token", message: "Credential rejected" } };
+    const harness = await startPoolRetryHarness(() => Response.json(refusal, { status: 401 }),
+      { transientRetryAttempts: 1 });
+    try {
+      const response = await harness.request();
+      expect(response.status).toBe(401);
+      expect(await response.json()).toEqual(refusal);
+      expect(harness.dispatches).toEqual(["acct-pool-a"]);
     } finally {
       await stopPoolRetryHarness(harness);
     }
@@ -3905,9 +3947,10 @@ describe("server local API auth", () => {
         errorCode: "cyber_policy",
         terminalStatus: "failed",
         closeReason: "terminal",
-        upstreamError: message,
+        upstreamCondition: "request_rejected",
         attempts: [expect.objectContaining({ status: 400, errorCode: "cyber_policy" })],
       });
+      expect(JSON.stringify(logs.at(-1))).not.toContain(message);
     } finally {
       await server.stop(true);
       await upstream.stop(true);
@@ -4102,14 +4145,19 @@ describe("server local API auth", () => {
   }, { timeout: SERVER_BUDGET_MS });
 
   test("native passthrough upstream reset still logs 502 and penalizes the pool", async () => {
-    const upstream = deferredResetSseUpstream('data: {"type":"response.output_text.delta","delta":"hello"}\n\n');
-    const harness = await startPoolRetryHarness(() => upstream.response(), { secondAccount: false, streamMode: "legacy-tee" });
+    const harness = await startPoolRetryHarness(() => new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('data: {"type":"response.output_text.delta","delta":"hello"}\n\n'));
+      },
+    }), { headers: { "content-type": "text/event-stream" } }), { secondAccount: false, streamMode: "legacy-tee" });
     try {
       const response = await harness.request({ stream: true });
       const requestId = response.headers.get("x-opencodex-request-id");
       const reader = response.body!.getReader();
       expect((await reader.read()).done).toBe(false);
-      upstream.reset();
+      // Reset the owned upstream socket after its first chunk. Throwing from a
+      // fixture stream instead makes Bun's server sink report an uncaught error.
+      await harness.upstream.stop(true);
       while (!(await reader.read()).done) { /* drain the synthetic failed terminal */ }
       const deadline = Date.now() + INTERNAL_DEADLINE_MS;
       while (!getRequestLogEntries().some(entry => entry.requestId === requestId) && Date.now() < deadline) {

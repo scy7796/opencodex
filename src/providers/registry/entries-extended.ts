@@ -9,6 +9,8 @@ import {
   MOONSHOT_INTL_BASE_URL,
 } from "../base-url-choices";
 import { COMMAND_CODE_MODEL_REASONING_EFFORTS } from "../command-code-efforts";
+import { COMMAND_CODE_DECISION_MODEL_DISCOVERY_FILTER } from "../command-code-decision-models";
+import { MIMO_THINKING_CAPABILITIES, MIMO_THINKING_MODELS } from "../mimo-thinking";
 import {
   CODEBUDDY_CN_MODELS,
   CODEBUDDY_CN_MODEL_CONTEXT_WINDOWS,
@@ -25,8 +27,13 @@ import {
 } from "../codebuddy-models";
 import { QODER_CN_MODELS, QODER_GLOBAL_MODELS, QODER_REASONING_EFFORTS } from "../qoder-models";
 import type { ProviderRegistryEntry } from "./types";
+import { AGY_ACP_DEFAULT_MODEL, AGY_ACP_SEED_MODELS } from "./agy-acp-models";
 import {
   ZAI_GLM_53_MODELS,
+  ZAI_GLM_53_CONTRACT_MODELS,
+  ZAI_GLM_54_MODELS,
+  ZAI_CODING_PLAN_MODELS,
+  BIGMODEL_RESPONSES_MODELS,
   ZAI_GLM_5X_MODELS,
   ZAI_GLM_5X_SIDECAR_VISION_MODELS,
   ZAI_GLM_5X_INPUT_MODALITIES,
@@ -38,7 +45,7 @@ import {
   MINIMAX_MODEL_INPUT_MODALITIES,
   MINIMAX_M3_REASONING_EFFORTS,
   MINIMAX_M3_REASONING_EFFORT_MAP,
-  MINIMAX_M31_FLASH_PREVIEW,
+  MINIMAX_M31_FLASH,
   MINIMAX_M31_REASONING_EFFORTS,
   MINIMAX_M31_DEFAULT_REASONING_EFFORT,
   MINIMAX_REASONING_SPLIT_MODELS,
@@ -49,12 +56,14 @@ import {
   ZHIPU_BIGMODEL_THINKING_TOGGLE_MODELS,
   THINKING_BUDGET_EFFORTS,
   QWEN38_REASONING_EFFORTS,
+  QWEN4_MAX,
+  QWEN4_MAX_REASONING_EFFORTS,
   DEEPSEEK_V4_LEGACY_MODELS,
   DEEPSEEK_GATEWAY_THINKING_MODELS,
   DEEPSEEK_VISION_PREVIEW_MODEL,
   COMMAND_CODE_MIMO_CONTEXT_WINDOWS,
   COMMAND_CODE_MODEL_INPUT_MODALITIES,
-  OPENCODE_FREE_DEEPSEEK_MODELS,
+  OPENCODE_ZEN_FREE_DEEPSEEK_MODELS,
   OPENCODE_ZEN_TEXT_ONLY_MODELS,
   OPENCODE_ZEN_IMAGE_MODELS,
   deepseekThinkingEffortsFor,
@@ -63,6 +72,9 @@ import {
   ALIBABA_TOKEN_PLAN_QWEN_MODELS,
   ALIBABA_TOKEN_PLAN_INPUT_MODALITIES,
   ALIBABA_TOKEN_PLAN_CONTEXT_WINDOWS,
+  ALIBABA_TOKEN_PLAN_BEIJING_CONTEXT_WINDOWS,
+  ALIBABA_TOKEN_PLAN_BEIJING_INPUT_MODALITIES,
+  ALIBABA_TOKEN_PLAN_BEIJING_MAX_OUTPUT_TOKENS,
   ALIBABA_TOKEN_PLAN_MAX_OUTPUT_TOKENS,
   ALIBABA_TOKEN_PLAN_NO_VISION,
   ALIBABA_TOKEN_PLAN_PRESERVE_REASONING,
@@ -86,6 +98,8 @@ import {
   KIMI_CODING_DEFAULT_REASONING_EFFORTS,
   KIMI_CODING_REASONING_EFFORT_MAPS,
   KIMI_API_REASONING_EFFORTS,
+  KIMI_API_DEFAULT_REASONING_EFFORTS,
+  KIMI_API_REASONING_EFFORT_MAPS,
   KIMI_LOCKED_PARAMETER_MODELS,
   KIMI_AUTO_TOOL_CHOICE_ONLY_MODELS,
   KIMI_API_MODEL_CONTEXT_WINDOWS,
@@ -108,11 +122,27 @@ import {
   OPPER_MODEL_CONTEXT_WINDOWS,
   OPPER_MODEL_MAX_OUTPUT_TOKENS,
   OPPER_MODEL_INPUT_MODALITIES,
+  STEP_CLI_MODELS,
+  STEP_CLI_MODEL_CONTEXT_WINDOWS,
+  STEP_CLI_NO_VISION_MODELS,
+  STEP_CLI_REASONING_EFFORTS,
+  AISTUPIDLEVEL_ROUTING_MODES,
+  AISTUPIDLEVEL_MODEL_CONTEXT_WINDOWS,
+  AISTUPIDLEVEL_MODEL_MAX_OUTPUT_TOKENS,
+  AISTUPIDLEVEL_MODEL_INPUT_MODALITIES,
   STEPFUN_MODELS,
   STEPFUN_MODEL_CONTEXT_WINDOWS,
   STEPFUN_MODEL_INPUT_MODALITIES,
   STEPFUN_NO_VISION_MODELS,
   STEPFUN_REASONING_EFFORTS,
+  MORPH_ULTRA_MODELS,
+  MORPH_ULTRA_MODEL_CONTEXT_WINDOWS,
+  MORPH_ULTRA_MODEL_INPUT_MODALITIES,
+  MORPH_ULTRA_REASONING_EFFORTS,
+  MORPH_ULTRA_REASONING_EFFORT_MAPS,
+  ABLITERATEDLLM_MODELS,
+  ABLITERATEDLLM_MODEL_CONTEXT_WINDOWS,
+  ABLITERATEDLLM_MODEL_INPUT_MODALITIES,
   ANTHROPIC_MODELS,
   ANTHROPIC_MODEL_CONTEXT_WINDOWS,
   ANTHROPIC_MODEL_INPUT_MODALITIES,
@@ -204,6 +234,8 @@ export const PROVIDER_REGISTRY_EXTENDED: readonly ProviderRegistryEntry[] = [
       path: "models",
       maxResponseBytes: 256 * 1024,
       maxModels: 256,
+      // Decision models are not chat rows (#8997); see command-code-decision-models.ts.
+      filter: COMMAND_CODE_DECISION_MODEL_DISCOVERY_FILTER,
     },
     // Verified 2026-08-03: public /provider/v1/models returns 51 rows; /chat/completions returns
     // 401 UNAUTHORIZED without a Bearer key. Primary source: https://commandcode.ai/docs/provider.
@@ -472,18 +504,51 @@ export const PROVIDER_REGISTRY_EXTENDED: readonly ProviderRegistryEntry[] = [
     id: "moonshot", label: "Moonshot (Kimi API)", baseUrl: MOONSHOT_INTL_BASE_URL, adapter: "openai-chat", authKind: "key",
     allowBaseUrlOverride: true,
     baseUrlChoices: MOONSHOT_BASE_URL_CHOICES,
-    dashboardUrl: "https://platform.moonshot.ai/console/api-keys", defaultModel: "kimi-k2.7-code", jawcodeBundle: "moonshot",
+    dashboardUrl: "https://platform.moonshot.ai/console/api-keys", defaultModel: "kimi-k3.1-pro", jawcodeBundle: "moonshot",
     models: KIMI_API_MODELS,
     modelContextWindows: KIMI_API_MODEL_CONTEXT_WINDOWS,
     modelInputModalities: KIMI_API_MODEL_INPUT_MODALITIES,
     noReasoningModels: KIMI_API_NO_REASONING_MODELS,
     modelReasoningEfforts: KIMI_API_REASONING_EFFORTS,
+    modelDefaultReasoningEfforts: KIMI_API_DEFAULT_REASONING_EFFORTS,
+    modelReasoningEffortMap: KIMI_API_REASONING_EFFORT_MAPS,
     noTemperatureModels: KIMI_API_MODELS,
     noTopPModels: KIMI_API_MODELS,
     noPenaltyModels: KIMI_API_MODELS,
     autoToolChoiceOnlyModels: ["kimi-k2.7-code", "kimi-k2.7-code-highspeed"],
     preserveReasoningContentModels: KIMI_API_MODELS,
+    // api.moonshot.ai answers `400 Invalid request: role 'developer' is not allowed`. The
+    // translated route already folds when nothing is recorded, but the native
+    // /v1/chat/completions passthrough only folds on an explicit record, so record it here.
+    foldDeveloperRoleToSystem: true,
     note: "International default (api.moonshot.ai). China accounts: choose China (.cn) or Custom for api.moonshot.cn.",
+  },
+  {
+    // Morph Ultra plan (https://www.morphllm.com/products/ultra, verified 2026-11-13): one
+    // subscription with no token meter on Kimi K3.1 and DeepSeek V4.1 Flash. Only the covered rows
+    // are seeded — every other Morph model bills per token, and the abliterated variant needs
+    // privileged-access approval. Discovery stays off for the same reason: GET /v1/models lists
+    // per-token rows too, and a live roster would re-add models this plan does not include.
+    id: "morph", label: "Morph (Ultra plan)", baseUrl: "https://api.morphllm.com/v1",
+    adapter: "openai-chat", authKind: "key",
+    // A user who already configured a custom provider named "morph" keeps that destination: the
+    // registry only claims rows that still point at Morph's own endpoint.
+    preserveCustomDestination: true,
+    dashboardUrl: "https://www.morphllm.com/dashboard/api-keys",
+    defaultModel: "morph-dsv41flash-1017",
+    models: MORPH_ULTRA_MODELS,
+    liveModels: false,
+    modelContextWindows: MORPH_ULTRA_MODEL_CONTEXT_WINDOWS,
+    modelInputModalities: MORPH_ULTRA_MODEL_INPUT_MODALITIES,
+    modelReasoningEfforts: MORPH_ULTRA_REASONING_EFFORTS,
+    modelReasoningEffortMap: MORPH_ULTRA_REASONING_EFFORT_MAPS,
+    // Both families require the complete assistant message to be replayed, reasoning_content
+    // included (https://www.morphllm.com/kimi-k3-1-api, "The Thinking-Replay Gotcha", read
+    // 2026-11-13): a harness that keeps only `content` erases earlier turns' reasoning and the
+    // model degrades after a few turns. Neither seeded id matches the DeepSeek/Reflection name
+    // fallback, so the preservation has to be declared here.
+    preserveReasoningContentModels: MORPH_ULTRA_MODELS,
+    note: "Morph Ultra plan ($200/month, no token meter) on the OpenAI-compatible endpoint https://api.morphllm.com/v1. Seeded models are the Ultra-covered ones: morph-kimik31 (Kimi K3.1) and morph-dsv41flash-1017 (DeepSeek V4.1 Flash, Oct 17 snapshot). morph-dsv41flash is the same Flash pool under its undated id, and morph-dsv41flash-abliterated needs privileged-access approval, so neither is seeded. Every other Morph model (GLM-5.3, Fast Apply, WarpGrep, Router) bills per token and is not part of the plan. Ultra removes the token meter but not the per-minute rate limits, and a 429 means retry after Retry-After.",
   },
   { id: "huggingface", label: "Hugging Face", baseUrl: "https://router.huggingface.co/v1", adapter: "openai-chat", authKind: "key", dashboardUrl: "https://huggingface.co/settings/tokens" },
   // 260715 NIM hardening (issue #126, devlog/_plan/260715_issue126_nim_kimi):
@@ -509,7 +574,9 @@ export const PROVIDER_REGISTRY_EXTENDED: readonly ProviderRegistryEntry[] = [
     preserveReasoningContentModels: NVIDIA_NIM_KIMI_THINKING_MODELS,
     note: "Free tier on NVIDIA NIM — API key still required (get a free key at build.nvidia.com).",
   },
-  { id: "venice", label: "Venice", baseUrl: "https://api.venice.ai/api/v1", adapter: "openai-chat", authKind: "key", dashboardUrl: "https://venice.ai/settings/api" },
+  // Venice returns 400 for any image under 64x64, which a wide screenshot hits after
+  // the shared normalizer floors older images to a 320px long edge (320x25).
+  { id: "venice", label: "Venice", baseUrl: "https://api.venice.ai/api/v1", adapter: "openai-chat", authKind: "key", dashboardUrl: "https://venice.ai/settings/api", minImageEdge: 64 },
   // 260710 GLM-5.2 context and path-specific ids: Tier-2 evidence in
   // devlog/_plan/260710_provider_hardening/002_research_cn.md.
   // 260814: glm-5.3 / glm-5.3[1m] added per docs.z.ai/devpack/latest-model, which lists them as
@@ -541,17 +608,18 @@ export const PROVIDER_REGISTRY_EXTENDED: readonly ProviderRegistryEntry[] = [
     destinationAliases: [{ baseUrl: "https://api.z.ai/api/coding/paas/v4", adapter: "openai-chat" }],
     dashboardUrl: "https://z.ai/manage-apikey/apikey-list", defaultModel: "glm-5.3",
     note: "GLM-5.3 coding subscription",
-    models: ["glm-5.3", "glm-5.3[1m]", "glm-5.3-flash", "glm-5.2", "glm-5.2[1m]", "glm-5.1", "glm-5", "glm-4.6"],
+    models: ZAI_CODING_PLAN_MODELS,
     // The upstream catalog reports 1_048_576 for the 5.3 family, which is what the domestic
-    // Responses row already carries. Both are documented as "1M"; this is that number.
-    modelContextWindows: { "glm-5.3": 1_048_576, "glm-5.3[1m]": 1_048_576, "glm-5.3-flash": 1_048_576, "glm-5.2": 1_000_000, "glm-5.2[1m]": 1_000_000 },
+    // Responses row already carries. Both are documented as "1M"; this is that number. GLM-5.4 is
+    // documented as "1M" too and follows the same convention.
+    modelContextWindows: { "glm-5.4": 1_048_576, "glm-5.4[1m]": 1_048_576, "glm-5.3": 1_048_576, "glm-5.3[1m]": 1_048_576, "glm-5.3-flash": 1_048_576, "glm-5.2": 1_000_000, "glm-5.2[1m]": 1_000_000 },
     // Z.AI returns 400 for bracketed model ids on both wires; the aliases are local.
     modelSuffixBracketStrip: true,
     noVisionModels: ZAI_GLM_5X_SIDECAR_VISION_MODELS,
     modelInputModalities: ZAI_GLM_5X_INPUT_MODALITIES,
     modelReasoningEfforts: ZAI_GLM_5X_REASONING_EFFORTS,
-    modelDefaultReasoningEfforts: Object.fromEntries(ZAI_GLM_53_MODELS.map(id => [id, "max"])),
-    modelMaxOutputTokens: Object.fromEntries(ZAI_GLM_53_MODELS.map(id => [id, 131_072])),
+    modelDefaultReasoningEfforts: Object.fromEntries(ZAI_GLM_53_CONTRACT_MODELS.map(id => [id, "max"])),
+    modelMaxOutputTokens: Object.fromEntries(ZAI_GLM_53_CONTRACT_MODELS.map(id => [id, 131_072])),
     modelSupportsReasoningSummaries: Object.fromEntries(ZAI_GLM_5X_MODELS.map(id => [id, true])),
     preserveReasoningContentModels: ZAI_GLM_5X_MODELS,
     // Responses replay uses this provider-level flag; the model list above still covers a
@@ -628,9 +696,12 @@ export const PROVIDER_REGISTRY_EXTENDED: readonly ProviderRegistryEntry[] = [
     authKind: "key",
     dashboardUrl: "https://bigmodel.cn/console/usercenter/apikeys",
     defaultModel: "glm-5.3",
-    models: ["glm-5.3", "glm-5.3[1m]", "glm-5.3-flash", "glm-5.2", "glm-5.2[1m]", "glm-5.1", "glm-5", "glm-4.6"],
+    models: ZAI_CODING_PLAN_MODELS,
     jawcodeBundle: "zai",
-    modelContextWindows: { "glm-5.3": 1_000_000, "glm-5.3[1m]": 1_000_000, "glm-5.3-flash": 1_000_000, "glm-5.2": 1_000_000, "glm-5.2[1m]": 1_000_000 },
+    modelContextWindows: { "glm-5.4": 1_000_000, "glm-5.4[1m]": 1_000_000, "glm-5.3": 1_000_000, "glm-5.3[1m]": 1_000_000, "glm-5.3-flash": 1_000_000, "glm-5.2": 1_000_000, "glm-5.2[1m]": 1_000_000 },
+    // GLM-5.4: 128K output and default effort max (docs.z.ai/guides/llm/glm-5.4.md, devpack/latest-model.md).
+    modelMaxOutputTokens: Object.fromEntries(ZAI_GLM_54_MODELS.map(id => [id, 131_072])),
+    modelDefaultReasoningEfforts: Object.fromEntries(ZAI_GLM_54_MODELS.map(id => [id, "max"])),
     modelSuffixBracketStrip: true,
     noVisionModels: ZAI_GLM_5X_SIDECAR_VISION_MODELS,
     modelInputModalities: ZAI_GLM_5X_INPUT_MODALITIES,
@@ -669,7 +740,9 @@ export const PROVIDER_REGISTRY_EXTENDED: readonly ProviderRegistryEntry[] = [
     authKind: "key",
     dashboardUrl: "https://bigmodel.cn/console/usercenter/apikeys",
     defaultModel: "glm-5.3",
-    models: ["glm-5.3", "glm-5.3-flash", "glm-5-turbo"],
+    // GLM-5.4 joined every Coding Plan tier on the same Codex base URL (2026-11-26,
+    // docs.bigmodel.cn/cn/coding-plan/latest-model.md).
+    models: BIGMODEL_RESPONSES_MODELS,
     liveModels: false,
     // The local Codex catalog does not establish an authenticated HTTP /models contract.
     apiKeyValidation: "unknown",
@@ -680,14 +753,16 @@ export const PROVIDER_REGISTRY_EXTENDED: readonly ProviderRegistryEntry[] = [
     // models are documented as "1M", and this preset expresses that family's 1M the way
     // BigModel's own Codex declaration does. Splitting the two would leave one preset
     // claiming two different sizes for one documented window.
-    modelContextWindows: { "glm-5.3": 1_048_576, "glm-5.3-flash": 1_048_576, "glm-5-turbo": 204_800 },
+    modelContextWindows: { "glm-5.4": 1_048_576, "glm-5.3": 1_048_576, "glm-5.3-flash": 1_048_576, "glm-5-turbo": 204_800 },
     // Flash is the only row here that can actually see an image. Its siblings are declared
     // text-only and get `image` back from the vision sidecar at catalog-build time; declaring
     // Flash text-only would route a native VLM's pictures through a describe-it-first detour
     // and hand the model prose about an image it could have read (same defect
     // ZAI_GLM_5X_SIDECAR_VISION_MODELS exists to prevent on the Chat rows).
-    modelInputModalities: { "glm-5.3": ["text"], "glm-5.3-flash": ["text", "image"], "glm-5-turbo": ["text"] },
+    modelInputModalities: { "glm-5.4": ["text", "image"], "glm-5.3": ["text"], "glm-5.3-flash": ["text", "image"], "glm-5-turbo": ["text"] },
     modelReasoningEfforts: {
+      // GLM-5.4 documents the same low/high/max fold as GLM-5.3 (docs.z.ai/devpack/latest-model.md).
+      "glm-5.4": ZAI_GLM_53_REASONING_EFFORTS,
       "glm-5.3": ZAI_GLM_53_REASONING_EFFORTS,
       // Same three effective tiers: upstream documents Flash's text parameters as identical
       // to GLM-5.3, and the Codex effort table folds every inbound value into low/high/max.
@@ -695,8 +770,9 @@ export const PROVIDER_REGISTRY_EXTENDED: readonly ProviderRegistryEntry[] = [
       // Explicitly empty: Turbo must not inherit the generic selectable effort ladder.
       "glm-5-turbo": [],
     },
-    modelDefaultReasoningEfforts: { "glm-5.3": "max", "glm-5.3-flash": "max", "glm-5-turbo": "max" },
-    modelSupportsReasoningSummaries: { "glm-5.3": true, "glm-5.3-flash": true, "glm-5-turbo": true },
+    modelDefaultReasoningEfforts: { "glm-5.4": "max", "glm-5.3": "max", "glm-5.3-flash": "max", "glm-5-turbo": "max" },
+    modelMaxOutputTokens: { "glm-5.4": 131_072 },
+    modelSupportsReasoningSummaries: { "glm-5.4": true, "glm-5.3": true, "glm-5.3-flash": true, "glm-5-turbo": true },
     // Responses replay uses this provider-level flag, not the Chat-path model list.
     preserveResponsesReasoningContent: true,
     note: "Domestic BigModel Coding Plan Responses endpoint; static model roster",
@@ -837,6 +913,8 @@ export const PROVIDER_REGISTRY_EXTENDED: readonly ProviderRegistryEntry[] = [
   {
     id: "alibaba-token-plan",
     label: "Alibaba Token Plan (Beijing)",
+    // Official Personal quick start (2026-10-23) still documents this host:
+    // https://help.aliyun.com/en/model-studio/token-plan-personal-quick-start
     baseUrl: "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
     adapter: "openai-chat",
     authKind: "key",
@@ -875,34 +953,39 @@ export const PROVIDER_REGISTRY_EXTENDED: readonly ProviderRegistryEntry[] = [
       "glm-5.3": { wire: "openai-responses", inbound: ["responses"] },
     },
     note: "Token Plan Personal Edition · China (Beijing)",
-    modelInputModalities: ALIBABA_TOKEN_PLAN_INPUT_MODALITIES,
-    modelContextWindows: ALIBABA_TOKEN_PLAN_CONTEXT_WINDOWS,
-    modelMaxOutputTokens: ALIBABA_TOKEN_PLAN_MAX_OUTPUT_TOKENS,
+    modelInputModalities: ALIBABA_TOKEN_PLAN_BEIJING_INPUT_MODALITIES,
+    modelContextWindows: ALIBABA_TOKEN_PLAN_BEIJING_CONTEXT_WINDOWS,
+    modelMaxOutputTokens: ALIBABA_TOKEN_PLAN_BEIJING_MAX_OUTPUT_TOKENS,
     modelReasoningEfforts: {
       ...Object.fromEntries(ALIBABA_TOKEN_PLAN_QWEN_MODELS.map(id => [id, THINKING_BUDGET_EFFORTS])),
       ...Object.fromEntries(QWEN38_FAMILY.map(id => [id, QWEN38_REASONING_EFFORTS])),
+      [QWEN4_MAX]: QWEN4_MAX_REASONING_EFFORTS,
       "glm-5.2": ZAI_GLM_52_REASONING_EFFORTS,
       "glm-5.3": ZAI_GLM_53_REASONING_EFFORTS,
       "deepseek-v4-pro": deepseekThinkingEffortsFor("deepseek-v4-pro"),
       "deepseek-v4-pro-0813": deepseekThinkingEffortsFor("deepseek-v4-pro-0813"),
       "deepseek-v4-flash-0731": deepseekThinkingEffortsFor("deepseek-v4-flash-0731"),
       "deepseek-v4.1-flash": deepseekThinkingEffortsFor("deepseek-v4.1-flash"),
+      "deepseek-v4.1-flash-1017": deepseekThinkingEffortsFor("deepseek-v4.1-flash-1017"),
     },
     modelReasoningEffortMap: {
       "deepseek-v4-pro": deepseekReasoningMapFor("deepseek-v4-pro"),
       "deepseek-v4-pro-0813": deepseekReasoningMapFor("deepseek-v4-pro-0813"),
       "deepseek-v4-flash-0731": deepseekReasoningMapFor("deepseek-v4-flash-0731"),
       "deepseek-v4.1-flash": deepseekReasoningMapFor("deepseek-v4.1-flash"),
+      "deepseek-v4.1-flash-1017": deepseekReasoningMapFor("deepseek-v4.1-flash-1017"),
     },
     // Probed 260915 on the plan gateway: json_object returns valid JSON, strict
     // json_schema is rejected 400 ("This response_format type is unavailable now")
     // in both thinking modes, so requests downgrade to json_object rather than
     // sending a schema the gateway refuses.
     noJsonSchemaModels: ["deepseek-v4.1-flash"],
-    modelDefaultReasoningEfforts: Object.fromEntries(QWEN38_FAMILY.map(id => [id, "xhigh"])),
-    directReasoningEffortModels: QWEN38_FAMILY,
+    // 261020 strict schema rejected; json_object unverified. Omit rather than invent a fallback.
+    noStructuredOutputModels: ["deepseek-v4.1-flash-1017"],
+    modelDefaultReasoningEfforts: { ...Object.fromEntries(QWEN38_FAMILY.map(id => [id, "xhigh"])), [QWEN4_MAX]: "high", "deepseek-v4.1-flash-1017": "high" },
+    directReasoningEffortModels: [...QWEN38_FAMILY, QWEN4_MAX],
     thinkingBudgetModels: ALIBABA_TOKEN_PLAN_QWEN_MODELS.filter(id => !QWEN38_FAMILY.includes(id)),
-    preserveReasoningContentModels: ALIBABA_TOKEN_PLAN_PRESERVE_REASONING,
+    preserveReasoningContentModels: [...ALIBABA_TOKEN_PLAN_PRESERVE_REASONING, QWEN4_MAX],
     // Responses replay uses this provider-level flag, not the Chat-path model list above;
     // measured live on this gateway (see the pin comment). The model list still covers a
     // caller who opts back into Chat.
@@ -910,6 +993,9 @@ export const PROVIDER_REGISTRY_EXTENDED: readonly ProviderRegistryEntry[] = [
     noVisionModels: ALIBABA_TOKEN_PLAN_NO_VISION,
     // The gateway accepts prompt_cache_key on every Token Plan chat model (probed 260902).
     promptCacheKey: true,
+    // DashScope compatible-mode answers `400 developer is not one of ['system','assistant','user','tool','function']`
+    // (#5664, #8864). The native /v1/chat/completions passthrough folds only on an explicit record.
+    foldDeveloperRoleToSystem: true,
   },
   {
     id: "alibaba-token-plan-intl",
@@ -935,26 +1021,31 @@ export const PROVIDER_REGISTRY_EXTENDED: readonly ProviderRegistryEntry[] = [
       "glm-5.3": ZAI_GLM_53_REASONING_EFFORTS,
       "deepseek-v4-pro": deepseekThinkingEffortsFor("deepseek-v4-pro"),
       "deepseek-v4-pro-0813": deepseekThinkingEffortsFor("deepseek-v4-pro-0813"),
-      "deepseek-v4-flash": deepseekThinkingEffortsFor("deepseek-v4-flash"),
       "deepseek-v4-flash-0731": deepseekThinkingEffortsFor("deepseek-v4-flash-0731"),
       "deepseek-v4.1-flash": deepseekThinkingEffortsFor("deepseek-v4.1-flash"),
+      "deepseek-v4.1-flash-1017": deepseekThinkingEffortsFor("deepseek-v4.1-flash-1017"),
     },
     modelReasoningEffortMap: {
       "deepseek-v4-pro": deepseekReasoningMapFor("deepseek-v4-pro"),
       "deepseek-v4-pro-0813": deepseekReasoningMapFor("deepseek-v4-pro-0813"),
-      "deepseek-v4-flash": deepseekReasoningMapFor("deepseek-v4-flash"),
       "deepseek-v4-flash-0731": deepseekReasoningMapFor("deepseek-v4-flash-0731"),
       "deepseek-v4.1-flash": deepseekReasoningMapFor("deepseek-v4.1-flash"),
+      "deepseek-v4.1-flash-1017": deepseekReasoningMapFor("deepseek-v4.1-flash-1017"),
     },
     // Same 260915 json_schema rejection probe as the Beijing entry.
     noJsonSchemaModels: ["deepseek-v4.1-flash"],
+    // 261020 strict schema rejected; json_object unverified. Omit rather than invent a fallback.
+    noStructuredOutputModels: ["deepseek-v4.1-flash-1017"],
     directReasoningEffortModels: QWEN38_FAMILY,
     thinkingBudgetModels: ALIBABA_INTL_TOKEN_PLAN_QWEN_MODELS.filter(id => !QWEN38_FAMILY.includes(id)),
     preserveReasoningContentModels: ALIBABA_TOKEN_PLAN_PRESERVE_REASONING,
     noVisionModels: ALIBABA_TOKEN_PLAN_NO_VISION,
-    noReasoningModels: ["kimi-k2.7-code", "kimi-k2.6", "kimi-k2.5", "deepseek-v3.2", "glm-5.1", "glm-5", "MiniMax-M2.5"],
-    modelDefaultReasoningEfforts: Object.fromEntries(QWEN38_FAMILY.map(id => [id, "xhigh"])),
+    noReasoningModels: ["kimi-k2.7-code", "kimi-k2.6", "kimi-k2.5", "glm-5.1", "glm-5", "MiniMax-M2.5"],
+    modelDefaultReasoningEfforts: { ...Object.fromEntries(QWEN38_FAMILY.map(id => [id, "xhigh"])), "deepseek-v4.1-flash-1017": "high" },
     promptCacheKey: true,
+    // DashScope compatible-mode answers `400 developer is not one of ['system','assistant','user','tool','function']`
+    // (#5664, #8864). The native /v1/chat/completions passthrough folds only on an explicit record.
+    foldDeveloperRoleToSystem: true,
   },
   // NEEDS_HUMAN 2026-07-10: kept for config compatibility, but this is a dashboard URL,
   // no /models endpoint is documented, and tools are silently ignored upstream per docs.parallel.ai.
@@ -1020,21 +1111,49 @@ export const PROVIDER_REGISTRY_EXTENDED: readonly ProviderRegistryEntry[] = [
     },
   },
   // FREEZE 2026-07-10: codestral-latest is unconfirmed behind auth. Evidence: devlog/_plan/260710_provider_hardening/003_research_aggregators.md.
-  { id: "mistral", label: "Mistral", baseUrl: "https://api.mistral.ai/v1", adapter: "openai-chat", authKind: "key", dashboardUrl: "https://console.mistral.ai/api-keys", defaultModel: "codestral-latest" },
+  {
+    id: "mistral", label: "Mistral", baseUrl: "https://api.mistral.ai/v1", adapter: "openai-chat", authKind: "key",
+    dashboardUrl: "https://console.mistral.ai/api-keys", defaultModel: "codestral-latest", promptCacheKey: true,
+    foldDeveloperRoleToSystem: true,
+    // Native text-only input enrolls this model in the existing vision sidecar.
+    modelInputModalities: { "zai-glm-5-3": ["text"] },
+    // Images per request above the documented 8, measured on api.mistral.ai on 2026-11-04 as the
+    // largest count accepted before a refusal (Flash answers HTTP 503, code 3800, at 21; Large 4
+    // answers HTTP 400 at 101). GLM 5.3 Flash accepted every count tried, up to 256.
+    modelCapabilities: {
+      "deepseek-v4-1-flash-1017": { mistralMaxImages: 20 },
+      "mistral-large-4": { mistralMaxImages: 100 },
+      "mistral-large-4-0": { mistralMaxImages: 100 },
+      "zai-glm-5-3-flash": { mistralMaxImages: 256 },
+    },
+    // Effort rungs Mistral accepts per model (#8254); without them exports offer the whole
+    // low..ultra ladder and Mistral refuses medium/xhigh with 400 and ultra with 422. GLM 5.3,
+    // GLM 5.3 Flash and Large 4 follow docs.mistral.ai/capabilities/reasoning. DeepSeek V4.1
+    // Flash 1017 has no documented values: its rungs are the reporter's measured HTTP 200 set
+    // (2026-11), every one inside Mistral's OpenAPI ReasoningEffort enum; medium and ultra were
+    // measured refusals. An operator modelReasoningEfforts entry still replaces any row here.
+    modelReasoningEfforts: {
+      "zai-glm-5-3": ["low", "high", "max"],
+      "zai-glm-5-3-flash": ["low", "high", "max"],
+      "mistral-large-4": ["low", "medium", "high"],
+      "mistral-large-4-0": ["low", "medium", "high"],
+      "deepseek-v4-1-flash-1017": ["low", "high", "xhigh", "max"],
+    },
+  },
   {
     id: "minimax", label: "MiniMax — Coding Plan", baseUrl: "https://api.minimax.io/v1", adapter: "openai-chat", authKind: "key",
-    dashboardUrl: "https://platform.minimax.io", defaultModel: "MiniMax-M3", models: MINIMAX_MODELS,
+    dashboardUrl: "https://platform.minimax.io", defaultModel: MINIMAX_M31_FLASH, models: MINIMAX_MODELS,
     modelContextWindows: MINIMAX_MODEL_CONTEXT_WINDOWS,
     modelInputModalities: MINIMAX_MODEL_INPUT_MODALITIES,
-    modelReasoningEfforts: { "MiniMax-M3": MINIMAX_M3_REASONING_EFFORTS, [MINIMAX_M31_FLASH_PREVIEW]: MINIMAX_M31_REASONING_EFFORTS },
-    modelDefaultReasoningEfforts: { "MiniMax-M3": "medium", [MINIMAX_M31_FLASH_PREVIEW]: MINIMAX_M31_DEFAULT_REASONING_EFFORT },
+    modelReasoningEfforts: { "MiniMax-M3": MINIMAX_M3_REASONING_EFFORTS, [MINIMAX_M31_FLASH]: MINIMAX_M31_REASONING_EFFORTS },
+    modelDefaultReasoningEfforts: { "MiniMax-M3": "medium", [MINIMAX_M31_FLASH]: MINIMAX_M31_DEFAULT_REASONING_EFFORT },
     modelReasoningEffortMap: { "MiniMax-M3": MINIMAX_M3_REASONING_EFFORT_MAP },
     preserveReasoningContentModels: MINIMAX_MODELS,
     // MiniMax-M3 low effort maps to thinking disabled, so a legitimate tool
     // round can carry no reasoning at all; only replay real recorded text,
     // never a fabricated placeholder (chatgpt-codex-connector P2 on #1205).
     requiresReasoningPlaceholderModels: [],
-    // M3.1-Flash-Preview ignores reasoning_split and always answers with reasoning_content,
+    // M3.1-Flash ignores reasoning_split and always answers with reasoning_content,
     // so it stays off the split/details lists and replays as a reasoning_content string.
     reasoningSplitModels: MINIMAX_REASONING_SPLIT_MODELS,
     // With reasoning_split the upstream returns thinking as a structured
@@ -1049,11 +1168,11 @@ export const PROVIDER_REGISTRY_EXTENDED: readonly ProviderRegistryEntry[] = [
   },
   {
     id: "minimax-cn", label: "MiniMax — Coding Plan (CN)", baseUrl: "https://api.minimaxi.com/v1", adapter: "openai-chat", authKind: "key",
-    dashboardUrl: "https://platform.minimaxi.com", defaultModel: "MiniMax-M3", models: MINIMAX_MODELS,
+    dashboardUrl: "https://platform.minimaxi.com", defaultModel: MINIMAX_M31_FLASH, models: MINIMAX_MODELS,
     modelContextWindows: MINIMAX_MODEL_CONTEXT_WINDOWS,
     modelInputModalities: MINIMAX_MODEL_INPUT_MODALITIES,
-    modelReasoningEfforts: { "MiniMax-M3": MINIMAX_M3_REASONING_EFFORTS, [MINIMAX_M31_FLASH_PREVIEW]: MINIMAX_M31_REASONING_EFFORTS },
-    modelDefaultReasoningEfforts: { "MiniMax-M3": "medium", [MINIMAX_M31_FLASH_PREVIEW]: MINIMAX_M31_DEFAULT_REASONING_EFFORT },
+    modelReasoningEfforts: { "MiniMax-M3": MINIMAX_M3_REASONING_EFFORTS, [MINIMAX_M31_FLASH]: MINIMAX_M31_REASONING_EFFORTS },
+    modelDefaultReasoningEfforts: { "MiniMax-M3": "medium", [MINIMAX_M31_FLASH]: MINIMAX_M31_DEFAULT_REASONING_EFFORT },
     modelReasoningEffortMap: { "MiniMax-M3": MINIMAX_M3_REASONING_EFFORT_MAP },
     preserveReasoningContentModels: MINIMAX_MODELS,
     requiresReasoningPlaceholderModels: [],
@@ -1089,20 +1208,20 @@ export const PROVIDER_REGISTRY_EXTENDED: readonly ProviderRegistryEntry[] = [
   },
   {
     id: "opencode-zen", label: "opencode zen", baseUrl: "https://opencode.ai/zen/v1", adapter: "openai-chat", authKind: "key", dashboardUrl: "https://opencode.ai/auth",
-    // Same opencode.ai/zen/v1 gateway as `opencode-free` (keyed tier): DeepSeek thinking mode
+    // Keyed opencode.ai/zen/v1 gateway: DeepSeek thinking mode
     // requires the assistant's original reasoning_content to be replayed on tool-call
     // continuations, or the gateway answers HTTP 400 (issues #950/#994). Mirror the DeepSeek
     // reasoning + thinking metadata so `opencode-zen/deepseek-v4-flash-free` — and the other
     // Zen DeepSeek thinking models — never serialize a bare tool-call turn.
-    note: "Keyed OpenCode Zen gateway. Free models on this tier are often short-window rate-limited at roughly 15-20 requests/minute (community-measured; OpenCode does not publish RPM). Zen may return generic 429s without Retry-After / X-RateLimit headers; when Retry-After is omitted, opencodex adds a synthetic backoff hint (upstream Retry-After still wins). Distinct from the keyless opencode-free desktop quota (~200 Big Pickle/free-model requests per 5 hours). Docs: https://opencode.ai/docs/zen/. Free-model prompts may be retained for training — do not send confidential material.",
+    note: "Keyed OpenCode Zen gateway. Free models on this tier are often short-window rate-limited at roughly 15-20 requests/minute (community-measured; OpenCode does not publish RPM). Zen may return generic 429s without Retry-After / X-RateLimit headers; when Retry-After is omitted, opencodex adds a synthetic backoff hint (upstream Retry-After still wins). Docs: https://opencode.ai/docs/zen/. Free-model prompts may be retained for training — do not send confidential material.",
     modelReasoningEfforts: Object.fromEntries(
-      [...DEEPSEEK_GATEWAY_THINKING_MODELS, ...OPENCODE_FREE_DEEPSEEK_MODELS].map(id => [id, deepseekThinkingEffortsFor(id)]),
+      [...DEEPSEEK_GATEWAY_THINKING_MODELS, ...OPENCODE_ZEN_FREE_DEEPSEEK_MODELS].map(id => [id, deepseekThinkingEffortsFor(id)]),
     ),
     modelReasoningEffortMap: Object.fromEntries(
-      [...DEEPSEEK_GATEWAY_THINKING_MODELS, ...OPENCODE_FREE_DEEPSEEK_MODELS].map(id => [id, deepseekReasoningMapFor(id)]),
+      [...DEEPSEEK_GATEWAY_THINKING_MODELS, ...OPENCODE_ZEN_FREE_DEEPSEEK_MODELS].map(id => [id, deepseekReasoningMapFor(id)]),
     ),
-    preserveReasoningContentModels: [...DEEPSEEK_GATEWAY_THINKING_MODELS, ...OPENCODE_FREE_DEEPSEEK_MODELS],
-    // Same Zen gateway as opencode-free: the DeepSeek vision preview id
+    preserveReasoningContentModels: [...DEEPSEEK_GATEWAY_THINKING_MODELS, ...OPENCODE_ZEN_FREE_DEEPSEEK_MODELS],
+    // The DeepSeek vision preview id
     // (merges into deepseek-v4-flash later).
     modelContextWindows: {
       [DEEPSEEK_VISION_PREVIEW_MODEL]: 1_048_576,
@@ -1114,7 +1233,7 @@ export const PROVIDER_REGISTRY_EXTENDED: readonly ProviderRegistryEntry[] = [
     noVisionModels: [...OPENCODE_ZEN_TEXT_ONLY_MODELS, ...DEEPSEEK_GATEWAY_THINKING_MODELS],
     // Same DeepSeek routes as the Go preset above, behind the same vendor, so they carry
     // the same json_schema rejection (#1338 / #1415).
-    noJsonSchemaModels: [...DEEPSEEK_GATEWAY_THINKING_MODELS, ...OPENCODE_FREE_DEEPSEEK_MODELS],
+    noJsonSchemaModels: [...DEEPSEEK_GATEWAY_THINKING_MODELS, ...OPENCODE_ZEN_FREE_DEEPSEEK_MODELS],
     // Muse Spark on Zen can sit silent during prolonged reasoning and close without a protocol terminal.
     modelResponsesTerminalRepair: {
       "muse-spark-1.2-contributor-free": { graceMs: 5_000 },
@@ -1206,6 +1325,24 @@ export const PROVIDER_REGISTRY_EXTENDED: readonly ProviderRegistryEntry[] = [
     note: "Sionic AI's OpenAI-compatible gateway. Public live discovery lists active models served on Chat Completions (plus pinned Responses-only rows), with Sionic-served ultrafast models first. The public catalog cannot validate keys.",
   },
   {
+    // Public contract checked 2026-11-26 without a key: https://runapi.co/api/pricing lists 208
+    // models with their supported endpoints (Chat Completions on 200, Responses on 53, Anthropic
+    // Messages on 37); /v1/models and /v1/chat/completions answer 401 without a token. runapi.co is
+    // canonical; runapi.host serves the same deployment as a mirror for mainland-China access.
+    // Standard sponsor under SPONSORS.md (agreement dated 2026-11-25). Pins the row in the picker
+    // and adds the chip; nothing about routing, discovery or defaults changes.
+    id: "runapi",
+    label: "RunAPI",
+    adapter: "openai-chat",
+    baseUrl: "https://runapi.co/v1",
+    authKind: "key",
+    dashboardUrl: "https://runapi.co",
+    sponsor: { tier: "standard", url: "https://runapi.co" },
+    liveModels: true,
+    preserveCustomDestination: true,
+    note: "Unified AI API gateway with a 200+ model catalog; this preset uses OpenAI Chat Completions, which most catalog models support. Use a RunAPI key; live discovery lists the models that key can use.",
+  },
+  {
     // Public contract checked 2026-09-29: https://docs.tokenlab.sh/api-reference/models/list-models
     // A supplied key is validated and scopes the catalog; anonymous discovery is also public.
     id: "tokenlab",
@@ -1220,10 +1357,12 @@ export const PROVIDER_REGISTRY_EXTENDED: readonly ProviderRegistryEntry[] = [
     liveModels: true,
     preserveCustomDestination: true,
     defaultModel: "gpt-5.6-terra",
-    models: ["gpt-5.6-terra"],
-    modelContextWindows: { "gpt-5.6-terra": 1_050_000 },
-    modelMaxOutputTokens: { "gpt-5.6-terra": 128_000 },
-    modelInputModalities: { "gpt-5.6-terra": ["text", "image"] },
+    // 261027 preemptive: GPT-6.1 Terra (OpenAI API limits; TokenLab listing unverified).
+    // 261118 preemptive: GPT-6.2 Sol and Astra, same basis.
+    models: ["gpt-5.6-terra", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.2-astra"],
+    modelContextWindows: { "gpt-5.6-terra": 1_050_000, "gpt-6.1-terra": 1_050_000, "gpt-6.2-sol": 1_050_000, "gpt-6.2-astra": 1_050_000 },
+    modelMaxOutputTokens: { "gpt-5.6-terra": 128_000, "gpt-6.1-terra": 128_000, "gpt-6.2-sol": 128_000, "gpt-6.2-astra": 128_000 },
+    modelInputModalities: { "gpt-5.6-terra": ["text", "image"], "gpt-6.1-terra": ["text", "image"], "gpt-6.2-sol": ["text", "image"], "gpt-6.2-astra": ["text", "image"] },
     // Per-model wires from `tokenlab.accepted_request_formats` (GET /v1/models/{id}, 2026-09-30).
     // The provider stays on Chat, the released and end-to-end verified path, and every model
     // accepts it. Models that also declare Responses use it for Codex (Responses inbound) only,
@@ -1232,7 +1371,8 @@ export const PROVIDER_REGISTRY_EXTENDED: readonly ProviderRegistryEntry[] = [
     // gemini-3.8-flash declares Chat + Gemini native and stays on Chat. No delivery-policy
     // header is sent: the API key's own policy stays authoritative.
     modelWireDefaults: Object.fromEntries([
-      "gpt-6-astra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "grok-4.7",
+      // 261027 preemptive: GPT-6.1 Terra (mirrors TokenLab's GPT-6.1 Sol wire); 261118: GPT-6.2 likewise.
+      "gpt-6-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-sol", "gpt-6-luna", "grok-4.7",
       "deepseek-v4.1-flash", "deepseek-v4-pro", "kimi-k3", "glm-5.3",
     ].map(id => [id, { wire: "openai-responses", inbound: ["responses"] }])),
     modelDiscovery: {
@@ -1263,62 +1403,180 @@ export const PROVIDER_REGISTRY_EXTENDED: readonly ProviderRegistryEntry[] = [
     dashboardUrl: "https://modelflare.dev",
     preserveCustomDestination: true,
     defaultModel: "glm-5.3-flash",
-    models: ["glm-5.3-flash", "claude-sonnet-5-5", "gpt-6.1-sol", "deepseek-v4-flash"],
-    note: "OpenAI-compatible relay for Claude, GPT, GLM and DeepSeek chat models. The seeded models were verified with chat, streaming and tool calls; deepseek-v4.1-flash is listed upstream but currently answers 503 and is left out. An ordinary key only reaches its own routing group's models; a Smart key reaches all seeded models. Image and video models are not served through this Chat preset. Upstream latency varies widely (a few seconds to about 30 s) with occasional transient 503s.",
+    // 261027 preemptive: GPT-6.1 Terra (mirrors Modelflare's GPT-6.1 Sol seed; provider listing unverified).
+    // 261118 preemptive: GPT-6.2 Sol and Astra, same basis.
+    models: ["glm-5.3-flash", "claude-sonnet-5-5", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-sol", "gpt-6.2-astra", "deepseek-v4-flash"],
+    note: "OpenAI-compatible relay for Claude, GPT, GLM and DeepSeek chat models. The original four seeded models were verified with chat, streaming and tool calls; GPT-6.1 Terra, GPT-6.2 Sol and GPT-6.2 Astra are preemptive seeds pending provider verification. deepseek-v4.1-flash is listed upstream but currently answers 503 and is left out. An ordinary key only reaches its own routing group's models; a Smart key reaches the verified seeded models. Image and video models are not served through this Chat preset. Upstream latency varies widely (a few seconds to about 30 s) with occasional transient 503s.",
   },
   {
-    id: "opencode-free",
-    label: "OpenCode Free",
+    // AI Stupid Level Smart Router, operated by S.C. Studio Platforms S.R.L. Contract checked
+    // 2026-10-26: https://aistupidlevel.info/router/docs and https://aistupidlevel.info/terms#router.
+    // The router calls the model it picks with the provider keys saved on the user's own ASL
+    // account, so each provider bills the user directly; ASL resells no model access. GET /v1/models
+    // answers 401 without a valid key, so the default discovery URL doubles as key validation. The
+    // router's /v1/messages is a plain Anthropic passthrough with no routing, so every inbound,
+    // Claude Code included, stays on Chat. The env reference derived from the id is
+    // ${AISTUPIDLEVEL_API_KEY}.
+    id: "aistupidlevel",
+    label: "AI Stupid Level",
     adapter: "openai-chat",
-    baseUrl: "https://opencode.ai/zen/v1",
+    baseUrl: "https://aistupidlevel.info/v1",
     authKind: "key",
-    keyOptional: true,
-    featured: true,
+    dashboardUrl: "https://aistupidlevel.info/router/keys",
     liveModels: true,
-    note: "No key needed, but OpenCode now gates this tier to its own client: Zen refuses any request that arrives without an x-opencode-session header (error type MissingSessionID, \"OpenCode's free tier can only be used in OpenCode\"). opencodex does not mint that header or claim an OpenCode client identity, because no upstream contract authorizes a third-party agent to present itself as OpenCode. Until OpenCode publishes a third-party integration path for the keyless tier, use the keyed opencode-zen provider instead (https://opencode.ai/auth). Quota figures for when the tier admitted a request: OpenCode advertises about 200 Big Pickle/free-model requests per 5 hours, and the same Zen gateway can short-window rate-limit free models at roughly 15-20 requests/minute, and may return generic 429s without Retry-After (opencodex synthesizes backoff only when that header is omitted). Free models are discovered live from Zen. Data use: per OpenCode's Zen docs (https://opencode.ai/docs/zen/), prompts sent to free models may be retained and used for training/improvement — do not send confidential material through this provider.",
-    dashboardUrl: "https://opencode.ai",
+    preserveCustomDestination: true,
+    defaultModel: "auto-coding",
+    models: AISTUPIDLEVEL_ROUTING_MODES,
+    modelContextWindows: AISTUPIDLEVEL_MODEL_CONTEXT_WINDOWS,
+    modelMaxOutputTokens: AISTUPIDLEVEL_MODEL_MAX_OUTPUT_TOKENS,
+    modelInputModalities: AISTUPIDLEVEL_MODEL_INPUT_MODALITIES,
+    // Text only for every id, including the pinned models live discovery adds: the router
+    // answers an image, audio or file part with 400 `unsupported_content`.
+    inputModalities: ["text"],
+    note: "Smart Router that sends each request to a model chosen from AI Stupid Level's benchmarks, using the provider keys saved on your AI Stupid Level account (OpenAI, Anthropic, Google, DeepSeek, Kimi, GLM), so each provider bills you directly with no markup. Routing modes: auto-coding (the default), auto-tooling, auto-reasoning, auto-best, plus value and speed modes. A real model id from the live list, such as claude-opus-5-5, pins one model. The X-AISM-Model response header names the model that answered. Text only.",
+  },
+  {
+    // AI/ML API: OpenAI-compatible gateway at https://api.aimlapi.com/v1. Contract checked
+    // 2026-10-27: https://docs.aimlapi.com/api-references/model-database. GET /v1/models is
+    // public and answers 200 for any Bearer value, so it cannot validate a key. It lists ~950
+    // rows, and only the row `type` separates chat models from image, video, audio, embedding
+    // and Anthropic-batch rows; one id can appear in several rows. Discovery admits only
+    // `openai/chat-completions` rows. The seven seeds answered chat, streaming and tool calls
+    // through the proxy on 2026-10-27; context and output limits are the /v1/models `info`
+    // values. The env reference derived from the id is ${AIMLAPI_API_KEY}.
+    id: "aimlapi",
+    label: "AI/ML API",
+    adapter: "openai-chat",
+    baseUrl: "https://api.aimlapi.com/v1",
+    authKind: "key",
+    dashboardUrl: "https://aimlapi.com/app/keys",
+    // Client attribution requested by AI/ML API. Registry static headers reach the upstream only
+    // while the row still targets this host (withoutRegistryStaticHeaderCopies). The partner id
+    // AI/ML API asked for is deliberately absent: a default third-party partner identifier in an
+    // MIT client needs a commercial arrangement behind it, and there is none (owner decision,
+    // 2026-11-19).
     staticHeaders: {
-      // Zen answers a bare runtime User-Agent (Bun/x.y.z) more aggressively than a client
-      // that identifies itself, which is what the 429 in #2067 traced to. The value is
-      // deliberately unversioned: a pinned "opencode-cli/<version>" is a claim about an
-      // install we do not have and goes stale on the vendor's schedule, not ours.
-      // Corroboration, not authority: OmniRoute — an independent open-source broker against
-      // the same Zen upstream — defaults to exactly this pair (userAgent "opencode", client
-      // "desktop") in open-sse/executors/opencode.ts, and got there by RETREATING from its
-      // own earlier "opencode-cli/1.0.0" pin. An operator can still override either value
-      // through the provider headers API; user headers win case-insensitively at route time.
-      "User-Agent": "opencode",
-      "x-opencode-client": "desktop",
+      "X-AIMLAPI-Source": "agent/opencodex",
     },
-    modelReasoningEfforts: Object.fromEntries(OPENCODE_FREE_DEEPSEEK_MODELS.map(id => [id, deepseekThinkingEffortsFor(id)])),
-    modelReasoningEffortMap: Object.fromEntries(OPENCODE_FREE_DEEPSEEK_MODELS.map(id => [id, deepseekReasoningMapFor(id)])),
-    preserveReasoningContentModels: OPENCODE_FREE_DEEPSEEK_MODELS,
-    // The DeepSeek vision preview id is preemptive metadata for when Zen starts
-    // serving it (merges into v4-flash later).
+    liveModels: true,
+    apiKeyValidation: "unknown",
+    preserveCustomDestination: true,
+    defaultModel: "openai/gpt-5.6-terra",
+    models: [
+      "openai/gpt-5.6-terra", "openai/gpt-6.1-terra", "anthropic/claude-sonnet-5-5", "google/gemini-3.5-flash",
+      "deepseek/deepseek-v4-flash", "z-ai/glm-5.3-flash", "moonshot/kimi-k3",
+    ],
     modelContextWindows: {
-      [DEEPSEEK_VISION_PREVIEW_MODEL]: 1_048_576,
+      "openai/gpt-5.6-terra": 1_050_000,
+      "openai/gpt-6.1-terra": 1_050_000,
+      "anthropic/claude-sonnet-5-5": 1_000_000,
+      "google/gemini-3.5-flash": 1_048_576,
+      "deepseek/deepseek-v4-flash": 1_000_000,
+      "z-ai/glm-5.3-flash": 1_048_576,
+      "moonshot/kimi-k3": 1_048_576,
+    },
+    // moonshot/kimi-k3 has no output cap here: /v1/models gives it no `outputMax` and its
+    // docs-json sets no maximum for max_tokens, so there is no published value to seed.
+    modelMaxOutputTokens: {
+      "openai/gpt-5.6-terra": 128_000,
+      "openai/gpt-6.1-terra": 128_000,
+      "anthropic/claude-sonnet-5-5": 128_000,
+      "google/gemini-3.5-flash": 65_536,
+      "deepseek/deepseek-v4-flash": 384_000,
+      "z-ai/glm-5.3-flash": 131_072,
     },
     modelInputModalities: {
-      [DEEPSEEK_VISION_PREVIEW_MODEL]: ["text", "image"],
-      ...Object.fromEntries(OPENCODE_ZEN_IMAGE_MODELS.map(id => [id, ["text", "image"] as string[]])),
+      "openai/gpt-5.6-terra": ["text", "image"],
+      "openai/gpt-6.1-terra": ["text", "image"],
+      "anthropic/claude-sonnet-5-5": ["text", "image"],
+      "google/gemini-3.5-flash": ["text", "image"],
+      "deepseek/deepseek-v4-flash": ["text"],
+      "z-ai/glm-5.3-flash": ["text", "image"],
+      "moonshot/kimi-k3": ["text", "image"],
     },
-    // Same Zen roster behind the same base URL, so it carries the same measured
-    // text-only list rather than only its DeepSeek member (#1043).
-    noVisionModels: OPENCODE_ZEN_TEXT_ONLY_MODELS,
-    // Same reasoning: the free tier is the same Zen roster, so its DeepSeek members get
-    // the keyed tier's json_schema treatment and its reasoning contract rather than a
-    // narrower table that silently falls behind whenever the keyed one is updated.
-    noJsonSchemaModels: [...DEEPSEEK_GATEWAY_THINKING_MODELS, ...OPENCODE_FREE_DEEPSEEK_MODELS],
+    modelDiscovery: {
+      path: "models",
+      filter: { allOf: [{ path: ["type"], equalsAny: ["openai/chat-completions"] }] },
+    },
+    note: "OpenAI-compatible gateway with one key for OpenAI, Anthropic, Google, DeepSeek, GLM, Kimi and other chat models. Model ids carry the vendor prefix (openai/gpt-5.6-terra). Live discovery lists only the Chat Completions models from the public catalog; image, video, audio and embedding models are left out. The public catalog cannot validate keys. Requests to api.aimlapi.com carry an X-AIMLAPI-Source attribution header.",
+  },
+  {
+    // cheapaimodel, operated by LINKOVA PTE. LTD. (Singapore). Contract checked 2026-10-28:
+    // https://cheapaimodel.ai/docs/api/create-chat-completion and
+    // https://cheapaimodel.ai/docs/api/list-models. GET /v1/models answers 401 without a valid key,
+    // so the default discovery URL doubles as key validation. Chat Completions is the one interface
+    // every catalog model supports, so every inbound stays on Chat and the preset does not use the
+    // gateway's Responses or Anthropic Messages endpoints. Context windows and
+    // input modalities are from the live catalog at https://cheapaimodel.ai/models. kimi-k3 rejects
+    // any temperature other than 0.6 or 1 and rejects top_p 0.9 and 1.0, so both are dropped for it.
+    // deepseek-v4-1-flash takes reasoning_effort none, low, high and max, and an omitted effort runs
+    // at high (https://cheapaimodel.ai/blog/deepseek-v4-1-flash-reasoning-effort), so it keeps the
+    // DeepSeek Flash ladder and sends an explicit none instead of dropping it.
+    // The env reference derived from the id is ${CHEAPAIMODEL_API_KEY}.
+    id: "cheapaimodel",
+    label: "cheapaimodel",
+    adapter: "openai-chat",
+    baseUrl: "https://api.cheapaimodel.ai/v1",
+    authKind: "key",
+    dashboardUrl: "https://console.cheapaimodel.ai/keys",
+    liveModels: true,
+    preserveCustomDestination: true,
+    defaultModel: "deepseek-v4-1-flash",
+    models: ["deepseek-v4-1-flash", "glm-5.3", "glm-5.3-flash", "kimi-k3", "grok-4.7"],
+    modelContextWindows: {
+      "deepseek-v4-1-flash": 1_000_000, "glm-5.3": 1_000_000, "glm-5.3-flash": 1_000_000, "kimi-k3": 1_000_000, "grok-4.7": 500_000,
+    },
+    modelInputModalities: {
+      "deepseek-v4-1-flash": ["text", "image"], "glm-5.3": ["text"], "glm-5.3-flash": ["text", "image"],
+      "kimi-k3": ["text", "image"], "grok-4.7": ["text", "image"],
+    },
+    noTemperatureModels: ["kimi-k3"],
+    noTopPModels: ["kimi-k3"],
+    modelReasoningEfforts: { "deepseek-v4-1-flash": deepseekThinkingEffortsFor("deepseek-v4-1-flash") },
+    modelReasoningEffortMap: { "deepseek-v4-1-flash": { ...deepseekReasoningMapFor("deepseek-v4-1-flash"), none: "none" } },
+    note: "Pay-per-token API gateway for open-weight models (DeepSeek, GLM, Kimi) and Grok, billed from a prepaid USD balance. Create an API key at console.cheapaimodel.ai. Live discovery lists the models your key can call; deepseek-v4-1-flash is the default. Chat Completions only.",
+  },
+  {
+    // AbliteratedLLM. Contract checked 2026-11-14: https://abliteratedllm.dev/docs/chat-completions
+    // and https://abliteratedllm.dev/docs/models. GET /v1/models is public and answers 200 for any
+    // Bearer value, so discovery needs no key but cannot verify one (GET /v1/balance is the
+    // key-gated route). Chat Completions serves every catalog model, so every inbound stays on Chat;
+    // the stateless Responses and the Anthropic Messages endpoints are not used. reasoning_effort is
+    // documented as low, medium or high for every model, so higher Codex levels clamp to high.
+    // glm-5.3-flash-abliterated lists 131,072 output tokens; every other row's output limit equals
+    // its window. The env reference derived from the id is ${ABLITERATEDLLM_API_KEY}.
+    // Routing checked 2026-11-15: GET /v1/models listed 15 models, glm-5.3-flash-abliterated
+    // (variant "abliterated") and 14 with provider_label "Stock model". None carried "Official
+    // DeepSeek API", the label https://abliteratedllm.dev/privacy uses for requests forwarded to
+    // DeepSeek's own API; the listed models, the DeepSeek ones included, run on Fireworks AI with
+    // zero data retention. The note states only that observation, not a retention promise for any
+    // model the service lists later.
+    id: "abliteratedllm",
+    label: "AbliteratedLLM",
+    adapter: "openai-chat",
+    baseUrl: "https://api.abliteratedllm.dev/v1",
+    authKind: "key",
+    dashboardUrl: "https://abliteratedllm.dev/dashboard/keys",
+    liveModels: false,
+    apiKeyValidation: "unknown",
+    preserveCustomDestination: true,
+    defaultModel: "glm-5.3-flash-abliterated",
+    models: ABLITERATEDLLM_MODELS,
+    modelContextWindows: ABLITERATEDLLM_MODEL_CONTEXT_WINDOWS,
+    modelMaxOutputTokens: { "glm-5.3-flash-abliterated": 131_072 },
+    modelInputModalities: ABLITERATEDLLM_MODEL_INPUT_MODALITIES,
+    reasoningEfforts: ["low", "medium", "high"],
+    note: "Pay-per-token API for abliterated (refusal-removed) and stock open-weight models, prepaid in USD by card or crypto. Create an API key at abliteratedllm.dev/dashboard/keys. glm-5.3-flash-abliterated is the default. On 2026-11-15 the public model list showed 15 models: glm-5.3-flash-abliterated, the only abliterated one, and 14 labelled Stock model, the vendors' original weights. None was labelled Official DeepSeek API, the privacy policy's label for requests forwarded to DeepSeek's own API; the listed models, the DeepSeek ones included, run on Fireworks AI with zero data retention. The preset uses this seeded model list: the public model list answers without a key and cannot validate one, so live discovery is off. The preset sends every client through Chat Completions.",
   },
   // Xiaomi retires mimo-v2.5 and mimo-v2.5-pro on 2026-10-21 with no redirect
   // (https://mimo.mi.com/docs/en-US/updates/deprecate), so the first-party presets default to V2.6.
   // Saved defaults are not rewritten; V2.5 stays listed until it stops answering.
   // Both first-party presets read the xiaomi metadata bundle for window, output, modalities and price.
-  { id: "xiaomi", label: "Xiaomi MiMo", baseUrl: "https://api.xiaomimimo.com/anthropic", adapter: "anthropic", authKind: "key", dashboardUrl: "https://xiaomimimo.com", defaultModel: "mimo-v2.6-pro", models: ["mimo-v2.6-pro", "mimo-v2.6-flash", "mimo-v2.6-pro-ultraspeed", "mimo-v2.5-pro", "mimo-v2.5"], jawcodeBundle: "xiaomi" },
+  { id: "xiaomi", label: "Xiaomi MiMo", baseUrl: "https://api.xiaomimimo.com/anthropic", adapter: "anthropic", authKind: "key", dashboardUrl: "https://xiaomimimo.com", defaultModel: "mimo-v2.6-pro", models: ["mimo-v2.6-pro", "mimo-v2.6-flash", "mimo-v2.6-pro-ultraspeed", "mimo-v2.5-pro", "mimo-v2.5"], jawcodeBundle: "xiaomi", modelCapabilities: MIMO_THINKING_CAPABILITIES, thinkingToggleModels: [...MIMO_THINKING_MODELS] },
   // Xiaomi's public OpenAI-compatible endpoint is a distinct transport from both the Anthropic
   // preset above and the paid token-plan host below. Keep a separate fixed-destination contract
-  // so existing custom providers are never retargeted while the official route receives the
-  // strict reasoning ladder its validator enforces (#1483).
+  // so existing custom providers are never retargeted. V2.6 uses the documented thinking
+  // toggle; older models retain the reasoning ladder validated in #1483.
   {
     id: "xiaomi-mimo",
     label: "Xiaomi MiMo (OpenAI Chat)",
@@ -1328,11 +1586,13 @@ export const PROVIDER_REGISTRY_EXTENDED: readonly ProviderRegistryEntry[] = [
     dashboardUrl: "https://platform.xiaomimimo.com/console/balance",
     defaultModel: "mimo-v2.6-flash",
     models: ["mimo-v2.6-flash", "mimo-v2.6-pro", "mimo-v2.6-pro-ultraspeed", "mimo-v2.5"],
+    modelCapabilities: MIMO_THINKING_CAPABILITIES,
+    thinkingToggleModels: [...MIMO_THINKING_MODELS],
     jawcodeBundle: "xiaomi",
     reasoningEfforts: ["low", "medium", "high"],
     reasoningEffortMap: { xhigh: "high", max: "high", ultra: "high" },
     preserveCustomDestination: true,
-    note: "Official Xiaomi MiMo OpenAI-compatible Chat endpoint. The upstream validator accepts reasoning_effort none/low/medium/high; higher Codex tiers are clamped to high.",
+    note: "Official Xiaomi MiMo OpenAI-compatible Chat endpoint. V2.6 thinking is on/off: none disables it; high is the client-compatible on value, not a distinct reasoning strength. Older models retain their existing effort contract.",
   },
   { id: "kilo", label: "Kilo", baseUrl: "https://api.kilo.ai/api/gateway", adapter: "openai-chat", authKind: "key", dashboardUrl: "https://kilo.ai" },
   {
@@ -1342,14 +1602,15 @@ export const PROVIDER_REGISTRY_EXTENDED: readonly ProviderRegistryEntry[] = [
     baseUrl: "https://api.xiaomimimo.com/api/free-ai/openai/chat",
     authKind: "key",
     keyOptional: true,
-    featured: true,
+    featured: false,
+    deprecated: "Deprecated: requests through this entry fail. Bootstrap may still return a JWT, but /api/free-ai/openai/chat rejects the configured model \"mimo-auto\" with 400 \"Unsupported model\". Kept only so existing saved providers keep resolving; new setups should use the keyed xiaomi provider.",
     liveModels: true,
     dashboardUrl: "https://xiaomimimo.com",
     defaultModel: "mimo-auto",
     models: ["mimo-auto"],
     reasoningEfforts: ["low", "medium", "high"],
     reasoningEffortMap: { xhigh: "high", max: "high", ultra: "high" },
-    note: "No key needed — uses Xiaomi MiMo's free public tier (limited-time offer). A JWT is bootstrapped automatically with an anonymous random client id stored locally. The endpoint contract mirrors the official MiMoCode client and is not publicly documented — Xiaomi may change or restrict it at any time. Prompts may be processed/retained by Xiaomi; do not send confidential material.",
+    note: "Deprecated: the anonymous MiMo free lane stopped completing requests for this entry in 2026. Bootstrap may still issue a JWT, but /api/free-ai/openai/chat rejects the configured model \"mimo-auto\" with 400 \"Unsupported model\", so turns cannot finish. This entry remains only so existing saved providers keep resolving; add the keyed Xiaomi provider at https://platform.xiaomimimo.com instead. Xiaomi may resume or change the service at any time.",
   },
   // Xiaomi MiMo paid token plan. Separate host and wire from both `xiaomi` (Anthropic) and
   // `mimo-free` (free tier, bespoke adapter), so it needs its own entry rather than a variant.
@@ -1440,8 +1701,13 @@ export const PROVIDER_REGISTRY_EXTENDED: readonly ProviderRegistryEntry[] = [
     featured: false,
     dashboardUrl: "https://github.com/settings/copilot",
     liveModels: true,
-    models: ["gpt-4o", "gpt-4.1", "gpt-4.1-mini", "claude-sonnet-4", "gemini-2.5-pro", "gpt-5-mini", "gpt-5.3-codex", "gpt-5.4", "gpt-5.4-mini", "gpt-5.5", "gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna"],
-    defaultModel: "gpt-4o",
+    // 2026-11-26 (docs.github.com/en/copilot/reference/ai-models/supported-models): retired ids
+    // leave the cold-start seed (gpt-4.1 06-01, claude-sonnet-4 05-01, gemini-2.5-pro 07-31,
+    // gpt-5-mini/5.4/5.4-mini/5.5 10-19, gpt-5.6-terra 11-16; gpt-4o and gpt-4.1-mini are not on
+    // the supported list). The default is GPT-5.3-Codex, which GitHub names its long-term support
+    // model and the fallback when no other model is available. Wire defaults below are untouched.
+    models: ["gpt-5.3-codex", "gpt-5.6-luna", "gpt-5.6-sol", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-sol", "gpt-6-luna"],
+    defaultModel: "gpt-5.3-codex",
     // Copilot fronts a mixed-wire catalog: these models reject /chat/completions for
     // real Codex-agent traffic (function tools + reasoning), so every inbound wire
     // rides Responses. Evidence: issue #748 field runs, pi.dev/models/github-copilot/*
@@ -1462,6 +1728,11 @@ export const PROVIDER_REGISTRY_EXTENDED: readonly ProviderRegistryEntry[] = [
       "gpt-6-luna": "openai-responses",
       // GPT-6.1 Sol: GA in Copilot 2026-09-29 (github.blog changelog); rides Responses like GPT-6 Sol.
       "gpt-6.1-sol": "openai-responses",
+      // GPT-6.1 Terra: GA in Copilot 2026-10-26; rides Responses like GPT-6.1 Sol.
+      "gpt-6.1-terra": "openai-responses",
+      // 261118 preemptive: GPT-6.2 Sol and Astra ride Responses like GPT-6.1 Sol (Copilot listing unverified).
+      "gpt-6.2-sol": "openai-responses",
+      "gpt-6.2-astra": "openai-responses",
       "grok-4.5": "openai-responses",
       "grok-4.6": "openai-responses",
       "mai-code-1.1-flash": "openai-responses",
@@ -1586,6 +1857,40 @@ export const PROVIDER_REGISTRY_EXTENDED: readonly ProviderRegistryEntry[] = [
     note: "StepFun (阶跃星辰) official OpenAI-compatible API.",
   },
   {
+    // StepCode (阶跃星辰) CLI as the transport for a Step Plan subscription (§三十一). The CLI owns the
+    // account: this row stores no Step token, reads none and injects none, so the only credential in
+    // play is the operator's own `step login`, which the CLI resolves itself.
+    //
+    // GOVERNANCE: routing a Step Plan subscription through a third-party agent harness is Step
+    // 星辰's call, not OpenCodex's — flagged for maintainer review alongside the CodeBuddy and Claude
+    // Code rows above. The Step Plan terms document `step_plan` endpoints for third-party coding
+    // tools, and `--sdk-stdio` is StepCode's own published, MIT-licensed external-client surface; that
+    // is the strongest authorization evidence available without a written permission, and it is not
+    // the same thing as one.
+    id: "step-cli",
+    label: "StepCode CLI (subscription)",
+    adapter: "step-cli",
+    // The destination the subscription's traffic reaches. OpenCodex never sends this host: the CLI
+    // performs every request, so the value exists so the adapter can fail closed when a row is
+    // repointed somewhere this route cannot speak to.
+    baseUrl: "https://api.stepfun.com/step_plan",
+    // `key` + `keyOptional` for the same reason as `claude-cli`: the traffic leaves the machine, so
+    // `local` would misreport the row, but the route is keyless, which is what `keyOptional` states.
+    authKind: "key",
+    keyOptional: true,
+    dashboardUrl: "https://platform.stepfun.com/docs/zh/step-plan/quick-start",
+    defaultModel: "step-5-preview",
+    models: [...STEP_CLI_MODELS],
+    // Static roster, exactly like the Claude Code and CodeBuddy rows. The CLI serves its catalog over
+    // the SDK stdio protocol rather than at an HTTP path the adapter polls, and a live-discovery
+    // attempt against this row would 404 and then fall back to these ids anyway.
+    liveModels: false,
+    modelContextWindows: { ...STEP_CLI_MODEL_CONTEXT_WINDOWS },
+    noVisionModels: [...STEP_CLI_NO_VISION_MODELS],
+    reasoningEfforts: [...STEP_CLI_REASONING_EFFORTS],
+    note: "Runs Step Plan subscription traffic through StepCode's own harness: the official `step` CLI over its length-prefixed SDK stdio protocol, one long-lived process per conversation. OpenCodex stores no Step token, reads none and injects none — the CLI signs in with `step login` and bills the Step Plan account itself. The sign-in is the one of the user this proxy runs as, so every request served through this row spends that same account. Tool ownership stays with the client: the adapter declares the request's tools as StepCode SDK tools and lets the CLI call back over stdio, so no tool ever executes inside Step and approval never leaves the client. Requires the StepCode CLI (`~/.stepcode/bin/step`) and a signed-in Step Plan session. This route shares the CLI family's 128-tool / 2 MiB catalog ceiling, which a real Codex client can exceed because it flattens every MCP server's tools into the function catalog (measured on Codex 0.162.0: 1749 tools, 2.5 MB); the refusal names both counts so the cause is visible, and the fix is to disable or narrow MCP servers for this provider. LIMITATIONS: StepCode carries conversation history only inside its own process, so one conversation needs one process and a process that dies cannot be reconstructed; a tool that takes longer than two minutes to come back exceeds the CLI's own tool-result window; and the CLI's session system prompt cannot be replaced, so a client instruction is prepended to the turn rather than installed as the system prompt. Routing authorization flagged for maintainer security review.",
+  },
+  {
     // Official Claude Code CLI as the transport for a Claude subscription (§三十一). The CLI owns
     // the account: this row stores no token and the adapter reads and injects none, so the request
     // path is Anthropic's own harness rather than a replayed Claude Code identity against the
@@ -1624,15 +1929,47 @@ export const PROVIDER_REGISTRY_EXTENDED: readonly ProviderRegistryEntry[] = [
     // request entirely (src/codex/catalog/provider-models.ts).
     liveModels: false,
     modelContextWindows: { ...ANTHROPIC_MODEL_CONTEXT_WINDOWS },
-    // Text-only for v1, not the image modality the Messages API rows publish. The CLI parses an
-    // image frame (verified against 2.1.270), but a headless turn has no verified contract that the
-    // harness hands those bytes to the model, and advertising a modality the route cannot honour
-    // makes a route selection pick this row for a picture it then answers blind. The adapter refuses
-    // direct image input for the same reason; the vision sidecar still captions images into text.
-    noVisionModels: [...ANTHROPIC_MODELS],
+    // The CLI receives native image blocks through Claude's stable conversation replay.
+    modelInputModalities: { ...ANTHROPIC_MODEL_INPUT_MODALITIES },
     reasoningEfforts: ANTHROPIC_REASONING_EFFORTS,
     modelReasoningEfforts: { ...ANTHROPIC_MODEL_REASONING_EFFORTS },
     defaultMaxOutputTokens: ANTHROPIC_DEFAULT_MAX_OUTPUT_TOKENS,
-    note: "Runs Claude subscription traffic through Anthropic's own harness: the official Claude Code CLI headlessly (`claude -p`), one turn per request. OpenCodex stores no Claude token, reads none and injects none — the CLI signs in and bills the account itself, which is why this row is keyless and an API key saved here never reaches the harness (use `anthropic-apikey` for key billing). The sign-in is the one of the user this proxy runs as, so every request served through this row — by any client of this proxy — spends that same account; OpenCodex neither pools nor multiplexes Claude sign-ins. Requires the CLI (`npm i -g @anthropic-ai/claude-code`) and a signed-in session (`claude` -> /login). v1 disables CLI tools (--tools \"\", --strict-mcp-config) so the client retains tool ownership: text/reasoning only for now. Subscription routing authorization flagged for maintainer review.",
+    note: "Runs Claude subscription traffic through Anthropic's own harness: the official Claude Code CLI headlessly (`claude -p`), one turn per request. OpenCodex stores no Claude token and injects none into CLI requests (quota admission only reads it in memory) — the CLI signs in and bills the account itself, which is why this row is keyless and an API key saved here never reaches the harness (use `anthropic-apikey` for key billing). The sign-in is the one of the user this proxy runs as, so every request served through this row — by any client of this proxy — spends that same account; OpenCodex neither pools nor multiplexes Claude sign-ins. Requires the CLI (`npm i -g @anthropic-ai/claude-code`) and a signed-in session (`claude` -> /login). v1 disables CLI tools (--tools \"\", --strict-mcp-config) so the client retains tool ownership; text, reasoning and native image input are supported. Subscription routing authorization flagged for maintainer review.",
+  },
+  {
+    // The official Antigravity CLI over the Agent Client Protocol (`agy acp`), the owner-approved
+    // alternative to credential replay (#8480, plan 080). Like claude-cli it is keyless rather than
+    // `local`: traffic still reaches Google, through the CLI's own sign-in. One account (the CLI's),
+    // no rotation, local requests only, Gemini only, interactive use only; config validation and
+    // the adapter's policy gate enforce those. The existing google-antigravity provider is unchanged.
+    id: "antigravity-acp",
+    label: "Antigravity CLI (ACP, local)",
+    adapter: "agy-acp",
+    // Identity only: the transport is stdio and this URL is never fetched.
+    baseUrl: "https://antigravity.google/docs/cli/acp",
+    authKind: "key",
+    keyOptional: true,
+    dashboardUrl: "https://antigravity.google/docs/cli/acp",
+    defaultModel: AGY_ACP_DEFAULT_MODEL,
+    // Static seed; the ACP model options the CLI advertises at turn time decide what is accepted.
+    models: [...AGY_ACP_SEED_MODELS],
+    liveModels: false,
+    modelContextWindows: {
+      "gemini-3.8-flash": 1_048_576,
+      "gemini-4-neon": 1_048_576,
+      "gemini-4-carbon": 1_048_576,
+      "gemini-4-argon": 1_048_576,
+      "gemini-4-hydrogen": 1_048_576,
+      "gemini-3.7-flash": 1_048_576,
+      "gemini-pro-orchestrator-neon": 1_048_576,
+      "gemini-pro-orchestrator": 1_048_576,
+      "gemini-pro-orchestrator-argon": 1_048_576,
+      "claude-opus-5-5": 1_000_000,
+      "claude-sonnet-5-5": 1_000_000,
+    },
+    // ACP prompts carry text only; client function tools are not offered to the model.
+    inputModalities: ["text"],
+    reasoningEfforts: ["low", "medium", "high", "xhigh", "max"],
+    note: "Drives the official Antigravity CLI (`agy acp`, 1.5.3 or newer) as a local child process over the Agent Client Protocol. The CLI owns its Google sign-in (`agy acp --login`); OpenCodex never reads or stores it, so no key or account belongs on this row. Google permits this only for interactive, user-directed use: OpenCodex refuses subagent, spawned-thread and Codex memory turns, combo members and decision calls, subagent-fallback routing and requests classified as remote from the observed connection. An undeclared loopback relay that forwards no recognized forwarding headers can appear local. On the public listener, declare a reverse proxy in dashboardTrustedProxy or keep this port out of the relay. OpenCodex serves Gemini and Claude models only. Use a Gemini API key or Vertex AI for programmatic or shared workloads. Each turn runs in an empty private workspace with `--sandbox`, every permission request is refused, and client tools are not offered; allow rules in your own agy settings still apply.",
   },
 ];

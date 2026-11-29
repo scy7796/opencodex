@@ -1,4 +1,5 @@
-import type { ProxyRestartStartOutcome } from "./tray-proxy";
+import type { ProxyRestartIo, ProxyRestartStartOutcome } from "./tray-proxy";
+import type { RestartSupervisor } from "./restart-failure";
 /**
  * Registry-driven command dispatch (Phase 3 of the CLI deepening).
  *
@@ -10,30 +11,31 @@ import type { ProxyRestartStartOutcome } from "./tray-proxy";
  * never needs to import the entry module back (no cycle).
  */
 import { CLI_COMMANDS } from "./registry";
+import { runCliAction } from "./runtime-api";
 import { uninstallArgsError, type CliHead } from "./root";
 import type { ReadyArgs } from "./ready";
 import type { LivenessIo, LiveProxy } from "../server/proxy-liveness";
 import type { OcxConfig } from "../types";
-import type { OwnedIntegrationRefreshOutcome } from "../integrations/owned-refresh";
 import { hasHelpFlag, printSubcommandUsage, printUsage } from "./help";
 import { printUnknownCommand } from "./help-recovery";
 import {
   HUB_GATED_SKIP_MESSAGE,
   localClientSkipMessage,
-  setIntegrationEnabled,
   shouldSyncCodexOnStart,
   type LocalClientSkipReason,
 } from "../codex/desired-state";
 import { siblingSkipMessage } from "../codex/sibling-start";
+import { setHomeIntegrationEnabled, type HomeIntegrationResult } from "../routing/home-route-capture";
 import { syncModelsToCodex } from "../codex/sync";
 import { collectOrcaCodexHomeDiagnostic } from "../codex/home";
 import { restoreNativeCodexAsync, type CodexNativeRestoreResult } from "../codex/inject";
 import { stripGrokConfig } from "../grok/inject";
-import { handleRestartScopeAfterWrite, readRestartScope, type RestartScope } from "./restart-scope";
+import { handleRestartScopeAfterWrite, readRestartScope } from "./restart-scope";
 import { normalizeUpdateChannel, runGuiUpdateWorker } from "../update/job";
-import { isJsonOption, takeFlag, terminalSafeError, terminalSafeText } from "./runtime-api";
+import { isJsonOption, takeFlag } from "./runtime-api";
 import { printStopSummary, type StopOutcome } from "./stop-report";
 import { parseStopApproval, type StopApproval } from "./stop-approval";
+import { resolveStopDeadlineMs, setStopDeadlineMs } from "../service/windows-stop-deadline";
 import type { ResolveArgs } from "./resolve";
 import type { ClientConnectionState } from "../client/state";
 import { OCX_NATIVE_REPLAY_RECOVERY_NOTE } from "../responses/compaction";
@@ -59,7 +61,8 @@ export interface CliDispatchDeps {
   handleTrayProxyStart: (existingIsSuccess?: boolean) => Promise<boolean>;
   handleTrayProxyRestart: () => Promise<void>;
   handleRestartStartWhenStopped: (recoveringLiveRestart?: boolean) => Promise<ProxyRestartStartOutcome>;
-  handleProxyRestart: (startWhenStopped: (recoveringLiveRestart: boolean) => Promise<ProxyRestartStartOutcome>) => Promise<boolean>;
+  /** `bindIo` lets a caller bind the restart to one target (ocx disconnect: src/cli/disconnect-runtime.ts). */
+  handleProxyRestart: (startWhenStopped: (recoveringLiveRestart: boolean) => Promise<ProxyRestartStartOutcome>, onSupervised?: (supervisor: RestartSupervisor) => void, bindIo?: (io: ProxyRestartIo, deadlineAt: number) => ProxyRestartIo) => Promise<boolean>;
   handleUninstall: () => Promise<void>;
   handleStatus: () => Promise<void>;
   handleRecoverHistory: () => Promise<void>;
@@ -82,9 +85,16 @@ export function selectDefaultGuiUrl(
   const ingress = config.runtimeRole === "hub" ? config.hub?.managementIngress : undefined;
   if (ingress?.enabled) return `http://127.0.0.1:${ingress.port}`;
 
+  // Keep literal loopback addresses: standalone pairing admits the configured
+  // origin, so replacing 127.0.0.1 with localhost strands its browser flow.
   const guiHost = probeHostname(live?.hostname ?? config.hostname);
-  const hostname = guiHost === "127.0.0.1" ? "localhost" : guiHost;
-  return `http://${hostname}:${live?.port ?? config.port ?? 10100}`;
+  return `http://${guiHost}:${live?.port ?? config.port ?? 10100}`;
+}
+
+/** An unavailable route-intent file names the file to repair; the other refusals keep their reason. */
+function desiredStateRefusal(desired: Extract<HomeIntegrationResult, { ok: false }>): string {
+  return desired.reason === "unavailable" ? `Codex desired state was not saved (unavailable): ${desired.message}`
+    : `Codex desired state was not saved (${desired.reason}).`;
 }
 
 const commandRunners: Record<string, CommandRunner> = {
@@ -108,9 +118,11 @@ const commandRunners: Record<string, CommandRunner> = {
   stop: async deps => {
     const parsed = parseStopApproval(deps.args.slice(1));
     if (!parsed.ok) {
-      console.error("Usage: ocx stop [--json [--expect-pid <pid> --expect-port <port> --expect-hostname <host> --expect-config-home <home> --expect-cli-version <version> --expect-compatibility-token <hex>]]");
+      console.error("Usage: ocx stop [--deadline-ms <ms>] [--json [--expect-pid <pid> --expect-port <port> --expect-hostname <host> --expect-config-home <home> --expect-cli-version <version> --expect-compatibility-token <hex>]]");
       return 64;
     }
+    // #7771: the Windows checked stop's deadline, from this process's start (flag, then env, then 60 s).
+    setStopDeadlineMs(resolveStopDeadlineMs(parsed.deadlineMs));
     // Downtime warning lives HERE, not in handleStop: `restart`/tray-restart callers
     // re-start the proxy immediately, so warning there would contradict the next line.
     const warning = "⚠️  Codex/Claude requests through the proxy will fail until it is restarted ('ocx start' or 'ocx service start').";
@@ -171,13 +183,13 @@ const commandRunners: Record<string, CommandRunner> = {
       if (!live) {
         return emitBack(false, "No running proxy found. Run 'ocx start' — it injects opencodex automatically.", 1);
       }
-      const desired = setIntegrationEnabled("codex", true);
+      const desired = setHomeIntegrationEnabled("codex", true);
       if (!desired.ok) {
-        return emitBack(false, `Codex desired state was not saved (${desired.reason}).`, desired.reason === "conflict" ? 2 : 1);
+        return emitBack(false, desiredStateRefusal(desired), desired.reason === "conflict" ? 2 : 1);
       }
       const synced = await syncModelsToCodex(live.port);
       if (synced.status === "skipped") {
-        // `setIntegrationEnabled` above just committed ON, so a skip here is NOT the toggle and
+        // `setHomeIntegrationEnabled` above just committed ON, so a skip here is NOT the toggle and
         // is not a competing writer either — on a hub it is the role gate. Telling the operator
         // to "retry after the competing integration change finishes" sent them waiting for a
         // writer that does not exist (#4236).
@@ -198,15 +210,15 @@ const commandRunners: Record<string, CommandRunner> = {
     if (removeProviderTable && !restoreJson) {
       console.log("⚠️  Removing [model_providers.opencodex] means conversations already tagged opencodex will stop opening.");
     }
-    const desired = setIntegrationEnabled("codex", false);
+    const desired = setHomeIntegrationEnabled("codex", false);
     if (!desired.ok) {
       if (restoreJson) {
         // Machine-readable contract: every restore --json outcome emits one
         // schema-complete envelope on stdout, including pre-machinery failures.
         const { skippedRestoreEnvelope } = await import("../codex/inject");
-        console.log(JSON.stringify(skippedRestoreEnvelope(false, `Codex desired state was not saved (${desired.reason}).`)));
+        console.log(JSON.stringify(skippedRestoreEnvelope(false, desiredStateRefusal(desired))));
       } else {
-        console.error(`Codex desired state was not saved (${desired.reason}).`);
+        console.error(desiredStateRefusal(desired));
       }
       return desired.reason === "conflict" ? 2 : 1;
     }
@@ -375,6 +387,7 @@ const commandRunners: Record<string, CommandRunner> = {
     // It is deliberately not `--code`: that name carries a secret value everywhere else in the
     // CLI (`ocx account login <provider> --code <value>`) and its operand is scrubbed from stderr.
     const codeMode = loginArgs.includes("--headless");
+    const acceptAntigravityRisk = loginArgs.includes("--accept-antigravity-risk");
     const positional = loginArgs.filter(arg => !arg.startsWith("--"));
     // 'ocx login codex' is the command people type first, and until now it answered with
     // the full provider wall because the Codex pool lives behind 'ocx account login'.
@@ -395,138 +408,21 @@ const commandRunners: Record<string, CommandRunner> = {
       return code ?? 1;
     }
     const { handleLogin } = await import("../oauth/login-cli");
-    await handleLogin(positional[0], {}, { codeMode });
+    await handleLogin(positional[0], {}, { codeMode, acceptAntigravityRisk });
     return 0;
   },
   logout: async deps => {
     const { handleLogoutCommand } = await import("./logout-command");
     return handleLogoutCommand(deps.args.slice(1), { findLiveProxy: deps.findLiveProxy });
   },
-  sync: async deps => {
-    const syncArgs = deps.args.slice(1);
-    const restartScope = readRestartScope(syncArgs, console);
-    // The wire field keeps APP-SERVER-ONLY meaning and is deliberately not widened. A
-    // remote hub must not end a local user's conversations because a field name acquired
-    // a wider meaning underneath it; the maintainer decision widened a local CLI flag and
-    // said nothing about remote callers. syncConnectedClient ignores it either way.
-    const restartCodex = restartScope.appServers;
-    const { readClientConnectionState } = await import("../client/state");
-    const clientState = readClientConnectionState();
-    if (clientState.kind === "invalid" || clientState.kind === "mismatched") {
-      console.error(`Client state is ${clientState.kind}: ${clientState.reason}`);
-      return 1;
-    }
-    if (clientState.kind === "connected") {
-      try {
-        const { syncConnectedClient } = await import("../client/connect");
-        const result = await syncConnectedClient({ restartCodex });
-        const link = clientState.value.transport === "link";
-        console.log(result.stale
-          ? `${link ? "Home" : "Hub"} unavailable; retained and applied the last-known-good remote catalog (stale).`
-          : link ? "Remote Link Home catalog synchronized." : "Remote hub catalog synchronized.");
-        if (result.homeSettings) {
-          const { describeHomeCodexSettings } = await import("../link/codex-settings");
-          const settings = result.homeSettings;
-          if (settings.source === "local") {
-            console.log(`Codex settings: kept this machine's local values (${terminalSafeText(settings.reason)}).`);
-          } else {
-            console.log(settings.source === "home"
-              ? `Codex settings applied from Home ${terminalSafeText(settings.document.home.name)}:`
-              : `Codex settings applied from the last recorded Home read (${terminalSafeText(settings.reason)}):`);
-            for (const line of describeHomeCodexSettings(settings.document.settings)) console.log(`  ${terminalSafeText(line)}`);
-          }
-        }
-        await handleConnectedSyncCatalogWrite(result, restartScope);
-        // `process.exitCode` rather than a literal 0, for the same reason every other
-        // runner does it (tests/cli/cli-transport-honesty.test.ts): the catalog-write helper
-        // drives app-server restarts, and one of those recording a failure must not be
-        // erased by the value this runner returns. It reads 0 on the ordinary path. Node
-        // types it as `number | string`; only a numeric code means anything here.
-        return typeof process.exitCode === "number" ? process.exitCode : 0;
-      } catch (error) {
-        // The refresh path reaches the same hub catalog `ocx connect` validates, so a rejected
-        // reasoning level arrives here as hub-supplied text. Rendering it through the shared
-        // terminal boundary is what keeps the routine refresh from forging output; the domain
-        // error itself is left alone for callers that inspect it.
-        console.error(`Connected sync failed without local fallback: ${terminalSafeError(error).message}`);
-        return 1;
-      }
-    }
-    const live = await deps.findLiveProxy();
-    const synced = await syncModelsToCodex(
-      live?.port,
-      undefined,
-      undefined,
-      undefined,
-      { catalogEvenWhenNotInjected: true },
-    );
-    let code = 0;
-    if (synced.status === "skipped") {
-      console.log(synced.skippedReason === "hub-gated"
-        ? `${HUB_GATED_SKIP_MESSAGE} sync skipped and no Codex files changed.`
-        : "Codex integration is OFF; sync skipped and no Codex files changed.");
-    } else if (synced.status === "catalog-only") {
-      // Explicit sync with the integration OFF still refreshes the catalog/cache
-      // for side profiles that consume the proxy without injection.
-      console.log(synced.message ?? "Codex integration is OFF; catalog refreshed, Codex config untouched.");
-      if (!synced.ok) code = 1;
-    } else if (!synced.ok) {
-      code = 1;
-      console.error("Codex sync did not complete. Fix the reported Codex config issue and retry.");
-    }
-    // Catalog/model-cache writes retain their warning/restart handling. This is
-    // deliberately not an `else`: refreshCodexModelCatalog runs before injectCodexConfig,
-    // so a sync can fail (`ok: false`) after the catalog was already rewritten — which is
-    // exactly when a long-lived app-server is holding the stale list.
-    // A configuration-only change also needs a reload, but only when explicitly
-    // requested. A successful no-op or refused write is never restart authority.
-    const requestedConfigRestart = (restartScope.appServers || restartScope.desktopApp)
-      && synced.ok && synced.configChanged === true;
-    if (synced.catalogWritten || synced.cacheSynced || requestedConfigRestart) {
-      await handleRestartScopeAfterWrite(restartScope, console);
-    }
-    // `ocx sync` is a direct CLI path; it does not call the management
-    // `/api/sync` route. Refresh already-connected file integrations here too,
-    // after Codex has published the catalog that supplies its capabilities.
-    if (synced.status !== "refused") {
-      const results: OwnedIntegrationRefreshOutcome[] = [];
-      if (live) {
-        try {
-          const config = deps.loadConfig();
-          const { refreshOwnedCatalogIntegrations } = await import("../integrations/catalog-refresh");
-          results.push(...await refreshOwnedCatalogIntegrations({
-            models: async () => {
-              const { loadExportModels } = await import("../server/management/model-rows");
-              return loadExportModels(config);
-            },
-            config,
-            port: live.port,
-          }, ["mcode", "pi", "raycast", "omo", "cline", "commandcode", "droid", "opencode", "kilo", "qoder"]));
-        } catch (error) {
-          console.warn(`Client integrations were not refreshed: ${error instanceof Error ? error.message : String(error)}`);
-        }
-      }
-      // Even without a live proxy, report why Aside could not sync. Its server
-      // owner is never bypassed, and another client's failure cannot hide it.
-      try {
-        const { refreshAsideProfilesThroughServer } = await import("./aside-profiles");
-        results.push(...await refreshAsideProfilesThroughServer({ findLiveProxy: async () => live }));
-      } catch (error) {
-        console.warn(`Aside profiles were not refreshed: ${error instanceof Error ? error.message : String(error)}`);
-      }
-      for (const result of results) {
-        const label = result.profileId === undefined ? result.client : `${result.client}:${result.profileId}`;
-        if (result.changed) console.log(`${label} integration refreshed from the current catalog.`);
-        else if (result.reason) console.warn(`${label} integration was not refreshed: ${result.reason}${result.residual ? " Recovery did not finish." : ""}${result.snapshotPath ? ` Backup: ${result.snapshotPath}` : ""}`);
-      }
-    }
-    return code;
-  },
+  sync: async deps => (await import("./sync-update-guard")).withSyncUpdateGuard(async () => (await import("./sync-command")).runSyncCommand(deps), deps.args),
   v2: async deps => {
     const { cmdV2 } = await import("./v2");
     return await cmdV2(deps.args.slice(1), { runtimeApi: { findLiveProxy: deps.findLiveProxy } }, async () => (await deps.findLiveProxy())?.port);
   },
   connect: async deps => {
+    const { isGatewayClientOperand, runGatewayClientFromArgs } = await import("./gateway-client-command");
+    if (isGatewayClientOperand(deps.args[1])) return await runGatewayClientFromArgs("connect", deps.args.slice(1), { findLiveProxy: deps.findLiveProxy });
     const { handleConnectCommand } = await import("./connect");
     return await handleConnectCommand(deps.args.slice(1));
   },
@@ -539,8 +435,38 @@ const commandRunners: Record<string, CommandRunner> = {
     return await runRemoteWorkspaceCommand(deps.args.slice(1), { findLiveProxy: deps.findLiveProxy });
   },
   disconnect: async deps => {
+    const { isGatewayClientOperand, runGatewayClientFromArgs } = await import("./gateway-client-command");
+    if (isGatewayClientOperand(deps.args[1])) return await runGatewayClientFromArgs("disconnect", deps.args.slice(1), { findLiveProxy: deps.findLiveProxy });
     const { handleDisconnectCommand } = await import("./connect");
-    return await handleDisconnectCommand(deps.args.slice(1));
+    const code = await handleDisconnectCommand(deps.args.slice(1));
+    // Token recovery refuses any live client runtime and leaves nothing to restart.
+    if (code !== 0 || deps.args.includes("--orphaned-token")) return code;
+    const { bindRestartToRuntime, restartRuntimeAfterDisconnect } = await import("./disconnect-runtime");
+    const { observeProxyLiveness } = await import("../server/proxy-liveness");
+    const { readClientConnectionStateWithEvidence } = await import("../client/state");
+    const { readRuntimePort } = await import("../config/process-state");
+    const { requestBoundSystemRestart } = await import("./system-restart-client");
+    return await restartRuntimeAfterDisconnect({
+      observe: () => observeProxyLiveness({ attempts: 2 }),
+      capture: live => {
+        if (live.pid === null) return null;
+        const record = readRuntimePort(live.pid);
+        return record?.attestationSecret && record.pid === live.pid && record.port === live.port
+          ? { ...record, attestationSecret: record.attestationSecret } : null;
+      },
+      connectionState: () => {
+        const state = readClientConnectionStateWithEvidence();
+        return state.kind === "invalid" || state.kind === "mismatched" ? { kind: state.kind, reason: state.reason } : { kind: state.kind };
+      },
+      restart: async target => {
+        let refusedBy: "service-unproven" | undefined;
+        const ok = await deps.handleProxyRestart(deps.handleRestartStartWhenStopped, supervisor => { if (supervisor === "service-unproven") refusedBy = supervisor; }, (io, deadlineAt) =>
+          bindRestartToRuntime(io, target, (previous, readRuntime) =>
+            requestBoundSystemRestart(previous as Parameters<typeof requestBoundSystemRestart>[0], deadlineAt, { readRuntime: readRuntime as typeof readRuntimePort })));
+        return { ok, ...(refusedBy ? { refusedBy } : {}) };
+      },
+      json: deps.args.includes("--json"),
+    });
   },
   catalog: async deps => {
     const { handleCatalogCommand } = await import("./catalog");
@@ -684,10 +610,10 @@ const commandRunners: Record<string, CommandRunner> = {
     return Number(process.exitCode ?? 0);
   },
   "codex-shim": async deps => {
-    const { codexShimStatus, diagnoseCodexShim, installCodexShim, uninstallCodexShim } = await import("../codex/shim");
+    const { codexShimStatus, diagnoseCodexShim, installCodexShimAsync, uninstallCodexShimAsync } = await import("../codex/shim");
     switch (deps.args[1]) {
       case "install": {
-        const r = installCodexShim();
+        const r = await installCodexShimAsync();
         const { healthy, runnable, active, summary } = diagnoseCodexShim();
         const success = !r.refused && (runnable ?? healthy);
         const { collectCodexShimReadinessWarnings } = await import("./codex-shim-readiness");
@@ -717,8 +643,9 @@ const commandRunners: Record<string, CommandRunner> = {
       }
       case "uninstall":
       case "remove": {
-        const r = uninstallCodexShim();
+        const r = await uninstallCodexShimAsync();
         console.log(r.removed ? `✅ ${r.message}` : `⚠️  ${r.message}`);
+        if (r.refused) return 1;
         break;
       }
       default:
@@ -728,6 +655,19 @@ const commandRunners: Record<string, CommandRunner> = {
     return 0;
   },
   update: async deps => {
+    // #8246: the headless Windows Desktop updater has its own grammar (including --json) and never
+    // reaches the package or orchestrated updater.
+    if (deps.args.slice(1).includes("--desktop") && !hasHelpFlag(deps.args.slice(1))) {
+      return (await import("../desktop-update/cli")).runHeadlessDesktopUpdateCommand(deps.args.slice(1));
+    }
+    const { isOrchestratedUpdateArgv, parseOrchestratedChildArgs } = await import("../update/orchestrated-arguments.mjs");
+    if (process.env.OCX_UPDATE_ORCHESTRATED_CHILD === "1" && deps.args.slice(1).some(arg => /^--orchestrated-(expect|result)(?:=|$)/.test(arg))) {
+      const child = parseOrchestratedChildArgs(deps.args.slice(1), process.env);
+      if (!child.ok) return 64;
+      await (await import("../update")).runUpdate(child);
+      return Number(process.exitCode ?? 0);
+    }
+    if (isOrchestratedUpdateArgv(deps.args.slice(1))) return (await import("../update/orchestrated-entry")).runOrchestratedUpdate(deps.args.slice(1));
     // `ocx update --help` must print usage and exit WITHOUT side effects — running the
     // real self-update stops the proxy and drops in-flight routed streams (issue #168).
     if (hasHelpFlag(deps.args.slice(1))) {
@@ -811,7 +751,7 @@ const commandRunners: Record<string, CommandRunner> = {
   },
   ready: async deps => {
     // Fail-closed impossible-state guard: readyArgs is populated by the
-    // preparse block in src/cli/root.ts before maybeAutoRestoreCodexShim, so
+    // preparse block in src/cli/root.ts before maybeAutoRestoreCodexShimAsync, so
     // reaching here without it means dispatch diverged. Refuse with code 64
     // and perform NO I/O (no discovery/probe). process.exit is `never`,
     // narrowing below.
@@ -824,12 +764,12 @@ const commandRunners: Record<string, CommandRunner> = {
     // Reset first, like the service runner below: reading process.exitCode only
     // reports THIS command's outcome if nothing earlier in the process set it.
     process.exitCode = 0;
-    await handleProviderCommand(deps.args.slice(1));
+    const code = await runCliAction(() => handleProviderCommand(deps.args.slice(1)));
     // handleProviderCommand reports failure through process.exitCode, which it sets
     // from handleProviderRuntimeCommand. Returning a literal 0 here made index.ts
     // call process.exit(0) and erase it, so `ocx provider quota` against a stopped
     // proxy printed an error and still exited 0 (#2697).
-    return Number(process.exitCode ?? 0);
+    return code || Number(process.exitCode ?? 0);
   },
   account: async deps => {
     const { cmdAccount } = await import("./account");
@@ -838,10 +778,10 @@ const commandRunners: Record<string, CommandRunner> = {
   models: async deps => {
     const { handleModels } = await import("./models");
     process.exitCode = 0;
-    await handleModels(deps.args.slice(1));
+    const code = await runCliAction(() => handleModels(deps.args.slice(1)));
     // Same as the provider runner above: handleModels sets process.exitCode from
     // handleModelsRuntimeCommand, and a literal 0 discarded it (#2697).
-    return Number(process.exitCode ?? 0);
+    return code || Number(process.exitCode ?? 0);
   },
   alias: async deps => {
     const { handleAliasCommand } = await import("./alias");
@@ -860,8 +800,12 @@ const commandRunners: Record<string, CommandRunner> = {
     return await handleCompanionCommand(deps.args.slice(1), { findLiveProxy: deps.findLiveProxy });
   },
   route: async deps => {
+    if (deps.args[1] === "to") {
+      const { handleRouteToCommand } = await import("./route-to");
+      return await handleRouteToCommand(deps.args.slice(2), { findLiveProxy: deps.findLiveProxy });
+    }
     if (deps.args[1] !== "combo" && deps.args[1] !== "policy") {
-      console.error("Usage: ocx route <combo|policy> <subcommand>");
+      console.error("Usage: ocx route <to|combo|policy> <subcommand>");
       return 2;
     }
     if (deps.args[1] === "combo") {
@@ -875,6 +819,10 @@ const commandRunners: Record<string, CommandRunner> = {
   effort: async deps => {
     const { handleEffortCommand } = await import("./effort");
     return await handleEffortCommand(deps.args.slice(1), { findLiveProxy: deps.findLiveProxy });
+  },
+  fallback: async deps => {
+    const { handleFallbackCommand } = await import("./fallback");
+    return await handleFallbackCommand(deps.args.slice(1), { findLiveProxy: deps.findLiveProxy });
   },
   agent: async deps => {
     const { handleAgentCommand } = await import("./agent");
@@ -989,6 +937,10 @@ const commandRunners: Record<string, CommandRunner> = {
     }
     return await cmdClaude(deps.args.slice(1));
   },
+  codex: async deps => {
+    const { cmdCodex } = await import("./codex-launcher");
+    return await cmdCodex(deps.args.slice(1));
+  },
   opencode: async deps => {
     const { cmdOpencode } = await import("./opencode");
     return await cmdOpencode(deps.args.slice(1));
@@ -1012,6 +964,10 @@ const commandRunners: Record<string, CommandRunner> = {
   cmd: async deps => {
     const { handleCommandcodeCommand } = await import("./integrations");
     return await handleCommandcodeCommand(deps.args.slice(1));
+  },
+  telemetry: async deps => {
+    const { handleTelemetryCommand } = await import("./telemetry");
+    return await handleTelemetryCommand(deps.args.slice(1));
   },
   help: async () => {
     printUsage();
@@ -1197,14 +1153,6 @@ export async function dispatchCommand(head: CliHead, deps: CliDispatchDeps): Pro
     return 1;
   }
   return await runner(deps);
-}
-
-async function handleConnectedSyncCatalogWrite(
-  result: { catalogWritten: boolean; cacheSynced: boolean },
-  scope: RestartScope,
-): Promise<void> {
-  if (!result.catalogWritten && !result.cacheSynced) return;
-  await handleRestartScopeAfterWrite(scope, console);
 }
 
 async function reconcileClientJournalBeforeLifecycle(

@@ -28,10 +28,11 @@ import {
   resolveAnthropicMessagesUrl,
 } from "../anthropic";
 import { applyAnthropicClientIdentity, hasObservedAnthropicClientIdentity, type AnthropicClientIdentity } from "./client-identity";
-import { bindAnthropicAccountMetadata } from "./account-metadata";
+import { bindAnthropicAccountMetadata, extractAnthropicCallerSessionId } from "./account-metadata";
 import { shouldPreserveNativeClientPreamble } from "./native-client-preamble";
 import { allowlistAnthropicBetas } from "./beta-allowlist";
 import { pairAnthropicBetaBody } from "./beta-body-pairs";
+import { applyAnthropicNativeCacheTtlDefault, resolveAnthropicCacheRetention } from "./cache-retention";
 export { contextManagementForWire } from "./beta-body-pairs";
 
 /**
@@ -90,6 +91,8 @@ export interface AnthropicMessagesPassthroughOptions {
   providerAccountUuid?: string;
   /** Internal request-local handle; never part of the serialized Messages body. */
   clientIdentity?: AnthropicClientIdentity;
+  /** Optional conversation/session key for deterministic per-conversation X-Claude-Code-Session-Id. */
+  sessionKey?: string | null;
 }
 
 /** The allowlisted copy of `body` with `model` set to the wire model. Shallow: nothing is cloned. */
@@ -156,6 +159,7 @@ function mapOAuthContentBlocks(blocks: unknown[], mapBlock: (block: Rec) => Rec)
  * The Claude OAuth request shape the adapter produces, applied to a Messages body: the Claude
  * Code identity as the first system block, and declared client tool names under the OAuth
  * prefix — in declarations, choices, uses and typed references, including tool-result content.
+ * An observed Claude Code client keeps its own tool names (no rename, an empty reverse map).
  * Copy-on-write; arguments, schemas, unknown containers and cache markers stay opaque.
  * Ambiguous original or wire names are refused before any history is rewritten.
  */
@@ -163,8 +167,13 @@ export function anthropicOAuthWireBody(body: Rec, clientIdentity?: AnthropicClie
   const out: Rec = { ...body };
   const toolNames = new Map<string, string>();
   const owners = new Map<string, string>();
+  // An observed Claude Code client already sends the tool names its own OAuth login uses. The
+  // prefix would only hide them from first-party features keyed by tool name, such as auto
+  // mode's server-side review (`safeguards`), which then reviews none of the client's calls.
+  const keepClientToolNames = hasObservedAnthropicClientIdentity(clientIdentity);
+  const prefixed = (name: string): string => keepClientToolNames ? name : applyClaudeToolPrefix(name);
   const wireName = (name: string): string => {
-    const wire = applyClaudeToolPrefix(name);
+    const wire = prefixed(name);
     const owner = owners.get(wire);
     if (owner !== undefined && owner !== name) throw new Error("tool names collide under the Claude OAuth tool prefix");
     owners.set(wire, name);
@@ -210,10 +219,10 @@ export function anthropicOAuthWireBody(body: Rec, clientIdentity?: AnthropicClie
   for (const name of declared) {
     if (typedNames.has(name)) throw new Error(inlineTypedNames.has(name)
       ? "inline typed and client tool names collide" : "typed and client tool names collide");
-    if (typedNames.has(applyClaudeToolPrefix(name))) throw new Error("typed and client wire tool names collide");
+    if (typedNames.has(prefixed(name))) throw new Error("typed and client wire tool names collide");
     wireName(name);
   }
-  const renames = (name: unknown): name is string => typeof name === "string" && declared.has(name) && applyClaudeToolPrefix(name) !== name;
+  const renames = (name: unknown): name is string => typeof name === "string" && declared.has(name) && prefixed(name) !== name;
   const mapDeclaration = (tool: unknown): unknown => isClientTool(tool) && renames(tool.name)
     ? { ...tool, name: wireName(tool.name) } : tool;
   if (Array.isArray(body.tools)) {
@@ -268,14 +277,14 @@ export function anthropicMessagesNativeWireBody(
 /**
  * Build the upstream request. Throws the adapter's own errors for a missing credential or a
  * malformed or unresolved base URL, and refuses an OAuth credential for any destination other
- * than first-party Anthropic. `config` is accepted for parity with the other passthrough
- * builders; no config key changes the wire today.
+ * than first-party Anthropic. `config.cacheRetention` decides the TTL of caller breakpoints
+ * that carry none (see applyAnthropicNativeCacheTtlDefault).
  */
 export function buildAnthropicMessagesPassthroughRequest(
   provider: OcxProviderConfig,
   modelId: string,
   body: Readonly<Record<string, unknown>>,
-  _config?: OcxConfig,
+  config?: OcxConfig,
   options: AnthropicMessagesPassthroughOptions = {},
 ): AnthropicMessagesPassthroughRequest {
   const oauth = provider.authMode === "oauth";
@@ -294,9 +303,12 @@ export function buildAnthropicMessagesPassthroughRequest(
   const url = resolveAnthropicMessagesUrl(provider);
   const native = anthropicMessagesNativeWireBody(provider, modelId, body, options);
   const { strippedOpaqueState, oauthToolNames } = native;
-  const wireBody = oauth ? bindAnthropicAccountMetadata(native.wireBody, options.providerAccountUuid) : native.wireBody;
+  const ttlBody = applyAnthropicNativeCacheTtlDefault(
+    native.wireBody, resolveAnthropicCacheRetention(config?.cacheRetention, provider));
+  const wireBody = oauth ? bindAnthropicAccountMetadata(ttlBody, options.providerAccountUuid) : ttlBody;
   const headers = anthropicBaseRequestHeaders(wireBody.stream === true);
-  if (oauth) applyAnthropicOAuthAuth(headers, provider.apiKey);
+  const resolvedSessionKey = options.sessionKey?.trim() || extractAnthropicCallerSessionId(body);
+  if (oauth) applyAnthropicOAuthAuth(headers, provider.apiKey, resolvedSessionKey);
   else applyAnthropicKeyAuth(headers, provider);
   // Operator-configured provider headers apply exactly as the adapter applies them.
   if (provider.headers) {

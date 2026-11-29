@@ -23,13 +23,28 @@ providers or is shadowed by another route, the row keeps its qualified ID so sel
 it still reaches the intended model. The qualified ID also stays when a built-in short
 alias would produce an unparseable synthetic Fast selector. Codex's own model catalog is unchanged.
 
+### Codex Pool-only policy
+
+`codexPool.poolOnly` (boolean, default `false`) limits automatic Pool selection to registered
+added accounts. With it on, the native main login is never selected by ordering, never kept as the
+active Pool account, and never used as the caller-main fallback; a manual pin on main is ignored.
+If no allowed account can serve, the request is refused. Account-qualified models (including
+`__main__`), Reserve models and Direct mode are explicit choices outside the policy. Paused,
+duplicate, entitlement and cooldown checks apply unchanged.
+Web-search and vision helpers that borrow a Codex login automatically follow the same rule: with
+only the native main login signed in, they treat Codex as unavailable while the policy is on.
+
+```json
+{"codexPool":{"poolOnly":true}}
+```
+
 ### Codex Pool low-quota protection
 
 `codexPool.lowQuotaProtection` applies only to stored Codex Pool accounts. The Desktop/main
 account keeps its separate 98% hard lock. The optional shape is:
 
 ```json
-{"codexPool":{"lowQuotaProtection":{"enabled":true,"threshold":80,"actions":{"pause":true,"notify":true},"windows":{"short":true,"weekly":true}}}}
+{"codexPool":{"lowQuotaProtection":{"enabled":true,"threshold":80,"actions":{"pause":true,"notify":true,"desktop":true},"windows":{"short":true,"weekly":true}}}}
 ```
 
 Absence or `enabled: false` disables it. `threshold` is a finite inclusive percentage from 1
@@ -52,16 +67,27 @@ With `notify`, the server writes a local log line with window and percentage but
 and records a bounded event. Authenticated `GET /api/codex-auth/low-quota-events` exposes only
 that server’s events, including account id, window, usage percentage, known reset time, timestamp,
 and status. The default status is `logged`: the alert reached the log and event history only.
-There is no desktop or OS notification. Each account/window logs once per server-local episode.
-If an injected notification sink fails, its failure is recorded and a later eligible observation
-can retry it; only a successful sink is marked `delivered`.
+Each account/window logs once per server-local episode.
+
+Optional `actions.desktop: true` (it requires `notify: true`) also hands each notice to the
+operating-system notifier of the machine running the proxy: `/usr/bin/osascript` on macOS, or
+`notify-send` from `/usr/bin`, `/usr/local/bin` or `/bin` on Linux. The notification names the account
+only by its pseudonymous log label (for example `p1a2b3c`), never its email, alias or id, and
+includes the window, usage, threshold and known reset time. Windows and hosts without a supported
+notifier keep the alert `logged`. `delivered` means the OS notifier accepted the notice; it cannot
+see whether the system's notification settings then hide it. A failed or timed-out notifier is
+recorded as `failed`; an eligible observation at least five minutes later can retry it, without
+repeating the log line. Turning `desktop` on or off
+applies to the next observation without a restart. A notice still in flight is cancelled at shutdown, and
+when the next quota observation detects that its episode ended (reset boundary, recovery,
+account removal or policy change); until then the notifier is bounded by a five-second timeout.
 
 ## Model resolution order
 
 opencodex resolves the requested model in this order:
 
 1. A configured `policy/<id>` or routing-profile alias, executing the policy evaluator and routing
-   the selected candidate. An unresolved `policy/<id>` falls through to the later rules.
+   the selected candidate. An unknown reserved `policy/<id>` fails before later rules.
 2. A configured `<account-selector>/<native-openai-model>` namespace, routed through exactly the
    mapped stored Codex account. An invalid or unavailable exact target fails closed.
 3. A canonical `combo/<id>` or configured combo alias. Canonical ids win before alias matching.
@@ -152,19 +178,30 @@ namespace, and cannot use reserved bare native families such as `gpt-*`, `o1-*`,
 | `allowMeteredTargets?` | `boolean` | `false` | Operator consent for local callers on a loopback-only proxy. A non-loopback listener disables this flag; configured-key and linked callers still need key consent. |
 | `strategy?` | `"failover" \| "round-robin" \| "random" \| "least-used" \| "reset-window" \| "jev"` | `"failover"` | Selection strategy. Target order is failover priority; weights shape round-robin and random draws; least-used follows recorded successes; reset-window follows the soonest quota reset; JEV makes one bounded decision for the initial eligible target and effort, then uses ordinary ordered fallback. |
 | `stickyLimit?` | `number` | `1` | Successful requests retained in one round-robin batch. Range 1–100. Applies only to round-robin. |
-| `cooldownMs?` | `number` | unset → upstream fallback (5 s for request-rate 429 codes `1302`/`1305`, otherwise 60 s) | Range 1–600000. When set, applies whenever no usable upstream `Retry-After` or Codex reset signal exists, including request-rate 429s; when unset, uses the upstream fallback. Upstream signals take precedence. An explicit upstream `Retry-After` is capped at 24 hours; reset-derived, configured, and fallback cooldowns are capped at 10 minutes. |
+| `cooldownMs?` | `number` | unset → 5 s for request-rate 429 codes `1302`/`1305`; 10 min for a spent usage window or provider-wide credential/billing failure; otherwise 60 s | Range 1–600000. When set, applies whenever no usable upstream `Retry-After` or Codex reset signal exists, including request-rate 429s; when unset, uses the upstream fallback. Upstream signals take precedence. An explicit upstream `Retry-After` is capped at 24 hours; reset-derived, configured, and fallback cooldowns are capped at 10 minutes. |
 | `waitForCooldownMs?` | `number` | `0` | Maximum wait for the earliest eligible cooling target on each selection attempt. Range 0–600000; an abort cancels the wait. A single-target combo with a nonzero wait holds the request up to this ceiling and retries the same target instead of failing immediately; if no target was ever dispatched the wait ends in `combo_unavailable`, otherwise the last upstream failure is returned. |
 | `cooldownWaitPolicy?` | `"before-last-resort"` | unset | Defers targets marked `lastResort`: they are used only when no normal target is available, for every strategy. `waitForCooldownMs` only adds the wait for a cooling normal target, so at its `0` default nothing waits and the last resort is used as soon as no normal target is available. The deferral and the ordinary wait share one `waitForCooldownMs` budget per selection attempt. Only that exact string opts in; `lastResort` is inert without it. |
 | `defaultEffort?` | `"low" \| "medium" \| "high" \| "xhigh" \| "max" \| "ultra" \| null` | unset | `defaultEffort` fills an absent `reasoning.effort` in fallback mode, or overrides valid caller effort in explicit force mode when the combo has a non-null default and the selected target has a known, nonempty supported ladder. If the target supports the configured value, it is retained; otherwise the highest supported rung at or below it is used, or the lowest supported rung when none is lower. Unknown or empty ladders omit the default. |
 | `defaultEffortMode?` | `"fallback" \| "force"` | `"fallback"` | Preserves caller precedence by default. Explicit force requires a valid non-null default, respects target capability and can increase cost and latency. `reasoningEffortMode` remains independent. |
-| `reasoningEffortMode?` | `"strict" \| "adaptive"` | `"strict"` | `"strict"` intersects all known target ladders, including empty ones; `"adaptive"` excludes empty ladders. Unknown ladders are catalog wildcards in both modes. At dispatch, explicit empty ladders remove effort/thinking controls in both modes; unknown ladders do so only in adaptive. `reasoning.summary` is preserved. Known nonempty targets retain their effort resolution, and target selection/order is unchanged. |
-| `imageInput?` | `"auto" \| "disabled"` | `"auto"` | `"auto"` publishes image only when every target supports images; `"disabled"` forces text-only (drops image from published modalities and rejects image-bearing requests before dispatch). |
+| `reasoningEffortMode?` | `"strict" \| "adaptive"` | `"strict"` | `"strict"` intersects all known target ladders, including empty ones; `"adaptive"` excludes empty ladders, then publishes the intersection or union of the remaining ladders according to `capabilityPolicy`. Unknown ladders are catalog wildcards in both modes. At dispatch, explicit empty ladders remove effort/thinking controls in both modes; unknown ladders do so only in adaptive. `reasoning.summary` is preserved. Union with adaptive effort maps unsupported caller effort to the highest supported rung at or below it, or to the lowest rung when the request is below the entire ladder. |
+| `jevEffortMode?` | `"decide" \| "client"` | `"decide"` | JEV only. `"decide"` applies the decision's effort to the first child and to that turn's tool-call continuations while the target still offers it, overriding the caller. The Combo advertises no reasoning effort levels in this mode, so the Codex model picker hides the effort control. `"client"` keeps the decision's target, advertises the ordinary Combo ladder, and applies ordinary Combo effort policy, including `defaultEffort` and `defaultEffortMode` (`"force"` still overrides the caller). Only `"client"` is stored. See [Shared limits, state, and statistics](/guides/combos/#shared-limits-state-and-statistics). |
+| `capabilityPolicy?` | `"intersection" \| "union"` | `"intersection"` | `"intersection"` publishes shared capabilities and the minimum target context window. `"union"` publishes combined capabilities and the minimum window. Union omits video. Both policies bound input and auto-compaction limits to the published window. Both publish the minimum `maxOutputTokens` only when every target declares a positive limit. |
+| `onUnservable?` | `"degrade" \| "reject"` | `"degrade"` | Union only. `"degrade"` can omit images or try the largest compatible window. `"reject"` returns HTTP 400 in those cases. Both settings reject audio when no target accepts it. |
+| `imageInput?` | `"auto" \| "disabled"` | `"auto"` | `"auto"` publishes image when all targets support it under `"intersection"` or any target supports it under `"union"`. `"disabled"` drops image support and rejects image requests before dispatch. |
 | `alias?` | `string` | — | Optional public model id in place of the canonical picker slug. |
 | `nativeAlias?` | `boolean` | `false` | Let a currently supported bare native id take precedence only for that unqualified id. Bare `gpt-5.6-*` ids use Codex Pool/Direct credentials. Account-qualified routes remain distinct. Provider-qualified routes such as `openai-apikey/gpt-5.6-*` use their configured API-key route and never fall through to the native alias. |
 | `displayName?` | `string` | — | Display-only catalog label, required and non-empty for a native alias. |
 | `decisionProvider?` | `string` | `"jev"` | `strategy: "jev"` only. `"jev"` (the same as omitting it, and stored as omission) is the TypeSafe decision service, valid without a provider row; any other value must name a configured provider with `adapter: "jev-decision"` and a full HTTPS decision `baseUrl` (any path) or a local HTTP `/systemone` endpoint. Userinfo, query strings, and fragments are refused. |
 | `decisionModel?` | `string` | unset | `strategy: "jev"` only, mutually exclusive with `decisionProvider`. An ordinary opencodex route (for example `ollama/qwen3:4b`) asked to pick one offered option as JSON. It runs with the selected provider's stored credentials, never the caller's, and cannot resolve to this combo, any JEV combo, or a `jev-decision` row. |
 | `decisionTimeoutMs?` | `number` | `4000` | `strategy: "jev"` only. Decision deadline before failing open, 1000–120000 ms. |
+| `decisionQuotaSignals?` | `boolean` | `false` | JEV only. Explicit `true` sends loaded advisory quota evidence to the selected backend; never changes hard eligibility or account selection. |
+| `decisionQuotaTiers?` | `{ moderate?: number; limited?: number; nearlyExhausted?: number }` | `{ limited: 70, nearlyExhausted: 90 }` | JEV only. Partial overrides merge with defaults; finite 0–100 values must be strictly ascending. `moderate` is absent unless explicit. Does not enable signals by itself. |
+| `sessionPin?` | `{ ttlMs: number, effort?: "pinned" \| "per-turn" }` | off | JEV only. Keeps an explicit client session on the target JEV chose while the session stays active. `ttlMs` is the idle window, 60000–86400000. `effort: "per-turn"` asks JEV to choose effort on reused turns with multiple efforts available. `jevEffortMode: "client"` skips that decision. `null` clears. See [Session pin for JEV](/guides/combos/#session-pin-for-jev). |
+
+Quota settings, privacy and unknown-pool semantics are described in
+[Advisory quota signals for JEV](/guides/combos/#advisory-quota-signals-for-jev).
+Omitted settings survive JEV API updates/rename; `null` clears, `false` disables signals without
+clearing tiers, and switching to another strategy removes both settings.
 
 ```json
 {
@@ -228,7 +265,8 @@ Ollama's `tev1` (Ollama 0.35+, `POST /v1/systemone`, no API key):
 }
 ```
 
-The row's `baseUrl` is the full decision endpoint and must end in `/systemone`; its model is
+The row's `baseUrl` is the full decision endpoint. Local plain-HTTP endpoints must end in
+`/systemone`; HTTPS endpoints may use their configured path, including `/v1/decisions`. Its model is
 `defaultModel`, else `models[0]` (a row with neither fails open without a request). Loopback needs
 the row's own explicit `allowPrivateNetwork: true`, and plain `http:` is accepted only for `localhost`
 or a loopback/RFC 1918/ULA address literal reached without a proxy. Only the row's own `apiKey` is
@@ -344,17 +382,17 @@ candidate ineligible. Per-request route-decision traces are recorded when a poli
 ### Catalog eligibility
 
 A combo remains directly routable even when it cannot be listed. `ocx sync`, `/v1/models`, and the
-Codex picker list it only when every target exposes capabilities that can be intersected:
+Codex picker require the following evidence to list it:
 
 - a positive `contextWindow`, from live metadata, registry hints, provider
   `modelContextWindows` / `contextWindow`, a known positive `maxInputTokens` on the member row,
   or — when the provider is known and enabled but every source still omits a window — a
   conservative 128,000-token fallback (clamped by `providerContextCaps` when set); and
 - a non-empty `inputModalities` intersection, treating an omitted member value as `["text"]`.
+  A combo with `capabilityPolicy: "union"` requires a non-empty published union, excluding video. See [Union capabilities](/guides/combos/#union-capabilities-capabilitypolicy).
 
-A target on a disabled provider (even with a complete discovery row), on an unknown provider with
-no discovery row, or targets with disjoint modalities, removes the combo from the catalog. Sync
-emits a summary warning and the dashboard marks it **Needs attention**. Add context metadata,
+A target on a disabled provider (even with a complete discovery row) or on an unknown provider
+with no discovery row removes the combo from the catalog. Intersection combos also require at least one shared modality. Sync emits a summary warning and the dashboard marks it **Needs attention**. Add context metadata,
 align modalities, or target models with discoverable compatible capabilities.
 
 ## Request history and routing analytics
@@ -381,6 +419,29 @@ prompt bodies, or provider secrets.
 CLI: `ocx logs history`, `ocx logs get <request-id>`,
 `ocx logs explain <request-id>`, `ocx logs rebuild-index`,
 `ocx logs index-status`, `ocx route policy list | show | dry-run | evaluate`.
+
+### Index validation and recovery
+
+An existing history index is checked in a read-only worker when first opened.
+History queries wait for that initial check without blocking the proxy's serving
+thread. Synchronous routing reads report busy during validation, so routing
+profiles apply their `unknownEvidence.health` policy. A successful small inline
+rebuild is usable immediately; a worker rebuild is checked before publication.
+
+After a successful check or rebuild, the next read at least five minutes later
+starts one background integrity check. Reads from the verified index continue
+during that check. Normal refreshes retain schema, source-identity and offset
+validation without a full synchronous scan, and an idle index starts no timer.
+Temporary check failures, such as a busy database or unavailable worker, leave
+the index intact and retry on a subsequent read after a 30-second backoff.
+An index that has not completed initial validation remains unavailable meanwhile.
+
+Detected corruption triggers automatic reconstruction from `usage.jsonl`, with
+one retry for an affected asynchronous history or analytics read. Closing or
+rebuilding the index discards old check results and waits for the scanner to
+release the file before replacing it. Validation and recovery never rewrite the
+canonical ledger. The initial check still takes time proportional to index size;
+later background checks run only when the index is used.
 
 ## Migration
 

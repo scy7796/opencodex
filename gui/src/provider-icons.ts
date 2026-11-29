@@ -16,6 +16,7 @@ const PROVIDER_ICON_ALIASES: Record<string, string> = {
   cursor: "cursor-color.svg",
   deepseek: "deepseek-color.svg",
   "dsh-account": "deepseek-color.svg",
+  "workbuddy-ai": "workbuddy-color.svg",
   /*
    * One mark for the merged Devin provider. `devin` is Cognition's cloud; the
    * former `devin-cli` row was folded into it (CLI-credential import is now
@@ -29,9 +30,11 @@ const PROVIDER_ICON_ALIASES: Record<string, string> = {
   fireworks: "fireworks-color.svg",
   github: "github-copilot-color.svg",
   "github-copilot": "copilot-color.svg",
+  "m365-copilot": "copilot-color.svg",
   "gitlab-duo": "gitlab-duo-color.svg",
   google: "gemini-color.svg",
   "google-antigravity": "antigravity-color.svg",
+  "antigravity-acp": "antigravity-color.svg",
   "google-vertex": "gemini-color.svg",
   groq: "groq-color.svg",
   huggingface: "huggingface-color.svg",
@@ -130,6 +133,7 @@ const PROVIDER_DISPLAY_NAMES: Record<string, string> = {
   openai: "OpenAI (Codex login)",
   "openai-apikey": "OpenAI API",
   "azure-openai": "Azure OpenAI",
+  "antigravity-acp": "Antigravity CLI (ACP)",
  "cloudflare-ai-gateway": "Cloudflare AI Gateway",
   "cloudflare-workers-ai": "Cloudflare Workers AI",
   cline: "Cline",
@@ -144,6 +148,7 @@ const PROVIDER_DISPLAY_NAMES: Record<string, string> = {
   deepseek: "DeepSeek",
   zed: "Zed",
   "dsh-account": "DeepSeek Account (DSH)",
+  "workbuddy-ai": "WorkBuddy AI",
   // "Devin", not the registry's "Cognition (Devin/Windsurf)". This label sits in
   // a narrow provider rail beside one-word names like Cursor and Kimi, and the
   // long form is the registry's disambiguation for an add-provider list, not a

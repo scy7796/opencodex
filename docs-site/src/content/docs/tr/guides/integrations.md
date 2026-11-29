@@ -7,6 +7,8 @@ description: Kontrol panelinden OpenCode, Pi, OMP, Hermes, OpenClaw, Kimi Code, 
 yapılandırma dosyasına yazar ve tekrar kaldırır. On sekiz istemci bu şekilde
 çalışır, her biri bir anahtarla:
 
+Windows'ta mutlak yol gerektiren geçersiz kılmalar bir sürücü harfi (`C:\Users\me\client`) veya UNC paylaşımı (`\\server\share\client`) içermelidir. Geçerli sürücüye bağlı `\Users\me\client` ve `/client/config` biçimleri reddedilir. `~` desteği belgelenmiş seçiciler bunu etkin ev dizinine göre genişletir; Gentle Shell `~` işaretini genişletmez.
+
 | İstemci | Yapılandırma dosyası | Format | Değişiklik ne zaman geçerli olur? | Kimlik bilgisi |
 |---|---|---|---|---|
 | OpenCode | `~/.config/opencode/opencode.json` | JSON | sonraki doğrudan başlatmada | `OPENCODEX_OPENCODE_API_KEY` |
@@ -25,7 +27,7 @@ yapılandırma dosyasına yazar ve tekrar kaldırır. On sekiz istemci bu şekil
 | omo | `~/.omo/agent/models.json` | JSON | yeni oturumlarda | geri döngü yer tutucusu |
 | Cline CLI | `~/.cline/data/settings/providers.json` + `models.json` | JSON | kapatıp yeniden başlattıktan sonra | yalnızca loopback |
 | Kilo | `~/.config/kilo` altında ilk bulunan `kilo.jsonc`, `kilo.json`, `opencode.jsonc`, `opencode.json` veya `config.json` (`XDG_CONFIG_HOME` bu dizini taşır; hiçbiri yoksa `kilo.jsonc` oluşturulur) | JSONC | yeni oturumlarda | `OPENCODEX_KILO_API_KEY` |
-| Command Code | `~/.commandcode/providers.json` (Windows’ta varsayılan ana dizin kullanılırken: `HOME ?? USERPROFILE` değerini yalnızca boş veya sırf boşluklardan oluşmayan mutlak bir Windows yoluysa kullanır, aksi halde `homedir()` kullanılır; ayrıca verilen ana dizin korunur; sonuna `.commandcode\providers.json` eklenir) | JSON | Command Code'un sonraki başlatılmasında | yok — anahtarsız geri döngü (`apiKey: false`) |
+| Command Code | `~/.commandcode/providers.json` (Windows’ta varsayılan ana dizin kullanılırken: `HOME ?? USERPROFILE` değerini yalnızca boş veya sırf boşluklardan oluşmayan mutlak bir Windows yoluysa kullanır, aksi halde `homedir()` kullanılır; ayrıca verilen ana dizin korunur; sonuna `.commandcode\providers.json` eklenir) | JSON | Command Code'un sonraki başlatılmasında | yok — anahtarsız geri döngü (`apiKey: false`); masaüstü uygulaması kendi oturum açmasını gerektirir ve opencodex `auth.json` dosyasına hiçbir zaman yazmaz |
 | Factory Droid | `~/.factory/settings.json` (`%USERPROFILE%\.factory\settings.json` Windows'ta) | JSON | dosya değişince hemen | anahtarsız geri döngü |
 
 Desteklenen akıl yürütme düzeylerine sahip GJC modelleri, GJC'nin düzey seçimi sunabilmesi için `reasoning: true`, `thinking.levels` ve `compat.supportsReasoningEffort` alanlarını dışa aktarır. Yerel Codex modelleri, katalogda belirtilmese bile standart düzeylerini alır. Bilinen düzeyi olmayan modellerde bu alanlar bulunmaz. `none` düzey göndermez ve `ultra` gönderimde `max` düzeyine dönüşür; bu yüzden seçeneklerde yer almazlar. Model seçeneklerini güncellemek için entegrasyonu yenileyin.
@@ -157,11 +159,11 @@ normalleştirilebilir. İstisna, JSON'un birebir yeniden yazamayacağı şeylerd
 büyük bir tam sayı ya da sıfıra çökecek kadar küçük bir sayı), `-0`, aynı
 nesnede iki kez yazılmış bir anahtar veya 1000 seviyeden derin iç içe geçme —
 bu durumda anahtar kilitlenir, böylece
-hiçbir şey sessizce değiştirilmez veya düşürülmez. **OMP** de yanındaki
-düzenlemelerden etkilenmez, ama başka bir nedenle: writer'ı yalnızca kendi
-`providers.opencodex` aralığını bayt bayt yamalar, dosyanın geri kalanı hiçbir
-zaman yeniden yazılmaz. Yorum taşıyabilen diğer biçimlerde (Hermes, OpenClaw,
-Kimi Code, gjc, MiniMax Code, Raycast — bütün belge olarak yazılan YAML, JSON5 ve TOML) veya
+hiçbir şey sessizce değiştirilmez veya düşürülmez. **OMP**, **DSH**, **Hermes** ve **Kimi Code** de yanındaki
+düzenlemelerden etkilenmez, ama başka bir nedenle: writer'ları yalnızca kendi
+yönetilen aralıklarını bayt bayt yamalar, dosyanın geri kalanı hiçbir
+zaman yeniden yazılmaz. Yorum taşıyabilen diğer biçimlerde (OpenClaw,
+gjc, MiniMax Code, Raycast — bütün belge olarak yazılan YAML ve JSON5) veya
 kendi girdilerimiz düzenlenmişse, anahtar kilitlenir ve hangi düzenlemelerin
 size ait olduğunu tahmin etmek yerine devre dışı bırakmayı reddeder.
 
@@ -179,23 +181,27 @@ bir Aside profilinde onaylama, yönetilen belge değişmese bile profilin eşitl
 
 Dosya siz inceledikten sonra değişirse yazma işlemi eski plan nedeniyle reddedilir. İletişim kutusu
 eski planı güncel planla değiştirir ve yeniden açıkça onaylamanızı ister; yazma işlemini hiçbir zaman
-otomatik olarak yeniden denemez. Önizleme geçici olarak kullanılamıyorsa sayfayı normal şekilde
-yenileyin ve işlemi yeniden başlatın.
+otomatik olarak yeniden denemez. Önizleme henüz model kataloğu yüklenmediğini bildirirse
+iletişim kutusu açık kalır ve **Kataloğu yükle ve yeniden dene** seçeneğini sunar: entegrasyon listesini
+yeniden okur ve planı tekrar ister.
 
 Aside, aynı önizleme ve onay akışını bir defada seçili tek bir profil için kullanır. **Tüm profilleri
-eşitle** ayrı bir toplu işlem olarak kalır ve tek bir birleşik önizlemeye bağlı değildir.
+eşitle** ayrı bir toplu işlem olarak kalır ve tek bir birleşik önizlemeye bağlı değildir. Bir plan yalnızca bir profilin dosyasını
+anlatır; bu yüzden çakışmadaki Aside genel bakış kartı **Profil seç** sunar ve blok o profilin
+sayfasında değiştirilir.
 
 ## Dürüstçe ne beklenmeli?
 
 **Biçimlendirme genellikle korunmaz.** Uygulama işlemi bir yapılandırmayı
-ayrıştırır ve geri yazar, bu nedenle JSON, JSON5 ve TOML yeniden
-biçimlendirilebilir ve JSON5 veya TOML içindeki yorumlar kaybolur. OMP ve DSH
-istisnadır: OMP YAML yazıcısı yalnızca `providers.opencodex` bölümünü yamalar.
+ayrıştırır ve geri yazar, bu nedenle JSON ve JSON5 yeniden
+biçimlendirilebilir ve JSON5 içindeki yorumlar kaybolur. OMP, DSH, Hermes ve Kimi Code
+istisnadır: OMP ve Hermes YAML yazıcıları yalnızca `providers.opencodex` bölümünü yamalar.
 DSH yazıcısı, Desktop profili varsa `$DSH_HOME/profiles/desktop/cordis.patch.yml` içindeki
 `[id=llm-pi-ai].config.providers.opencodex` satırını, profil yoksa
 `$DSH_HOME/settings.yaml` içindeki `llm-pi-ai.providers.opencodex` bölümünü yamalar;
 ilgisiz sağlayıcı yorumlarını ve biçimlendirmesini bayt bayt korur. Bu tam
 kaynak aralığı güvenli bir şekilde tanımlanamazsa işlem bunun yerine reddeder.
+Kimi Code yazıcısı `config.toml` içinde yalnızca kendi `[providers.opencodex]` ve `[models."opencodex/…"]` tablolarını değiştirir, yorumları ve `[[hooks]]` tablolarını korur; bu tablolar başka bir biçimde yazılmışsa reddeder.
 Diğer istemciler için önceki dosya baytlarına ihtiyacınız olduğunda Geri
 Yükle'yi kullanın: anlık görüntü birebir bir kopyadır.
 
@@ -366,3 +372,19 @@ ocx integration client enable --client kilo
 ## Factory Droid
 
 Factory Droid, `~/.factory/settings.json` dosyasını (Windows'ta `%USERPROFILE%\.factory\settings.json`) kullanır. `ocx integration client enable --client droid` komutuyla açıkça etkinleştirin, ardından `/model` içinde özel bir model seçin. Yönetilen satırlar anahtarsızdır ve yalnızca geri döngü bağlantısında çalışır. Devre dışı bırakma yönetilen satırları kaldırır; Undo kaydedilen baytları geri yükler. Eski `config.json` dosyasında OpenCodex satırları varsa veya `settings.local.json`, `customModels` değerini geçersiz kılıyorsa etkinleştirmeden önce çakışmayı giderin. [Factory BYOK belgelerine](https://docs.factory.ai/model-independence/byok) bakın.
+
+## Hermes / Command Code: model names
+
+Hermes and Command Code support `--model-names alias|routed` (API: `modelNames`).
+The default is `routed`, independent of `preferModelAliasIds`. A connection
+stores its mode; later Apply without the option preserves it. Alias mode uses
+only provider-qualified aliases that the router proves equivalent; missing,
+unsafe or colliding aliases fall back to routed keys. Combos keep their keys.
+Removed/renamed aliases migrate on the next successful managed refresh, with
+foreign-edit refusal. Named Hermes profiles need explicit Apply.
+
+`ocx export --client hermes --model-names alias --json` previews a current
+already loaded catalog without writing client files or managed state; a cold or
+stale catalog returns unavailable. Explicit `--out` writes an export artifact.
+See the [English integration guide](/guides/integrations/#opt-in-alias-model-names)
+for the canonical workflow.

@@ -2,8 +2,8 @@
  * Whether a settled Messages route may take the managed native Messages lane (PF-08).
  *
  * PURE: reads the route, the body's structure and config, and nothing else. The Messages ingress,
- * `count_tokens` and the protocol planner (`src/protocols/plan-snapshot.ts`) all ask here, so a
- * preview, a count and the real send cannot disagree about the lane.
+ * `count_tokens` and the protocol planner (`src/protocols/plan-snapshot.ts`) all ask here;
+ * previews and counts remain conservative when runtime availability is unknown.
  */
 import { anthropicBodyElidesBlockedSkill } from "../claude/inbound";
 import { isClaudeWebSearchToolName } from "../claude/outbound";
@@ -13,7 +13,9 @@ import { credentialDomainFor } from "../protocols/opaque-state";
 import { resolveProtocolSettings } from "../protocols/settings";
 import type { RouteResult } from "../router";
 import type { OcxConfig } from "../types";
+import { isAdvisorDestination } from "./advisor-destination";
 import { configuredAnthropicInstance } from "../providers/anthropic-instance";
+import { isCommandCodeDecisionRoute } from "../providers/command-code-decision-models";
 import { requiresVisionPreprocessing } from "../vision";
 import { resolvePinnedEffort } from "./effort-policy";
 
@@ -29,6 +31,7 @@ export type NativeMessagesDeclineReason = Extract<
   | "fast-row"
   | "vision-preprocessing"
   | "bridge-only-policy"
+  | "compatibility-reject"
 >;
 
 /** Request facts the body cannot carry. */
@@ -48,6 +51,8 @@ export interface NativeMessagesSelector {
    * and judges OAuth from config alone.
    */
   oauthFailoverQuorum?: boolean;
+  /** Runtime sidecar plan availability; absent for config-only callers. */
+  webSearchBackendAvailable?: boolean;
 }
 
 type Rec = Record<string, unknown>;
@@ -59,8 +64,7 @@ function isRec(value: unknown): value is Rec {
  * Whether the bridge could hand this request to the web-search sidecar: a `web_search*` server
  * tool the tool choice does not exclude, with the sidecar not disabled in the Claude replay config
  * (`buildClaudeReplayConfig` merges `claudeCode.webSearchSidecar` over the global block). Whether
- * a backend credential then exists is decided at dispatch and is not read here, so this errs
- * toward the bridge, which is today's behavior for every such request.
+ * a backend credential exists is supplied separately by the sending ingress.
  */
 function webSearchSidecarMayEngage(body: Readonly<Rec>, config: OcxConfig): boolean {
   const sidecar = { ...config.webSearchSidecar, ...config.claudeCode?.webSearchSidecar };
@@ -89,7 +93,12 @@ function bridgeOnlyPolicyApplies(
 ): boolean {
   if (resolvePinnedEffort(route, selector.routeSelector, config) !== undefined) return true;
   if (anthropicBodyElidesBlockedSkill(body, selector.claudeCode ?? config.claudeCode)) return true;
-  return webSearchSidecarMayEngage(body, config);
+  const advisorModel = typeof config.advisor?.model === "string" ? config.advisor.model.trim() : "";
+  const isSelfAdvisorRoute = advisorModel !== "" && isAdvisorDestination(route, config, advisorModel);
+  // Preserve explicit managedMessagesNativeOAuth first-party OAuth wire fidelity; only decline
+  // native Messages for advisor on API-key / local routes (OAuth default already uses the bridge).
+  if (route.provider.authMode !== "oauth" && config.advisor?.enabled === true && advisorModel !== "" && !isSelfAdvisorRoute) return true;
+  return selector.webSearchBackendAvailable !== false && webSearchSidecarMayEngage(body, config);
 }
 
 /**
@@ -136,6 +145,8 @@ export function nativeMessagesDeclineReason(
   if (!resolveProtocolSettings(config, route.providerName).rollout.managedMessagesNative) return "rollout-disabled";
   const provider = route.provider;
   if (provider.adapter !== "anthropic") return "cross-wire-ir";
+  // Command Code decision models are not chat models (#8997); the bridged path refuses them.
+  if (isCommandCodeDecisionRoute(provider, route.modelId)) return "compatibility-reject";
   const credentialDecline = credentialDeclineReason(route, config, selector);
   if (credentialDecline) return credentialDecline;
   if (route.combo || route.routeKind === "combo" || route.routeKind === "policy") return "combo-or-policy-route";

@@ -9,6 +9,7 @@ import {
 import { abortRestoreTrashJobAsync } from "../storage/restore-job";
 import { stopStorageCleanupScheduler } from "../storage/policy-scheduler";
 import { runDrainStartHooks, runOptionalShutdownHooks } from "../lib/optional-shutdown-hooks";
+import { OPTIONAL_SHUTDOWN_GRACE_MS } from "../lib/shutdown-budget";
 import { stopStateStoreSweeper } from "../lib/state-store-sweeper";
 import {
   cancelQueuedStorageWorkerSpawns,
@@ -64,6 +65,8 @@ let serverStartupReleaseFlights = new WeakMap<ReturnType<typeof Bun.serve>, Prom
 let releaseServerStartupLifecycleImpl: typeof releaseNativeMainStartupLifecycle = releaseNativeMainStartupLifecycle;
 
 export function setServerRef(server: ReturnType<typeof Bun.serve> | undefined): void { _serverRef = server; }
+/** The port the main listener is actually bound to, or null before it serves. */
+export function boundServerPort(): number | null { return _serverRef?.port ?? null; }
 /**
  * Legacy/test-only drain control. Production scoped operations must use a lease,
  * while process shutdown uses the irreversible shutdown latch.
@@ -476,13 +479,25 @@ export function trackStreamLifetime(
   registerTurn(ac, lease);
   const reader = body.getReader();
   let closed = false;
+  let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
+  // A drain aborts the turn's controller; many callers pass a fresh one nothing else listens to,
+  // so the tracked stream itself has to stop.
+  const onAbort = () => {
+    if (closed) return;
+    // Stop the stream before the caller's onDone runs, so a throwing callback cannot leave it open.
+    reader.cancel(ac.signal.reason).catch(() => {});
+    try { streamController?.error(ac.signal.reason); } catch { /* already closed */ }
+    finish();
+  };
   const finish = () => {
     if (closed) return;
     closed = true;
+    ac.signal.removeEventListener("abort", onAbort);
     unregisterTurn(ac);
     onDone?.();
   };
-  return new ReadableStream<Uint8Array>({
+  const tracked = new ReadableStream<Uint8Array>({
+    start(controller) { streamController = controller; },
     async pull(controller) {
       try {
         const { done, value } = await reader.read();
@@ -499,11 +514,16 @@ export function trackStreamLifetime(
       reader.cancel(reason).catch(() => {});
     },
   });
+  // After registerTurn, so the lease's own abort listener (release the turn) runs first. A
+  // controller registerTurn already aborted (a settled lease) keeps its previous behaviour.
+  ac.signal.addEventListener("abort", onAbort, { once: true });
+  return tracked;
 }
 
 export async function drainAndShutdown(
   server: ReturnType<typeof Bun.serve> | undefined,
   timeoutMs: number,
+  beforeListenerStop?: () => undefined,
 ): Promise<boolean> {
   const s = server ?? _serverRef;
   let shutdownSucceeded = true;
@@ -556,7 +576,7 @@ export async function drainAndShutdown(
     // Optional subsystems (Compatibility Lab today, anything added later) tear themselves
     // down through hooks registered at activation. A process that never activated one runs
     // nothing here and never loads its module graph.
-    runOptionalShutdownHooks();
+    if (!(await runOptionalShutdownHooks({ deadlineMs: deadline + OPTIONAL_SHUTDOWN_GRACE_MS }))) shutdownSucceeded = false;
     stopStateStoreSweeper();
     // The overlay reconciler is owner-scoped: the startServer stop override
     // releases THIS server's lease through runListenerShutdown →
@@ -589,7 +609,13 @@ export async function drainAndShutdown(
     setStorageCleanupPolicyJobLiveApply(null);
   } finally {
     try {
-      await stopServerListener(s);
+      // Signal cleanup restores owned client routing while this listener still owns its port.
+      // Cleanup is synchronous only; a throw still releases listener and startup ownership.
+      try {
+        beforeListenerStop?.();
+      } finally {
+        await stopServerListener(s);
+      }
     } finally {
       await releaseServerStartupLifecycle(s);
       // shutdownDraining is a process-lifetime latch. A stopped server must

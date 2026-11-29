@@ -1,4 +1,6 @@
 import * as z from "zod/v4";
+import { EXPORT_CLIENT_IDS } from "../../clients/client-ids";
+import { accountAutoPausePolicySchema, accountPauseDetailsSchema } from "./account-auto-pause";
 import { anthropicAccountPoolSchema } from "./anthropic-account-pool";
 import { join } from "node:path";
 import { isValidProviderName } from "../provider-name";
@@ -12,6 +14,7 @@ import {
   normalizeNonBlankStringArray,
   normalizeAutoReviewModelOverrides,
   modelCapabilitiesConfigError,
+  providerInputModalitiesConfigError,
   contextTierRecordConfigError,
   mergeModelCapabilities,
 } from "../provider-validation";
@@ -25,8 +28,10 @@ import { providerEgressConfigError } from "../../lib/provider-egress";
 import { redactSecretString } from "../../lib/redact";
 import {
   MODEL_ADAPTER_OVERRIDE_ALLOWED,
+  OCX_VIDEO_APIS,
   pinnedWireAdapter,
   PROVIDER_WEB_SEARCH_BRIDGE_BACKENDS,
+  THINKING_DISPLAY_VALUES,
   UPSTREAM_HTTP_VERSION_VALUES,
   type OcxProviderConfig,
   type OcxConfig,
@@ -38,6 +43,7 @@ import { getProviderRegistryEntry, providerMatchesRegistryTransport, providerMod
 import { resolveOpenAiVirtualModel } from "../../providers/openai-virtual-models";
 import { COST4_RATE_KEYS, isValidCost4Rate, isValidPromptLengthPricing, copyPromptLengthPricing } from "../../usage/user-cost-overlays";
 import { MAX_COST4_RATE } from "../../usage/expected-prices";
+import { isValidCreditPriceBound } from "../../usage/credit-billing";
 import {
   DECLARABLE_HOSTED_TOOL_TYPES,
   declaredUnsupportedHostedTools,
@@ -151,6 +157,29 @@ const requestPacingSchema = z.object({
   || (value.models !== undefined && Object.keys(value.models).length > 0), {
   message: "enabled request pacing needs a provider, model, or key rule, or round-robin selection",
 });
+
+/** Upper bounds for provider-scoped upstream budgets: the largest setTimeout delay, in ms. */
+export const PROVIDER_CONNECT_TIMEOUT_MAX_MS = 2_147_483_647;
+export const PROVIDER_STALL_TIMEOUT_MAX_SEC = 2_147_483;
+
+/**
+ * Validate provider-scoped `connectTimeoutMs` / `stallTimeoutSec` on a strict write. Absent is
+ * valid (inherit the global value); otherwise each must be an integer from 0 (disabled for this
+ * provider) to its maximum. Returns null when valid, else a human-readable error.
+ */
+export function providerTimeoutOverrideConfigError(provider: Record<string, unknown>): string | null {
+  for (const [field, max] of [
+    ["connectTimeoutMs", PROVIDER_CONNECT_TIMEOUT_MAX_MS],
+    ["stallTimeoutSec", PROVIDER_STALL_TIMEOUT_MAX_SEC],
+  ] as const) {
+    const value = provider[field];
+    if (value === undefined) continue;
+    if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > max) {
+      return `${field} must be an integer from 0 to ${max}`;
+    }
+  }
+  return null;
+}
 
 export function requestPacingConfigError(value: unknown): string | null {
   if (value === undefined) return null;
@@ -299,14 +328,38 @@ const providerNoProxySchema = z.unknown().superRefine((value, ctx) => {
 }).transform(value => value as string | string[] | undefined);
 
 /**
+ * A provider's hosted-tool denial list, validated against a closed vocabulary rather than
+ * accepted as free strings. The provider schema ends in `.passthrough()`, so a misspelled
+ * `web_serch` would otherwise be accepted, persisted, and strip nothing -- leaving the
+ * operator with the upstream 400 the field was set to prevent, and no message saying why
+ * (the `codexToolMode` lesson, #2106).
+ */
+function hostedToolDenialSchema(field: string) {
+  return z.array(z.string().min(1))
+    .transform(normalizeNonBlankStringArray)
+    .refine(
+      tools => tools.every(tool => DECLARABLE_HOSTED_TOOL_TYPES.has(tool)),
+      { message: `${field} accepts only hosted tool types: ${[...DECLARABLE_HOSTED_TOOL_TYPES].join(", ")}` },
+    )
+    .optional();
+}
+
+/**
  * Zod schema for one provider entry: known fields are validated strictly while unknown
  * fields pass through (preserved for runtime extensions).
  */
 export const providerConfigSchema = z.object({
+  accountAutoPause: accountAutoPausePolicySchema.optional(),
+  apiKeyPool: z.array(z.object({ id: z.string(), key: z.string(), label: z.string().optional(), addedAt: z.number().optional(), disabled: z.boolean().optional(), pauseRevision: z.string().optional(), pauseDetails: accountPauseDetailsSchema.optional() }).passthrough()).optional(),
   anthropicAccountPool: anthropicAccountPoolSchema,
+  anthropicImageContextRecovery: z.boolean().optional(),
   // Raw diagnostics/writes reject malformed provenance; tolerant loads preserve the custom row.
   anthropicOAuthInstance: z.literal("anthropic2").optional().catch(undefined),
   modelCapabilities: modelCapabilitiesSchema.optional(),
+  inputModalities: z.unknown().superRefine((value, ctx) => {
+    const error = providerInputModalitiesConfigError(value);
+    if (error) ctx.addIssue({ code: "custom", message: error });
+  }).optional().transform(value => value as OcxProviderConfig["inputModalities"]),
   modelContextTiers: z.unknown().superRefine((value, ctx) => {
     const error = contextTierRecordConfigError(value);
     if (error) ctx.addIssue({ code: "custom", message: error });
@@ -317,6 +370,8 @@ export const providerConfigSchema = z.object({
   // load silently and then be ignored at selection time, which reads as a broken feature
   // rather than a rejected setting.
   apiKeyPoolStrategy: z.enum(["round-robin", "fill-first", "quota"]).optional(),
+  // Strict writes reject invalid modes; load degradation removes invalid hand edits.
+  cacheAffinity: z.enum(["auto", "session", "turn", "off"]).optional(),
   autoReviewModel: autoReviewModelSchema.optional(),
   autoReviewModelOverrides: autoReviewModelOverridesSchema.optional(),
   adapter: z.string().min(1),
@@ -324,6 +379,8 @@ export const providerConfigSchema = z.object({
   tlsProfile: z.literal("antigravity-browser").optional(),
   alias: z.string().optional(),
   modelAliases: z.record(z.string(), z.string()).optional(),
+  // Grammar is checked by sanitizeAliasesForLoad and the alias-template route (#7705).
+  aliasTemplate: z.string().optional(),
   modelDisplayNames: modelDisplayNamesSchema.optional(),
   defaultAliases: z.boolean().optional(),
   initialModelSelection: z.object({
@@ -333,10 +390,14 @@ export const providerConfigSchema = z.object({
     modelCount: z.number().int().nonnegative().optional(),
   }).optional().catch(undefined),
   requestPacing: requestPacingSchema.optional().catch(undefined),
+  // Provider-scoped header/body budgets; a malformed hand edit degrades to "inherit the global".
+  connectTimeoutMs: z.number().int().min(0).max(PROVIDER_CONNECT_TIMEOUT_MAX_MS).optional().catch(undefined),
+  stallTimeoutSec: z.number().int().min(0).max(PROVIDER_STALL_TIMEOUT_MAX_SEC).optional().catch(undefined),
   mcpMaxTools: z.number().int().positive().optional(),
   mcpMaxSchemaBytes: z.number().int().positive().optional(),
   mcpMaxResultBytes: z.number().int().positive().optional(),
   apiKeyTransport: z.enum(["x-api-key", "bearer"]).optional(),
+  anthropicOAuthUserInstructions: z.boolean().optional(),
   responsesPath: z.string().min(1).optional(),
   chatCompletionsPath: z.string().min(1).optional(),
   statelessResponses: z.boolean().optional(),
@@ -344,6 +405,7 @@ export const providerConfigSchema = z.object({
   requiresPairedResponsesToolResults: z.boolean().optional(),
   annotateEmptyToolOutputs: z.boolean().optional(),
   foldDeveloperRoleToSystem: z.boolean().optional(),
+  singleLeadingSystemMessage: z.boolean().optional(),
   fastWire: fastWireSchema.nullable().optional(),
   responseTierAuthoritative: z.boolean().optional(),
   fastEnabled: z.boolean().optional(),
@@ -351,17 +413,24 @@ export const providerConfigSchema = z.object({
   inferContextWindow: z.boolean().optional(),
   modelSupportsServiceTier: z.record(z.string().min(1), z.boolean()).optional(),
   modelSuppressSyntheticMax: z.record(z.string().min(1), z.boolean()).optional(),
+  // Validated against a closed vocabulary here as well as at the write boundaries, so a
+  // hand-edited typo cannot load silently and leave the operator with the built-in display (#8363).
+  thinkingDisplay: z.enum(THINKING_DISPLAY_VALUES).optional(),
+  modelThinkingDisplay: z.record(z.string().min(1), z.enum(THINKING_DISPLAY_VALUES)).optional(),
+  promoteAdditionalTools: z.boolean().optional(),
   preserveResponsesReasoningContent: z.boolean().optional(),
   preserveResponsesInputItemIds: z.boolean().optional(),
   preserveResponsesMessageMetadata: z.boolean().optional(),
   projectResponsesLiteHostedSearchHistory: z.boolean().optional(),
   dropResponsesReasoningItems: z.boolean().optional(),
+  arkKimiResponsesModels: z.array(z.string().min(1)).optional(),
   modelReasoningEffortsAuthoritative: z.boolean().optional(),
   decodesNativeCompactionBlobs: z.boolean().optional(),
   supportsNativeCompactionTrigger: z.boolean().optional(),
   supportsNativeCompactEndpoint: z.boolean().optional(),
   allowEncryptedV2AgentTasks: z.boolean().optional(),
   allowPrivateNetwork: z.boolean().optional(),
+  videoApi: z.enum(OCX_VIDEO_APIS).optional(),
   // Per-provider egress (#2894): absent inherits the global proxy decision, "direct"/null
   // refuses it, and an http(s) or socks5 URL replaces it for this provider only.
   proxy: providerProxySchema.optional(),
@@ -389,21 +458,16 @@ export const providerConfigSchema = z.object({
   retainModels: z.array(z.string().min(1))
     .transform(normalizeNonBlankStringArray)
     .optional(),
+  // Provider-level discovery compatibility (#7910), unrelated to the top-level persisted
+  // `modelDiscovery` state. Degrades to "absent" (strict discovery) like the other default-off
+  // opt-ins; the management write boundary still rejects a malformed block loudly.
+  modelDiscovery: z.object({ skipInvalidRows: z.boolean().optional() }).strict().optional().catch(undefined),
   omitReasoningEffortWithToolsModels: z.array(z.string().min(1))
     .transform(normalizeNonBlankStringArray)
     .optional(),
-  // Validated against a closed vocabulary rather than accepted as free strings. This
-  // schema ends in `.passthrough()`, so a misspelled `web_serch` would otherwise be
-  // accepted, persisted, and strip nothing -- leaving the operator with the upstream 400
-  // the field was set to prevent, and no message saying why (the `codexToolMode` lesson,
-  // #2106).
-  unsupportedHostedTools: z.array(z.string().min(1))
-    .transform(normalizeNonBlankStringArray)
-    .refine(
-      tools => tools.every(tool => DECLARABLE_HOSTED_TOOL_TYPES.has(tool)),
-      { message: `unsupportedHostedTools accepts only hosted tool types: ${[...DECLARABLE_HOSTED_TOOL_TYPES].join(", ")}` },
-    )
-    .optional(),
+  unsupportedHostedTools: hostedToolDenialSchema("unsupportedHostedTools"),
+  // Same closed vocabulary; applied only when the request also declares client tools (#8204).
+  unsupportedHostedToolsWithClientTools: hostedToolDenialSchema("unsupportedHostedToolsWithClientTools"),
   retryOn429: retryOn429PolicySchema.optional(),
   transientRetryOn5xx: transientRetryOn5xxPolicySchema.optional(),
   // Degrades to "absent" like `webSearchBridge`: a malformed hand edit of an opt-in feature
@@ -424,7 +488,12 @@ export const providerConfigSchema = z.object({
     repairInvalidIds: z.boolean().optional(),
   }).strict().optional(),
   responsesSnapshotRepair: z.boolean().optional(),
+  messagePhaseInference: z.boolean().optional(),
+  estimateMissingUsage: z.boolean().optional(),
   hideRawReasoning: z.boolean().optional(),
+  rawReasoningAsSummary: z.boolean().optional(),
+  forwardAdvisorTool: z.boolean().optional(),
+  perMessageEffort: z.boolean().optional(),
   // Invalid blocks degrade to "absent" rather than failing the whole config load: an unusable
   // bridge block must never send an operator through invalid-config recovery for an opt-in
   // feature that is off by default. The management write boundary still rejects it loudly.
@@ -440,6 +509,16 @@ export const providerConfigSchema = z.object({
 
 
 export { providerRelativeSendPathConfigError } from "../provider-relative-send-path";
+
+/**
+ * A credit price is a finite number of USD per provider credit, zero or more, and small enough
+ * that `credits x price` stays representable for any admissible credit count. Bounding the price
+ * alone is not enough — see `src/usage/credit-billing.ts` — so the bound is chosen to keep the
+ * product inside the safe range rather than merely finite.
+ */
+export function isValidCreditPriceUsd(value: unknown): value is number {
+  return isValidCreditPriceBound(value);
+}
 
 /**
  * Validate `providers.<name>.modelCosts`: a plain object keyed by exact model
@@ -529,6 +608,7 @@ export function modelPreferHostedToolsConfigError(
     modelAdapters?: unknown;
     baseUrl?: unknown;
     unsupportedHostedTools?: unknown;
+    unsupportedHostedToolsWithClientTools?: unknown;
   },
 ): string | null {
   if (value === undefined) return null;
@@ -542,6 +622,12 @@ export function modelPreferHostedToolsConfigError(
   // request time, so accepting the pair would silently ignore the preference.
   const declaredUnsupported = declaredUnsupportedHostedTools(
     provider as { unsupportedHostedTools?: readonly string[] },
+  );
+  // The conditional list (#8204) denies the same tool whenever client tools travel with it,
+  // which is every Codex turn, so it cancels a preference just as surely.
+  const declaredWithClientTools = declaredUnsupportedHostedTools(
+    provider as { unsupportedHostedTools?: readonly string[]; unsupportedHostedToolsWithClientTools?: readonly string[] },
+    true,
   );
   // Effective transport: a `preserveCustomDestination` registry row reused under a
   // different endpoint keeps its own adapter AND its own auth at runtime, because
@@ -605,6 +691,9 @@ export function modelPreferHostedToolsConfigError(
       }
       if (declaredUnsupported.has(tool)) {
         return `${field}.${key} cannot prefer ${tool}: unsupportedHostedTools declares it unsupported`;
+      }
+      if (declaredWithClientTools.has(tool)) {
+        return `${field}.${key} cannot prefer ${tool}: unsupportedHostedToolsWithClientTools declares it unsupported`;
       }
       if (isHostedToolUnsupportedForModel(key, tool)) {
         return `${field}.${key} cannot prefer ${tool}: the model does not support it`;
@@ -840,6 +929,26 @@ export const clientIntegrationsSchema = z.object({
   "claude-desktop": z.boolean().optional().catch(undefined),
 }).passthrough();
 
+/**
+ * Opt-in opencode-side request timeouts emitted into the generated opencode provider block.
+ * Each field is a positive millisecond count or the literal `false` (disable that wait). A
+ * malformed per-field value degrades to undefined (the field is dropped and opencode keeps its
+ * native default) rather than rejecting the whole config or emitting an opencode config that
+ * opencode would refuse to load. `.passthrough()` keeps a forward-compatible key a later version
+ * might add.
+ */
+const opencodeClientExportTimeout = z.union([z.number().positive().finite(), z.literal(false)]);
+export const opencodeClientExportSchema = z.object({
+  headerTimeoutMs: opencodeClientExportTimeout.optional().catch(undefined),
+  chunkTimeoutMs: opencodeClientExportTimeout.optional().catch(undefined),
+  timeoutMs: opencodeClientExportTimeout.optional().catch(undefined),
+}).passthrough();
+
+/** omo dialect: an unknown value is dropped so the export falls back to the Chat default. */
+export const omoClientExportSchema = z.object({
+  api: z.enum(["openai-completions", "openai-responses"]).optional().catch(undefined),
+}).passthrough();
+
 export const asideProfileSyncSchema = z.object({
   allProfiles: z.boolean().optional(),
   profiles: z.record(
@@ -926,7 +1035,7 @@ export const remoteGuiConfigSchema = z.object({
   allowInsecureHttp: z.boolean().optional(),
 }).strict();
 
-const connectedClientIdSchema = z.enum(["codex", "claude"]);
+const connectedClientIdSchema = z.enum(["codex", "claude", "claude-desktop", "grok", ...EXPORT_CLIENT_IDS]);
 const clientTimestampSchema = z.string().datetime({ offset: true });
 const clientTransportSchema = z.enum(["hub", "link"]);
 const linkTransportSchema = z.object({
@@ -949,7 +1058,7 @@ export const clientConnectionSchema = z.object({
   managementTransport: z.enum(["direct", "relay"]),
   transport: clientTransportSchema.optional(),
   link: linkTransportSchema.optional(),
-  selectedClients: z.array(connectedClientIdSchema).min(1).max(2).superRefine((clients, ctx) => {
+  selectedClients: z.array(connectedClientIdSchema).superRefine((clients, ctx) => {
     if (new Set(clients).size !== clients.length) {
       ctx.addIssue({ code: "custom", message: "must contain unique client ids" });
     }
@@ -1011,21 +1120,29 @@ export const clientConnectionSchema = z.object({
  * rejected write rather than a silently ignored key that leaves the operator believing they
  * excluded something.
  */
+export const codexAuthMethodSchema = z.enum(["auto", "device-only"]).optional();
+
 export const codexPoolSchema = z.object({
   excludedPlans: z.array(z.string().trim().min(1)).optional(),
   startIdleWindows: z.boolean().optional(),
+  requestOwnedAffinity: z.boolean().optional(),
+  poolOnly: z.boolean().optional(),
   lowQuotaProtection: z.object({
     enabled: z.boolean(),
     threshold: z.number().finite().min(1).max(100),
     actions: z.object({
       pause: z.boolean(),
       notify: z.boolean(),
+      desktop: z.boolean().optional(),
     }).strict(),
     windows: z.object({
       short: z.boolean(),
       weekly: z.boolean(),
     }).strict(),
   }).strict().superRefine((policy, ctx) => {
+    if (policy.actions.desktop === true && !policy.actions.notify) {
+      ctx.addIssue({ code: "custom", path: ["actions", "desktop"], message: "desktop low-quota notification requires notify" });
+    }
     if (!policy.enabled) return;
     if (!policy.actions.pause && !policy.actions.notify) {
       ctx.addIssue({ code: "custom", path: ["actions"], message: "enabled low-quota protection needs an action" });
@@ -1152,4 +1269,15 @@ export const spendSchema = z.object({
  */
 export const skillsConfigSchema = z.object({
   catalog_refresh: z.enum(["per_session", "per_turn"]).optional(),
+}).strict();
+
+/**
+ * Anonymous telemetry consent state.
+ *
+ * No endpoint is accepted here: the collector URL is a constant in src/telemetry/sender.ts.
+ */
+export const telemetryConfigSchema = z.object({
+  decision: z.enum(["accepted", "declined"]).optional(),
+  decidedAt: clientTimestampSchema.optional(),
+  noticeShownAt: clientTimestampSchema.optional(),
 }).strict();

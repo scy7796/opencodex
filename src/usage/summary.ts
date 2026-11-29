@@ -1,16 +1,20 @@
 import { baseProviderLabel } from "../providers/label";
 import { canonicalAntigravityUsageModel } from "../providers/antigravity-models";
 import { usageDisplayTotalTokens } from "./totals";
+import { usageApp, type UsageApp, type UsageAppSummary } from "./app-breakdown";
+import { isLegacyCodexUsage, matchesUsageSource, snapshotConfiguredKeyIds, type UsageSourceFilter } from "./source-filter";
 import type { UsageTimeWindow } from "./time-range";
 import { isUnresolvedRequestedModel, usageModelPriceOptions } from "./model-identity";
+import { cacheObservationFromUsage, cacheTokensFromUsage } from "./cache-provenance";
 import {
-  classifyCacheTelemetryProvenance,
   isCodexUsageAccountLogLabel,
   type CacheTelemetryProvenance,
   type PersistedUsageEntry,
   type UsageStatus,
 } from "./log";
 import { type AttemptCostEstimate, type CostEstimate, estimateAttemptCost, estimateRequestCost, isMeasuredStatus, serviceTierContext, type ServiceTierContext, tokensPerSecond } from "./cost";
+
+export { cacheObservationFromUsage, cacheTokensFromUsage } from "./cache-provenance";
 
 /**
  * Canonical range members. The warm-up loop in the management usage route
@@ -209,7 +213,19 @@ export interface UsageSummary {
   days: UsageDay[];
   models: UsageModel[];
   providers: UsageProvider[];
+  apps: UsageAppSummary[];
   accounts: UsageAccount[];
+  sourceFilter?: UsageSourceFilter;
+  legacyUnclassifiedRequests?: number;
+}
+
+export interface UsageSummaryFilterInput {
+  provider?: string | null;
+  model?: string | null;
+  apiKeyId?: string | null;
+  sourceFilter?: UsageSourceFilter;
+  /** Internal snapshot, never a client-supplied list or part of the response echo. */
+  configuredApiKeyIds?: readonly string[];
 }
 
 /**
@@ -239,44 +255,6 @@ export interface EntryCostInfo {
   attemptEstimates?: (AttemptCostEstimate | null)[];
   costTotal: number;
   isPriced: boolean;
-}
-
-export function cacheTokensFromUsage(usage?: PersistedUsageEntry["usage"]): {
-  read: number | undefined;
-  creation: number | undefined;
-  hasCacheTelemetry: boolean;
-} {
-  if (!usage) return { read: undefined, creation: undefined, hasCacheTelemetry: false };
-  const creation = usage.cacheCreationInputTokens;
-  const read = typeof usage.cacheReadInputTokens === "number"
-    ? usage.cacheReadInputTokens
-    : typeof usage.cachedInputTokens === "number" && typeof creation === "number"
-      ? Math.max(0, usage.cachedInputTokens - creation)
-      : usage.cachedInputTokens;
-  const hasCacheTelemetry = typeof usage.cachedInputTokens === "number"
-    || typeof usage.cacheReadInputTokens === "number"
-    || typeof usage.cacheCreationInputTokens === "number";
-  return { read, creation, hasCacheTelemetry };
-}
-
-/**
- * Cache tokens plus the provenance that says whether they may be averaged.
- *
- * A persisted `cacheProvenance` wins; a row written before the field existed is reconstructed
- * from its own shape, which reproduces the previous reading exactly (telemetry present is
- * observed, absent is unknown) so historical rows do not change meaning. Only `observed` reaches
- * a hit-rate denominator: a synthesized zero was emitted for wire compatibility and an unknown
- * was never measured, and averaging either as a zero is how a cold pool reports a warm cache.
- */
-export function cacheObservationFromUsage(
-  usage: PersistedUsageEntry["usage"],
-  provenance: CacheTelemetryProvenance | undefined,
-): { read: number | undefined; creation: number | undefined; provenance: CacheTelemetryProvenance } {
-  const { read, creation, hasCacheTelemetry } = cacheTokensFromUsage(usage);
-  // A row cannot have observed what it does not carry, so a stored label never opens the
-  // denominator for a record with no cache fields in it.
-  if (!usage || !hasCacheTelemetry) return { read, creation, provenance: "unknown" };
-  return { read, creation, provenance: provenance ?? classifyCacheTelemetryProvenance(usage) };
 }
 
 export function calculateCacheHitRate(
@@ -520,6 +498,8 @@ function projectedComboUsage(
   let cachedInputTokens = 0;
   let cacheReadInputTokens = 0;
   let cacheCreationInputTokens = 0;
+  let cacheCreation1hInputTokens = 0;
+  let hasCacheWrite1h = false;
   let reasoningOutputTokens = 0;
   let hasUsage = false;
   let hasCacheTelemetry = false;
@@ -540,6 +520,10 @@ function projectedComboUsage(
         cacheReadInputTokens += cache.read;
       }
       if (typeof cache.creation === "number") cacheCreationInputTokens += cache.creation;
+      if (typeof attempt.usage.cacheCreation1hInputTokens === "number") {
+        hasCacheWrite1h = true;
+        cacheCreation1hInputTokens += attempt.usage.cacheCreation1hInputTokens;
+      }
       if (typeof attempt.usage.reasoningOutputTokens === "number") {
         hasReasoningTelemetry = true;
         reasoningOutputTokens += attempt.usage.reasoningOutputTokens;
@@ -559,6 +543,7 @@ function projectedComboUsage(
       inputTokens,
       outputTokens,
       ...(hasCacheTelemetry ? { cachedInputTokens, cacheReadInputTokens, cacheCreationInputTokens } : {}),
+      ...(hasCacheWrite1h ? { cacheCreation1hInputTokens } : {}),
       ...(hasReasoningTelemetry ? { reasoningOutputTokens } : {}),
       ...(estimated ? { estimated: true } : {}),
     }
@@ -758,7 +743,9 @@ interface UsagePartition {
   dayStart: number;
   surface: UsagePartitionSurface;
   oldestTimestamp: number | null;
+  legacyUnclassifiedRequests: number;
   totals: UsageSummaryTotals;
+  apps: Map<UsageApp, UsageSummaryTotals>;
   models: Map<string, UsageModelAccumulator>;
   providers?: Map<string, UsageModelAccumulator>;
   accounts: Map<string, UsageAccountAccumulator>;
@@ -775,12 +762,22 @@ interface NormalizedUsageFilter {
   provider: string | null;
   model: string | null;
   apiKeyId: string | null;
+  sourceFilter?: UsageSourceFilter;
+  configuredApiKeyIds?: readonly string[];
+  configuredApiKeyIdSet?: ReadonlySet<string>;
 }
 
 export interface UsageSummaryAccumulator {
   add(entry: PersistedUsageEntry): void;
   /** Return a mutation-independent snapshot that may continue accepting rows. */
   clone(): UsageSummaryAccumulator;
+  /**
+   * Widen the reported ledger span with rows this accumulator was never fed.
+   *
+   * A filtered query backed by a candidate index only reads the rows that match, so the span
+   * it would derive from those rows is narrower than the ledger it describes.
+   */
+  noteLedgerSpan(start: number | null, end: number | null): void;
   summarize(
     range: UsageRange,
     now: number,
@@ -806,6 +803,12 @@ function statusFromRequestFacts(facts: number): UsageStatus {
   return (statuses & REQUEST_REPORTED) !== 0 ? "reported" : "unreported";
 }
 
+/** A usage-less local or unsent attempt cannot make a request's usage unknown. */
+function attemptStatusFact(attempt: NonNullable<PersistedUsageEntry["attempts"]>[number]): number {
+  return attempt.usage || (attempt.sendCount !== 0 && attempt.locallyAnswered !== true)
+    ? requestStatusFact(attempt.usageStatus) : 0;
+}
+
 function blankRequestCounts(): UsageRequestCounts {
   return {
     requests: 0,
@@ -820,15 +823,16 @@ function blankRequestCounts(): UsageRequestCounts {
 /**
  * A usage-less attempt that provably cost nothing: it never reached upstream, or upstream refused it
  * with an HTTP error before any output (providers do not bill a pre-generation 429/401/5xx). One
- * whose stream began, aborted, or ended without a status may have generated billed tokens, so it
- * stays an unknown cost. A request made only of such zeros carries neither fact and counts unpriced.
+ * whose stream began, aborted, or lost the connection before a confirmed status may have billed
+ * tokens, so its cost stays unknown. A request made only of known zeros carries neither fact and counts unpriced.
  */
 function spentNothing(attempt: NonNullable<PersistedUsageEntry["attempts"]>[number] | undefined): boolean {
   if (!attempt || attempt.usage) return false;
   if (attempt.sendCount === 0 || attempt.locallyAnswered === true) return true;
-  // A 499 is the client hanging up on a send upstream may already be generating for.
+  // A client cancellation or ambiguous disconnect may leave generation running upstream.
   return attempt.status >= 400 && attempt.status !== 499
-    && attempt.streamAborted !== true && attempt.firstOutputMs === undefined;
+    && attempt.failureCause !== "transport-ambiguous" && attempt.streamAborted !== true
+    && attempt.firstOutputMs === undefined;
 }
 
 function bumpRequestCounts(counts: UsageRequestCounts, facts: number, amount = 1): void {
@@ -1051,6 +1055,7 @@ function projectedEntryForFilter(
   filter: NormalizedUsageFilter,
 ): { entry: PersistedUsageEntry; comboOverlap: boolean } | null {
   if (filter.apiKeyId !== null && entry.apiKeyId !== filter.apiKeyId) return null;
+  if (filter.sourceFilter && !matchesUsageSource(entry, filter.sourceFilter, filter.configuredApiKeyIdSet)) return null;
   if (!entry.attempts?.length) {
     const identity = usageModelIdentity(entry.provider, entry.model, entry.resolvedModel);
     return filterMatchesAttribution(filter, entry.provider, identity.model)
@@ -1062,6 +1067,7 @@ function projectedEntryForFilter(
     return filterMatchesAttribution(filter, attempt.provider, identity.model);
   });
   if (attempts.length === 0) return null;
+  const projectedStatus = attempts.length !== entry.attempts.length;
   const { usage: _parentUsage, totalTokens: _parentTotalTokens, spend: parentSpend, ...withoutParentUsage } = entry;
   return {
     entry: {
@@ -1071,6 +1077,7 @@ function projectedEntryForFilter(
       // reporting a full-request send count against a partial row.
       ...(parentSpend && attempts.length === entry.attempts.length ? { spend: parentSpend } : {}),
       attempts,
+      ...(projectedStatus ? { usageStatus: statusFromRequestFacts(attempts.reduce((facts, attempt) => facts | attemptStatusFact(attempt), 0)) } : {}),
       ...projectedComboUsage(attempts),
     },
     comboOverlap: entry.attempts.length > 1,
@@ -1278,23 +1285,44 @@ class StreamingUsageSummaryAccumulator implements UsageSummaryAccumulator {
   private estimatedRetainedBytes = ESTIMATED_ACCUMULATOR_BASE_BYTES;
 
   constructor(options?: {
-    filter?: { provider?: string | null; model?: string | null; apiKeyId?: string | null };
+    filter?: UsageSummaryFilterInput;
     mode?: UsageAccumulatorMode;
     window?: UsageTimeWindow;
   }) {
     const provider = normalizeFilterValue(options?.filter?.provider);
     const model = normalizeFilterValue(options?.filter?.model);
     const apiKeyId = normalizeExactFilterValue(options?.filter?.apiKeyId);
-    this.filter = provider === null && model === null && apiKeyId === null
+    const inputSource = options?.filter?.sourceFilter;
+    const sourceFilter = inputSource ? { client: inputSource.client, device: { ...inputSource.device } } : undefined;
+    const configuredApiKeyIds = options?.filter?.configuredApiKeyIds
+      ? snapshotConfiguredKeyIds(options.filter.configuredApiKeyIds) : undefined;
+    if (sourceFilter?.device.kind === "unconfigured" && !configuredApiKeyIds) {
+      throw new Error("configured key snapshot required");
+    }
+    this.filter = provider === null && model === null && apiKeyId === null && !sourceFilter
       ? null
-      : { provider, model, apiKeyId };
+      : { provider, model, apiKeyId, ...(sourceFilter ? { sourceFilter } : {}),
+        ...(configuredApiKeyIds ? { configuredApiKeyIds, configuredApiKeyIdSet: new Set(configuredApiKeyIds) } : {}) };
     this.mode = options?.mode ?? "exact";
     this.window = options?.window ? Object.freeze({ ...options.window }) : undefined;
     this.requestIds = this.mode === "exact" ? new Map() : null;
+    if (configuredApiKeyIds) {
+      // Account conservatively for the array, set, and serialized retained cache identity.
+      this.estimatedRetainedBytes += configuredApiKeyIds.reduce((bytes, id) => bytes + 128 + id.length * 8, 0);
+    }
   }
 
   get snapshotWindow(): { start: number | null; end: number | null } {
     return { start: this.snapshotStart, end: this.snapshotEnd };
+  }
+
+  noteLedgerSpan(start: number | null, end: number | null): void {
+    if (start !== null && Number.isFinite(start)) {
+      this.snapshotStart = this.snapshotStart === null ? start : Math.min(this.snapshotStart, start);
+    }
+    if (end !== null && Number.isFinite(end)) {
+      this.snapshotEnd = this.snapshotEnd === null ? end : Math.max(this.snapshotEnd, end);
+    }
   }
 
   get estimatedBytes(): number {
@@ -1331,6 +1359,7 @@ class StreamingUsageSummaryAccumulator implements UsageSummaryAccumulator {
       cloned.partitions.set(key, {
         ...partition,
         totals: { ...partition.totals },
+        apps: new Map([...partition.apps].map(([client, totals]) => [client, { ...totals }])),
         models,
         ...(providers ? { providers } : {}),
         accounts,
@@ -1364,7 +1393,9 @@ class StreamingUsageSummaryAccumulator implements UsageSummaryAccumulator {
         dayStart,
         surface,
         oldestTimestamp: null,
+        legacyUnclassifiedRequests: 0,
         totals: blankTotals(),
+        apps: new Map(),
         models: new Map(),
         ...(this.mode === "row-unique" ? { providers: new Map() } : {}),
         accounts: new Map(),
@@ -1539,7 +1570,7 @@ class StreamingUsageSummaryAccumulator implements UsageSummaryAccumulator {
     return label;
   }
 
-  add(sourceEntry: PersistedUsageEntry): void {
+  private noteSnapshot(sourceEntry: PersistedUsageEntry): void {
     if (Number.isFinite(sourceEntry.timestamp)) {
       this.snapshotStart = this.snapshotStart === null
         ? sourceEntry.timestamp
@@ -1548,13 +1579,19 @@ class StreamingUsageSummaryAccumulator implements UsageSummaryAccumulator {
         ? sourceEntry.timestamp
         : Math.max(this.snapshotEnd, sourceEntry.timestamp);
     }
+  }
+
+  add(sourceEntry: PersistedUsageEntry): void {
+    if (!this.filter?.sourceFilter) this.noteSnapshot(sourceEntry);
     if (this.window && (!Number.isFinite(sourceEntry.timestamp)
       || sourceEntry.timestamp < this.window.since || sourceEntry.timestamp > this.window.until)) return;
     const projected = this.filter ? projectedEntryForFilter(sourceEntry, this.filter) : { entry: sourceEntry, comboOverlap: false };
     if (!projected) return;
+    if (this.filter?.sourceFilter) this.noteSnapshot(sourceEntry);
     this.comboOverlap ||= projected.comboOverlap;
     const entry = projected.entry;
     const partition = this.partitionFor(entry);
+    if (this.filter?.sourceFilter && isLegacyCodexUsage(entry)) partition.legacyUnclassifiedRequests += 1;
     const costInfo = computeEntryCost(entry);
     bumpStatus(partition.totals, entry.usageStatus);
     partition.totals.attemptCount += entry.attempts?.length ?? 1;
@@ -1563,6 +1600,16 @@ class StreamingUsageSummaryAccumulator implements UsageSummaryAccumulator {
     addCacheProvenanceTotals(partition.totals, entry);
     addThroughputTotals(partition.totals, entry);
     addEstimatedCost(partition.totals, entry, costInfo);
+    const client = usageApp(entry.client);
+    let app = partition.apps.get(client);
+    if (!app) {
+      app = blankTotals();
+      partition.apps.set(client, app);
+      this.estimatedRetainedBytes += ESTIMATED_BREAKDOWN_BYTES;
+    }
+    bumpStatus(app, entry.usageStatus);
+    addTokens(app, entry);
+    addEstimatedCost(app, entry, costInfo);
 
     const requestKey = this.mode === "exact" ? this.requestKey(entry.requestId) : null;
     const attributions = usageAttributions(entry);
@@ -1575,7 +1622,7 @@ class StreamingUsageSummaryAccumulator implements UsageSummaryAccumulator {
         ? costInfo.attemptEstimates?.[index] ?? null
         : costInfo.estimate;
       const ordinal = this.nextOrdinal++;
-      const facts = requestStatusFact(attribution.usageStatus)
+      const facts = (entry.attempts?.length ? attemptStatusFact(entry.attempts[index]!) : requestStatusFact(attribution.usageStatus))
         | (estimate ? REQUEST_PRICED : spentNothing(entry.attempts?.[index]) ? 0 : REQUEST_UNPRICED);
       const modelKey = this.addModelAttribution(partition, attribution, estimate, ordinal);
       modelFacts.set(modelKey, (modelFacts.get(modelKey) ?? 0) | facts);
@@ -1623,15 +1670,23 @@ class StreamingUsageSummaryAccumulator implements UsageSummaryAccumulator {
     const totals = blankTotals();
     const models = new Map<string, UsageModelAccumulator>();
     const providers = new Map<string, UsageModelAccumulator>();
+    const apps = new Map<UsageApp, UsageSummaryTotals>();
     const accounts = new Map<string, UsageAccountAccumulator>();
     const dayAccumulators = new Map<string, UsageDayAccumulator>();
     const modelOverlaps: UsageModelOverlap[] = [];
     let oldestTimestamp: number | null = null;
+    let legacyUnclassifiedRequests = 0;
 
     for (const partition of this.partitions.values()) {
       if (!usageSurfaceMatches(partition.surface, surface)) continue;
       if (!this.window && since !== null && partition.dayStart < since) continue;
+      legacyUnclassifiedRequests += partition.legacyUnclassifiedRequests;
       mergeTotals(totals, partition.totals);
+      for (const [client, app] of partition.apps) {
+        const combined = apps.get(client) ?? blankTotals();
+        mergeTotals(combined, app);
+        apps.set(client, combined);
+      }
       mergeModelMaps(models, partition.models);
       if (partition.providers) mergeModelMaps(providers, partition.providers);
       modelOverlaps.push(...partition.modelOverlaps.values());
@@ -1705,7 +1760,12 @@ class StreamingUsageSummaryAccumulator implements UsageSummaryAccumulator {
       days,
       models: buildUsageModels(models, totals.totalTokens, modelOverlaps),
       providers: buildUsageProviders(this.mode === "row-unique" ? providers : models, totals.totalTokens),
+      apps: [...apps].map(([client, app]) => ({ client, requests: app.requests, measuredRequests: app.measuredRequests,
+        totalTokens: app.totalTokens, ...(app.pricedRequests ? { estimatedCostUsd: app.estimatedCostUsd } : {}), pricedRequests: app.pricedRequests,
+        unpricedRequests: app.unpricedRequests + app.unmeteredRequests, shareRatio: totals.totalTokens === 0 ? 0 : Math.min(1, app.totalTokens / totals.totalTokens) })),
       accounts: buildUsageAccounts(accounts),
+      ...(this.filter?.sourceFilter ? { sourceFilter: { client: this.filter.sourceFilter.client,
+        device: { ...this.filter.sourceFilter.device } }, legacyUnclassifiedRequests } : {}),
     };
     if (!this.filter) return summary;
     const matches = (provider: string, model: string): boolean =>
@@ -1735,7 +1795,7 @@ class StreamingUsageSummaryAccumulator implements UsageSummaryAccumulator {
 }
 
 export function createUsageSummaryAccumulator(options?: {
-  filter?: { provider?: string | null; model?: string | null; apiKeyId?: string | null };
+  filter?: UsageSummaryFilterInput;
   mode?: UsageAccumulatorMode;
   window?: UsageTimeWindow;
 }): UsageSummaryAccumulator {
@@ -1783,15 +1843,16 @@ function normalizeExactFilterValue(input: string | null | undefined): string | n
  */
 export function projectUsageSummary<T extends UsageSummary>(
   summary: T,
-  filter: { provider?: string | null; model?: string | null; apiKeyId?: string | null },
+  filter: UsageSummaryFilterInput,
   entries?: PersistedUsageEntry[],
 ): T & { filter?: UsageFilterEcho } {
   const provider = normalizeFilterValue(filter.provider);
   const model = normalizeFilterValue(filter.model);
   const apiKeyId = normalizeExactFilterValue(filter.apiKeyId);
-  if (provider === null && model === null && apiKeyId === null) return summary;
+  if (provider === null && model === null && apiKeyId === null && !filter.sourceFilter) return summary;
   const accumulator = createUsageSummaryAccumulator({
-    filter: { provider, model, apiKeyId },
+    filter: { provider, model, apiKeyId, ...(filter.sourceFilter ? { sourceFilter: filter.sourceFilter } : {}),
+      ...(filter.configuredApiKeyIds ? { configuredApiKeyIds: filter.configuredApiKeyIds } : {}) },
     ...(summary.customWindow && summary.since !== null && summary.until !== undefined
       ? { window: { since: summary.since, until: summary.until } } : {}),
   });
@@ -1803,7 +1864,9 @@ export function projectUsageSummary<T extends UsageSummary>(
     days: projected.days,
     models: projected.models,
     providers: projected.providers,
+    apps: projected.apps,
     accounts: projected.accounts,
+    ...(projected.sourceFilter ? { sourceFilter: projected.sourceFilter, legacyUnclassifiedRequests: projected.legacyUnclassifiedRequests } : {}),
     filter: projected.filter,
   };
 }

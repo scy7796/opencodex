@@ -1,21 +1,28 @@
 import { createInferenceSendBudget } from "../inference/context";
+import { responsesSpendTarget } from "./request-spend-target";
 import type { ResponsesRequestContext } from "./core-options";
-import { claimDispatchSpendProof, createPhysicalSendReporter, createRequestExecutionBudget, isRequestExecutionBudget, reportDispatchSends } from "../../lib/request-execution-budget";
+import { claimDispatchSpendProof, createPhysicalSendReporter, createRequestExecutionBudget, isRequestExecutionBudget, hasWorkflowSendObserver, reportDispatchSends, requestHasCapturedSpendCeiling } from "../../lib/request-execution-budget";
 import {
   chargeWorkflowSends,
+  reserveWorkflowSend,
   workflowSendCeilingReached,
   workflowSpendCeilingReached,
 } from "../../lib/workflow-budget";
+import { currentWorkflowBudgetPolicy } from "../../lib/workflow-budget-config";
 import { poolContinuityRefusalReason, workflowRefusalResponse } from "../workflow-refusal";
 import type { AttemptRecoveryKind, AttemptRecoveryWithheld } from "../../usage/log";
-import { noteAttemptRecoveryWithheld, noteAttemptSend } from "../request-log";
-import { TRANSIENT_RETRY_MAX_ATTEMPTS, SendBudgetExhaustedError } from "../../lib/upstream-retry";
+import { noteAttemptRecoveryWithheld, noteAttemptSend, type RequestLogContext } from "../request-log";
+import { TRANSIENT_RETRY_MAX_ATTEMPTS, SendBudgetExhaustedError, type TransientSendBudget } from "../../lib/upstream-retry";
+import type { ErrorDestinationLabel } from "../../lib/error-destination";
+import type { SpendScopes } from "../../lib/spend-reservation-ledger";
+import { estimateTokens } from "../../lib/token-estimate";
 import type {
   DispatchDecision,
   DispatchIntent,
   RequestExecutionBudget,
   SendClass,
   SingleUseDispatchPermit,
+  AuxiliaryModelSend,
 } from "../../lib/request-execution-budget";
 
 /**
@@ -40,6 +47,52 @@ export function transientSendCapFor(
   return Math.max(0, configuredAttempts - Math.max(0, sendsUsed));
 }
 
+/** A native compact credential recovery spends one send from the shared request budget. */
+export async function sendSingleCompactRecovery(
+  budget: RequestExecutionBudget,
+  target: () => SpendScopes,
+  targetKey: string,
+  destination: ErrorDestinationLabel,
+  dispatch: () => Promise<Response>,
+): Promise<Response> {
+  const freshRetrySpend = budget.explicitSendCeiling !== undefined;
+  const exhausted = () => new SendBudgetExhaustedError(destination);
+  if (budget.remainingBaseSends(TRANSIENT_RETRY_MAX_ATTEMPTS) > 0) {
+    const report = createPhysicalSendReporter(budget, target);
+    let started = false;
+    try {
+      if (report.beforeSend?.(freshRetrySpend) === false) throw exhausted();
+      started = true;
+      return await (report.execute ? report.execute(dispatch) : dispatch());
+    } finally {
+      try { if (started) report(1); }
+      finally { report.close?.(); }
+    }
+  }
+  const decision = budget.reserveDispatch({ sendClass: "auth-recovery", targetKey, freshRetrySpend });
+  if (!decision.allowed) throw exhausted();
+  const { permit } = decision;
+  const run = () => {
+    if (!permit.use()) { permit.release(); throw exhausted(); }
+    return dispatch();
+  };
+  return permit.execute ? permit.execute(run) : run();
+}
+
+/** Read the admitted target's ceilings without claiming a send or a prepaid proof. */
+export function responsesHasCapturedSpendCeiling(
+  sendBudget: TransientSendBudget,
+  req: Pick<Request, "headers">,
+  logCtx: RequestLogContext,
+  target: SpendScopes,
+): boolean {
+  return requestHasCapturedSpendCeiling(sendBudget, {
+    rootId: req.headers.get("x-codex-parent-thread-id")?.trim() || undefined,
+    identityId: target.identityId ?? logCtx.accountLogLabel,
+    poolId: target.poolId ?? logCtx.spendPoolId ?? logCtx.provider,
+  });
+}
+
 /** Owns the shared request send counter and recovery permits. */
 export function createResponsesSendBudget(
   requestContext: Pick<ResponsesRequestContext, "options" | "req" | "logCtx">,
@@ -53,17 +106,20 @@ export function createResponsesSendBudget(
   // fresh default of 3. It is now a holder carried on options, so a combo child inherits the
   // parent's spend instead of starting over per target -- both halves of the measured
   // amplification in #4546.
-  const sendBudget = options.sendBudget ?? createInferenceSendBudget(req, logCtx);
+  const sendBudget = options.sendBudget ?? createInferenceSendBudget(req, logCtx, options.hostedAdvisorSpendScope?.ceilings);
   // The root workflow is the user-visible task. A per-request cap cannot bound a fan-out that
   // sends once per child seven hundred times, so every send charged to the request is charged
   // to the root as well (#4546).
   const workflowRootId = req.headers.get("x-codex-parent-thread-id")?.trim() || undefined;
+  const physicalWorkflowAccounting = hasWorkflowSendObserver(sendBudget);
   // A child that owns its Combo booking settles that exact permit through the reporter, even
   // when its caller handed ownership over only as `comboInitialSend`.
   const inheritedPermit = options.compactionRecoveryPermit ?? options.comboDispatchPermit
     ?? options.comboInitialSend?.permit;
   let pendingHopPermit: SingleUseDispatchPermit | undefined = options.compactionRecoveryPermit;
   let initialPermit = options.comboInitialSend?.permit;
+  const compactHandoffSendCeiling = options.compactionRecoveryKind === "compaction-v1"
+    && isRequestExecutionBudget(sendBudget) && sendBudget.used > 0 ? sendBudget.explicitSendCeiling : undefined;
   // Count this owner's physical sends, not later bookings made by other shared-ledger owners.
   // Direct callers retain sends reported before this owner was constructed.
   let targetSendsUsed = initialPermit ? 0 : Math.max(0,
@@ -73,27 +129,86 @@ export function createResponsesSendBudget(
     targetSendsUsed += charged;
     if (charged > 0) initialPermit = undefined;
   };
-  const recordTransientSends = (used: number, permit?: SingleUseDispatchPermit): void => {
+  const recordTransientSends = (used: number, permit?: SingleUseDispatchPermit, workflowAlreadyCounted = false): void => {
     const charged = Math.max(0, used);
     noteTargetSends(charged);
-    reportDispatchSends(sendBudget, charged, permit);
+    reportDispatchSends(sendBudget, charged, permit, workflowAlreadyCounted);
     options.onCompactionRecoverySendsReported?.(charged);
-    chargeWorkflowSends(workflowRootId, charged);
+    if (!physicalWorkflowAccounting && !workflowAlreadyCounted) chargeWorkflowSends(workflowRootId, charged);
   };
   const noteTransientSends = (used: number): void => recordTransientSends(used, pendingHopPermit ?? inheritedPermit);
-  // Capture at helper creation, before another leg can replace the pending handoff.
-  const transientSendReporter = (permit = pendingHopPermit ?? inheritedPermit) =>
-    createPhysicalSendReporter(sendBudget, () => ({ poolId: logCtx.spendPoolId ?? logCtx.provider,
-      identityId: logCtx.accountLogLabel }), permit, charged => {
+  const physicalSendReporter = (permit?: SingleUseDispatchPermit, explicitContinuation = false,
+    wireEstimate?: { inputTokens: number; outputCeilingTokens: number },
+    receiptOwned = false, targetKey = explicitContinuation ? `native-continuation:${crypto.randomUUID()}` : undefined) => {
+    let unreportedWorkflowStarts = 0;
+    const reporter = createPhysicalSendReporter(sendBudget, () => ({ ...responsesSpendTarget(logCtx),
+      ...(targetKey ? { targetKey } : {}),
+      ...(wireEstimate ? { estimate: wireEstimate, explicitEstimate: true } : {}) }), permit, charged => {
       noteTargetSends(Math.max(0, charged));
       options.onCompactionRecoverySendsReported?.(charged);
-      chargeWorkflowSends(workflowRootId, charged);
+      const prepaid = Math.min(unreportedWorkflowStarts, Math.max(0, charged));
+      unreportedWorkflowStarts -= prepaid;
+      if (!physicalWorkflowAccounting) chargeWorkflowSends(workflowRootId, charged - prepaid);
+    }, { explicitContinuation, receiptOwned });
+    if (compactHandoffSendCeiling !== undefined && !explicitContinuation && reporter.beforeSend) {
+      const beforeSend = reporter.beforeSend;
+      let prepaid = permit !== undefined;
+      reporter.beforeSend = freshRetry => {
+        if (!beforeSend(freshRetry || !prepaid)) return false;
+        prepaid = false;
+        return true;
+      };
+    }
+    if (!receiptOwned && workflowRootId && !physicalWorkflowAccounting) {
+      const beforeSend = reporter.beforeSend, close = reporter.close;
+      let closed = false;
+      reporter.beforeSend = reserveRetrySpend => {
+        const policy = currentWorkflowBudgetPolicy();
+        // Check before a legacy permit's admission can spend it. No await separates this
+        // read from the atomic claim, and the reporter owns the later accounting receipt.
+        if (closed || workflowSendCeilingReached(workflowRootId, policy) || beforeSend?.(reserveRetrySpend) === false
+          || !reserveWorkflowSend(workflowRootId, policy)) return false;
+        unreportedWorkflowStarts++;
+        return true;
+      };
+      reporter.close = () => { closed = true; close?.(); };
+    }
+    return reporter;
+  };
+  // Capture at helper creation, before another leg can replace the pending handoff.
+  const transientSendReporter = (permit = pendingHopPermit ?? inheritedPermit, receiptOwned = false) =>
+    physicalSendReporter(permit, false, undefined, receiptOwned);
+  // A helper owns a fresh booking, never a routed leg's permit or target-local retry counter.
+  const dispatchSidecarSend: AuxiliaryModelSend = async (target, dispatch) => {
+    if (!isRequestExecutionBudget(sendBudget)) {
+      if (!reserveWorkflowSend(workflowRootId, currentWorkflowBudgetPolicy())) throw new SendBudgetExhaustedError();
+      sendBudget.used++;
+      return dispatch();
+    }
+    const decision = sendBudget.reserveDispatch({
+      sendClass: "auxiliary", targetKey: target.targetKey,
+      spendScopes: { poolId: target.poolId, identityId: target.identityId ?? "" },
+      spendEstimate: target.estimate,
     });
+    if (!decision.allowed) throw new SendBudgetExhaustedError();
+    const permit = decision.permit;
+    const run = () => {
+      const policy = currentWorkflowBudgetPolicy();
+      // No await separates this precheck, synchronous permit admission and the root claim.
+      // Refuse before use() so the finally path can return an unused reservation.
+      if (!physicalWorkflowAccounting && workflowSendCeilingReached(workflowRootId, policy)) throw new SendBudgetExhaustedError();
+      if (!permit.use()) throw new SendBudgetExhaustedError();
+      if (!physicalWorkflowAccounting && !reserveWorkflowSend(workflowRootId, policy)) throw new SendBudgetExhaustedError();
+      return dispatch();
+    };
+    try { return await (permit.execute ? permit.execute(run) : run()); }
+    finally { permit.release(); }
+  };
   // Refused before any dispatch, and deliberately not by evicting the root's ledger entry:
   // dropping the record to make room would hand the fan-out a fresh allowance, which is the
   // laundering this ceiling exists to stop. The client is told the task needs a new grant
   // rather than being given a synthetic upstream error.
-  if (workflowSendCeilingReached(workflowRootId)) {
+  if (workflowSendCeilingReached(workflowRootId, currentWorkflowBudgetPolicy())) {
     // A log context exists here, unlike at HTTP admission, so the row this request writes is
     // marked synthetic rather than reading as a request that vanished with zero sends.
     return workflowRefusalResponse("workflow-sends-exhausted", logCtx, undefined, workflowRootId);
@@ -134,26 +249,19 @@ export function createResponsesSendBudget(
   // typed as the narrow holder so a caller that predates this can still pass one, so narrow it
   // once here rather than asserting at each adapter call site.
   const adapterSendBudget = isRequestExecutionBudget(sendBudget) ? sendBudget : undefined;
+  const hasCapturedSpendCeiling = (target: SpendScopes = {}): boolean => responsesHasCapturedSpendCeiling(sendBudget, req, logCtx, target);
   /**
    * Records an adapter's OWN inner retries against this attempt.
    *
-   * Ordinal 1 is the send each call site already recorded through `noteRoutedAttemptSend`, so only
-   * the extra physical sends are added here and an adapter that does not retry internally
-   * leaves its log byte-for-byte as it was. Kiro reaches roughly eighteen sends per call and
-   * Cursor re-sends a whole turn, and both reported one; a count that cannot be observed
-   * cannot be pinned by a regression, which is why the instrumentation precedes the cap.
+   * The first receipt binds the attempt's identity. The budget counts every receipt, and
+   * subsequent sends add to the active attempt without rebinding the credential.
    */
   const noteAdapterPhysicalSend = (
     inputTokens: number | undefined,
     send: { ordinal: number; recovery?: AttemptRecoveryKind },
-    options: { readonly includeFirst?: boolean } = {},
   ): void => {
-    // Ordinal 1 is skipped because the caller normally records it before dispatch. An adapter
-    // that reports every send asks for it to be counted here instead, so that the first send is
-    // logged where it actually happens rather than before admission could still refuse it.
     targetSendsUsed += 1;
-    if (send.ordinal <= 1 && options.includeFirst !== true) return;
-    noteAttemptSend(logCtx.activeAttempt, inputTokens, send.recovery);
+    if (send.ordinal > 1) noteAttemptSend(logCtx.activeAttempt, inputTokens, send.recovery);
   };
   /**
    * Records a recovery an adapter was ready to make and the budget refused.
@@ -266,7 +374,7 @@ export function createResponsesSendBudget(
   /**
    * One credential hop of this logical request, admitted by the INTERSECTION of two bounds.
    *
-   * The snapshotted generic OAuth roster cap and `ANTHROPIC_POOL_MAX_FAILOVERS_PER_REQUEST`
+   * The snapshotted generic OAuth and Anthropic roster caps
    * bound rotation within one credential roster. What neither
    * can see is everything else this request already sent, so three hops layered on a spent
    * budget still reached upstream three more times. A hop now happens only when its own layer
@@ -312,33 +420,73 @@ export function createResponsesSendBudget(
     /401|429|oauth|rate-limit|key/.test(recovery) ? "auth-recovery" : "repair";
 
   return {
+    imageRecoverySendReporter: (body: string, maxOutputTokens: number) => {
+      // Each leg needs its own seed at normal capacity, on the ordinary physical-send counter.
+      const reporter = physicalSendReporter(undefined, false, { inputTokens: estimateTokens(body, logCtx.model),
+        outputCeilingTokens: maxOutputTokens }, false, `image-413:${crypto.randomUUID()}`);
+      const beforeSend = reporter.beforeSend;
+      reporter.beforeSend = () => {
+        const target = responsesSpendTarget(logCtx);
+        // A legacy or observe-only holder may know the ceiling without being able to reserve.
+        if (adapterSendBudget?.spendEnforced !== true && hasCapturedSpendCeiling(target)) return false;
+        return beforeSend?.() !== false;
+      };
+      return reporter;
+    },
     workflowRootId,
     noteTransientSends,
     transientSendReporter,
+    /**
+     * A new native continuation cannot consume an initial or recovery booking. Its
+     * reservation is priced on the exact successor frame about to leave — the
+     * production dispatch path always supplies it. The merged outgoing body's
+     * max_output_tokens replaces the output reservation when present, including null.
+     * When the wire omits it, retain the caller's local output reservation: the
+     * canonical backend strips unsupported output caps. Input is always remeasured.
+     */
+    continuationSendReporter: (frame: { body: Record<string, unknown>; text: string }) =>
+      physicalSendReporter(undefined, true, {
+        inputTokens: Math.max(1, estimateTokens(frame.text, logCtx.model)),
+        outputCeilingTokens: typeof frame.body.max_output_tokens === "number"
+          && Number.isFinite(frame.body.max_output_tokens) && frame.body.max_output_tokens > 0
+          ? Math.trunc(frame.body.max_output_tokens)
+          : Object.hasOwn(frame.body, "max_output_tokens") ? 0 : logCtx.spendOutputCeilingTokens ?? 0,
+      }),
     remainingTransientSendBudget,
     /** Only this child's prepaid send, not every pending external booking, is spendable here. */
     initialSendAllowance: (cap: number): number => Math.min(cap,
       remainingTransientSendBudget(cap) + (initialPermit ? 1 : 0)),
     /** At final executor admission, settle only the owning booking or reserve this send. */
-    noteInitialDispatch: (prepaid = initialPermit): void => {
+    noteInitialDispatch: (prepaid = initialPermit, reserveUnbookedSend = false): void => {
+      const policy = currentWorkflowBudgetPolicy();
+      if (!physicalWorkflowAccounting && workflowSendCeilingReached(workflowRootId, policy)) {
+        prepaid?.release();
+        throw new SendBudgetExhaustedError();
+      }
       if (prepaid) {
-        if (!prepaid.assumeCharge()) throw new SendBudgetExhaustedError();
+        if (!prepaid.assumeCharge()) { prepaid.release(); throw new SendBudgetExhaustedError(); }
         if (prepaid === initialPermit) initialPermit = undefined;
-      } else if (adapterSendBudget && (options.comboInitialSend || options.compactionRecoveryPermit)) {
+      } else if (adapterSendBudget && (reserveUnbookedSend || options.comboInitialSend || options.compactionRecoveryPermit)) {
         const decision = adapterSendBudget.reserveDispatch({ sendClass: "transient",
           targetKey: adapterSendBudget.lastTargetKey ?? `${logCtx.provider}/${logCtx.model}` });
-        if (!decision.allowed || !decision.permit.use()) throw new SendBudgetExhaustedError();
+        if (!decision.allowed) throw new SendBudgetExhaustedError();
+        if (!decision.permit.use()) { decision.permit.release(); throw new SendBudgetExhaustedError(); }
       } else {
         // Legacy direct callers can prebook without handing over a permit; keep their reporter.
-        noteTransientSends(1);
+        if (reserveUnbookedSend && sendBudgetExhausted()) throw new SendBudgetExhaustedError();
+        if (adapterSendBudget?.claimWorkflowSend && !adapterSendBudget.claimWorkflowSend()) throw new SendBudgetExhaustedError();
+        if (!physicalWorkflowAccounting && !reserveWorkflowSend(workflowRootId, policy)) throw new SendBudgetExhaustedError();
+        recordTransientSends(1, pendingHopPermit ?? inheritedPermit, true);
         return;
       }
+      if (!physicalWorkflowAccounting && !reserveWorkflowSend(workflowRootId, policy)) throw new SendBudgetExhaustedError();
       targetSendsUsed += 1;
       options.onCompactionRecoverySendsReported?.(1);
-      chargeWorkflowSends(workflowRootId, 1);
     },
     /** Physical sends reported by this owner; unrelated shared reservations cannot consume it. */
     get targetSendsUsed(): number { return targetSendsUsed; },
+    /** Attribute sends charged by a separate recovery permit to this target. */
+    noteTargetSends,
     /**
      * Charged sends, including open prepaid reservations, across this logical request.
      *
@@ -347,6 +495,9 @@ export function createResponsesSendBudget(
      */
     get sendsUsed(): number { return sendBudget.used; },
     adapterSendBudget,
+    compactHandoffSendCeiling,
+    hasCapturedSpendCeiling,
+    dispatchSidecarSend,
     adapterDispatchBudget,
     refundableAdapterDispatchBudget,
     noteAdapterPhysicalSend,
@@ -390,11 +541,15 @@ function adapterDispatchBudgetView(
   return {
     get physicalStarted() { return budget.physicalStarted; },
     get physicalLimit() { return budget.physicalLimit; },
+    get workflowCountObserved() { return budget.workflowCountObserved; },
     get spendEnforced() { return budget.spendEnforced; },
     get spendPolicyStarted() { return budget.spendPolicyStarted; },
     get spendAdmissionPolicy() { return budget.spendAdmissionPolicy; },
+    hasCapturedSpendCeiling: target => requestHasCapturedSpendCeiling(budget, target),
     startRequest: target => budget.startRequest?.(target),
-    claimPhysicalSend: () => budget.claimPhysicalSend?.(),
+    claimPhysicalSend: auxiliary => auxiliary ? budget.claimPhysicalSend?.(true) : budget.claimPhysicalSend?.(),
+    claimContinuationPhysicalSend: () => budget.claimContinuationPhysicalSend?.(),
+    claimWorkflowSend: auxiliary => (auxiliary ? budget.claimWorkflowSend?.(true) : budget.claimWorkflowSend?.()) ?? true,
     beginSpendProducer: () => budget.beginSpendProducer?.(),
     get used(): number { return budget.used; },
     set used(next: number) { budget.used = next; },

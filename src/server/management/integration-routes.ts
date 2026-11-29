@@ -9,12 +9,16 @@
  * Design of record: devlog/_fin/260802_client_toggle_api/040_wp4_management_api.md.
  */
 import { readFileSync } from "node:fs";
+import { dirname } from "node:path";
+import { LinkApplyBusyError, withLinkApply } from "../../client/link-home";
 import { saveConfigPreservingClaudeCode } from "../../config";
 import { listAsideProfileStates, type AsideProfilesInput } from "../../integrations/aside-profiles";
 import {
   handleAsideProfileRoutes, asideJournalResponse, asideRestoreResponse,
   asideJournalDeleteResponse, type AsideProfileRouteOptions,
 } from "./aside-profile-routes";
+import { hermesProfileListResponse, hermesRequestScope, scopeHermesProfileRequest } from "./hermes-profile-routes";
+import { HermesProfileError } from "../../integrations/hermes-profiles";
 import type { IntegrationIO } from "../../integrations/config-io";
 import { createClineIO } from "../../integrations/cline-io";
 import { matchesOperationResult } from "../../integrations/journal";
@@ -26,6 +30,7 @@ import {
 import { detectRaycast, type RaycastInstall } from "../../integrations/raycast-detect";
 import { readIntegrationState, readOwnedDroidReasoningDefaults } from "../../integrations/state";
 import { droidReasoningModels, validateDroidReasoningDefaults } from "../../clients/config-export";
+import { isExportModelNames, supportsAliasModelNames, type ExportModelNames } from "../../clients/config-export/model-names";
 import { createIntegrationStateStore, type IntegrationStateStore } from "../../integrations/store";
 import {
   applyIntegrationCoordinated,
@@ -45,6 +50,8 @@ import {
   setIntegrationMutationFlightTestHook,
 } from "../../integrations/mutation-flight";
 import { jsonResponse } from "../auth-cors";
+import { isRouteClientId, type RouteClientIntent } from "../../link/route-intent";
+import { prepareHomeIntegrationDecision, recordHomeIntegrationDecision } from "./home-integration-decision";
 import { readManagementJsonBody, rethrowManagementBodyTooLarge } from "./body";
 import { managementInferencePort, type ManagementContext } from "./context";
 import { exportSnapshotIdentity, loadExportModels, previewExportSnapshot } from "./model-rows";
@@ -79,6 +86,8 @@ export type IntegrationStateEnvelope = {
     models: Array<{ model: string; label: string; efforts: string[] }>;
     defaults: Record<string, string>;
   };
+  /** The Hermes profile a profile-scoped read describes (#7674). */
+  hermesProfile?: string;
 } & IntegrationStateRecord;
 
 export interface IntegrationStateListEnvelope {
@@ -86,8 +95,8 @@ export interface IntegrationStateListEnvelope {
 }
 
 export type IntegrationToggleEnvelope =
-  | ({ clientId: IntegrationClientId } & ApplyResult)
-  | ({ clientId: IntegrationClientId } & DisableResult);
+  | ({ clientId: IntegrationClientId; advisorMcp?: unknown } & ApplyResult)
+  | ({ clientId: IntegrationClientId; advisorMcp?: unknown } & DisableResult);
 
 export type IntegrationRestoreEnvelope = {
   clientId: IntegrationClientId;
@@ -119,6 +128,7 @@ export interface IntegrationJournalRow {
 
 export interface IntegrationToggleBody {
   enabled: boolean;
+  modelNames?: ExportModelNames;
   /**
    * Opt in to replacing a conflicted block with the one opencodex would write.
    *
@@ -144,6 +154,8 @@ let integrationMutationTestHooks: {
    */
   store?: IntegrationStateStore;
   run?: (operation: () => Promise<unknown>) => Promise<unknown>;
+  afterWriterStart?: () => void;
+  afterBoundSnapshot?: () => Promise<void>;
 } | null = null;
 
 /**
@@ -181,6 +193,37 @@ function pathOverrides(): { env?: NodeJS.ProcessEnv; home?: string } {
   };
 }
 
+/** A selected Hermes profile's environment and explicit target; nothing for any other request. */
+function scopedPathOverrides(ctx: ManagementContext, clientId: IntegrationClientId): Pick<IntegrationWriteInput, "env" | "home" | "resolvedPaths"> {
+  const scope = clientId === "hermes" ? hermesRequestScope(ctx.req) : undefined;
+  return scope?.resolvedPaths ? { ...pathOverrides(), env: scope.env, resolvedPaths: { ...scope.resolvedPaths } } : pathOverrides();
+}
+
+/** Flight keys carry the profile, so a second profile is busy instead of joining the first one's write. */
+function scopedFlightKey(ctx: ManagementContext, key: string): string {
+  const scope = hermesRequestScope(ctx.req);
+  return scope?.resolvedPaths ? `hermes-profile:${scope.profile.name}:${key}` : key;
+}
+
+/** A Hermes-scoped request may only ever see Hermes operations. */
+function outsideHermesScope(ctx: ManagementContext, clientId: IntegrationClientId): boolean {
+  return hermesRequestScope(ctx.req) !== undefined && clientId !== "hermes";
+}
+
+/** The selected profile's boundary, as a writer refusal; null when it holds or nothing is pinned. */
+function hermesBoundaryRefusal(ctx: ManagementContext): WriteRefused | null {
+  const scope = hermesRequestScope(ctx.req);
+  try {
+    scope?.assertBoundary();
+    return null;
+  } catch (error) {
+    return {
+      ok: false, reason: "unsafe", state: "unsafe", clientId: "hermes",
+      message: error instanceof Error ? error.message : "Hermes profile cannot be changed safely",
+    };
+  }
+}
+
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -203,6 +246,8 @@ export function setIntegrationMutationFlightTestHooks(
     /** Binds the WHOLE request — reads, writes and journal — to one store. */
     store?: IntegrationStateStore;
     run?: (operation: () => Promise<unknown>) => Promise<unknown>;
+    afterWriterStart?: () => void;
+    afterBoundSnapshot?: () => Promise<void>;
   } | null,
 ): void {
   integrationMutationTestHooks = hooks;
@@ -221,8 +266,10 @@ export function setIntegrationMutationFlightTestHooks(
  * while handing the writer a separate default store, so a test could not bind
  * the whole operation to a temp root (A-gate round 12).
  */
-function integrationStore(): IntegrationStateStore {
-  return integrationMutationTestHooks?.store ?? createIntegrationStateStore();
+function integrationStore(ctx?: ManagementContext): IntegrationStateStore {
+  // A selected Hermes profile owns its own store; every other request keeps the root.
+  return (ctx ? hermesRequestScope(ctx.req)?.store : undefined)
+    ?? integrationMutationTestHooks?.store ?? createIntegrationStateStore();
 }
 
 function asideOptions(ctx: ManagementContext): AsideProfileRouteOptions {
@@ -242,11 +289,39 @@ function asideOptions(ctx: ManagementContext): AsideProfileRouteOptions {
   };
 }
 
+/**
+ * Which Aside requests are a Home decision, and the profiles each may enable: a toggle of one
+ * profile or all of them, or a profile restore. Undefined for reads, previews, journal and sync.
+ */
+async function asideDecisionScope(ctx: ManagementContext, known: unknown): Promise<readonly number[] | "all" | undefined> {
+  // The paths handleAsideProfileRoutes owns: the whole set, the profile collection, one profile,
+  // and one profile's restore.
+  const match = /^\/api\/client-integrations\/aside(?:\/profiles(?:\/(0|[1-9][0-9]*)(\/restore)?)?)?$/.exec(ctx.url.pathname);
+  if (!match) return undefined;
+  const restore = match[2] !== undefined && ctx.req.method === "POST";
+  const toggle = match[2] === undefined && ctx.req.method === "PUT";
+  if (!toggle && !restore) return undefined;
+  const raw = match[1] ?? ctx.url.searchParams.get("profile");
+  const id = raw !== null && /^(0|[1-9][0-9]*)$/.test(raw) && Number.isSafeInteger(Number(raw)) ? Number(raw) : undefined;
+  if (restore) return id === undefined ? [] : [id];
+  const body = known !== undefined ? known : await readJsonBody({ ...ctx, req: ctx.req.clone() });
+  if (!isPlainRecord(body) || body.enabled !== true) return [];
+  return id === undefined ? "all" : [id];
+}
+
+/** A file client's Home decision as its ownership record stands after a restore. */
+function ownedIntent(store: IntegrationStateStore, clientId: IntegrationClientId): RouteClientIntent {
+  const owner = store.readRecords()[clientId];
+  return { enabled: Boolean(owner),
+    ...(owner?.modelNames && (clientId === "hermes" || clientId === "commandcode") ? { modelNames: owner.modelNames } : {}) };
+}
+
 async function buildIntegrationWriteInput(
   clientId: IntegrationClientId,
   ctx: ManagementContext,
   store: IntegrationStateStore,
   droidReasoningDefaults?: Record<string, string>,
+  modelNames?: ExportModelNames,
 ): Promise<IntegrationWriteInput> {
   return {
     clientId,
@@ -254,9 +329,10 @@ async function buildIntegrationWriteInput(
     config: ctx.config,
     port: managementInferencePort(ctx),
     ...(droidReasoningDefaults === undefined ? {} : { droidReasoningDefaults: { ...droidReasoningDefaults } }),
+    ...(modelNames === undefined ? {} : { modelNames }),
     store,
     io: integrationMutationTestHooks?.io,
-    ...pathOverrides(),
+    ...scopedPathOverrides(ctx, clientId),
   };
 }
 
@@ -268,12 +344,13 @@ async function buildIntegrationWriteInput(
  * that persists configuration. Everything else is shared, so a preview and the commit that follows
  * it cannot disagree for any reason except the state genuinely moving.
  */
-async function buildIntegrationPreviewInput(
+function buildIntegrationPreviewInput(
   clientId: IntegrationClientId,
   ctx: ManagementContext,
   store: IntegrationStateStore,
   droidReasoningDefaults?: Record<string, string>,
-): Promise<{ input: IntegrationWriteInput; identity: string } | null> {
+  modelNames?: ExportModelNames,
+): { input: IntegrationWriteInput; identity: string } | null {
   const snapshot = previewExportSnapshot(ctx.config);
   // No cached roster means no honest snapshot to plan against. Gathering one here would make a
   // read refresh credentials and write the provider cache, which is the thing preview must not do.
@@ -286,9 +363,10 @@ async function buildIntegrationPreviewInput(
       config: ctx.config,
       port: managementInferencePort(ctx),
       ...(droidReasoningDefaults === undefined ? {} : { droidReasoningDefaults: { ...droidReasoningDefaults } }),
+      ...(modelNames === undefined ? {} : { modelNames }),
       store,
       io: integrationMutationTestHooks?.io,
-      ...pathOverrides(),
+      ...scopedPathOverrides(ctx, clientId),
     },
   };
 }
@@ -328,7 +406,7 @@ function restoreClientScopeResponse(ctx: ManagementContext, opId: string, expect
   if (expectedClientId === undefined) return null;
   if (typeof expectedClientId !== "string" || !isIntegrationClientId(expectedClientId)) return invalidClientResponse(ctx);
   try {
-    const operation = integrationStore().findOperation(opId);
+    const operation = integrationStore(ctx).findOperation(opId);
     if (!operation) return jsonResponse({ error: "integration operation not found", code: "integration_operation_not_found", opId }, 404, ctx.req, ctx.config);
     if (operation.clientId !== expectedClientId) return jsonResponse({ error: "integration operation belongs to a different client", code: "integration_client_mismatch" }, 409, ctx.req, ctx.config);
     return null;
@@ -344,6 +422,15 @@ function isStringRecord(value: unknown): value is Record<string, string> {
 
 function invalidDroidDefaultsResponse(ctx: ManagementContext, message: string): Response {
   return jsonResponse({ error: message, code: "invalid_droid_reasoning_defaults" }, 400, ctx.req, ctx.config);
+}
+
+function readModelNames(ctx: ManagementContext, body: Record<string, unknown>, client: string, operation: string): ExportModelNames | Response | undefined {
+  if (!Object.hasOwn(body, "modelNames")) return undefined;
+  if (!isExportModelNames(body.modelNames) || !supportsAliasModelNames(client)
+    || (operation !== "apply" && operation !== "overwrite")) {
+    return jsonResponse({ error: "modelNames must be alias or routed and requires Hermes or Command Code apply or overwrite", code: "invalid_model_names" }, 400, ctx.req, ctx.config);
+  }
+  return body.modelNames;
 }
 
 function readDroidReasoningDefaults(
@@ -418,6 +505,7 @@ function stalePlanGuard(
   fingerprint: string,
   capturedIdentity: string | null,
   droidReasoningDefaults?: Record<string, string>,
+  modelNames?: ExportModelNames,
 ): {
   revalidate: NonNullable<CoordinatedIntegrationOptions["revalidate"]>;
   response: () => Response | null;
@@ -433,7 +521,7 @@ function stalePlanGuard(
        * without ever swapping the roster this mutation is about to use.
        */
       if (exportSnapshotIdentity(ctx.config) !== capturedIdentity) {
-        const refreshed = await buildIntegrationPreviewInput(clientId, ctx, store, droidReasoningDefaults);
+        const refreshed = await buildIntegrationPreviewInput(clientId, ctx, store, droidReasoningDefaults, modelNames);
         stale = refreshed === null ? "unavailable" : previewIntegration(refreshed.input, request);
         return { ok: false, reason: "conflict", state: "conflict", clientId, message: "the model roster changed while confirming" };
       }
@@ -455,6 +543,10 @@ function stalePlanGuard(
 }
 
 function internalErrorResponse(error: unknown, ctx: ManagementContext): Response {
+  // A selected Hermes profile whose boundary stopped holding is a refusal, not a server fault.
+  if (error instanceof HermesProfileError) {
+    return jsonResponse({ error: error.message, code: error.code, clientId: "hermes" }, error.status, ctx.req, ctx.config);
+  }
   return jsonResponse({
     error: error instanceof Error ? error.message : String(error),
     code: "integration_internal_error",
@@ -471,6 +563,34 @@ async function readJsonBody(ctx: ManagementContext): Promise<unknown | Response>
       code: "invalid_json_body",
     }, 400, ctx.req, ctx.config);
   }
+}
+
+/**
+ * `ocx sync` refreshes an already-connected Pi file through this route instead of rebuilding it
+ * in the CLI process. Pi may carry raw nested selectors, and a raw selector is only safe when the
+ * proxy that will serve it proves it routes to the same model (#8172). Proving it against the
+ * CLI's own saved configuration and router cache could write a selector this proxy routes
+ * elsewhere, so the refresh runs here, against this process's config, router and roster.
+ */
+export const PI_SYNC_PATH = "/api/client-integrations/pi/sync";
+
+async function piSyncResponse(ctx: ManagementContext): Promise<Response> {
+  const body = await readJsonBody(ctx);
+  if (body instanceof Response) return body;
+  if (!isPlainRecord(body) || Object.keys(body).length !== 0) {
+    return jsonResponse({ error: "Pi sync expects an empty object", code: "invalid_pi_sync_body" }, 400, ctx.req, ctx.config);
+  }
+  const { refreshOwnedCatalogIntegrations } = await import("../../integrations/catalog-refresh");
+  const results = await refreshOwnedCatalogIntegrations({
+    config: ctx.config,
+    port: managementInferencePort(ctx),
+    models: () => loadExportModels(ctx.config),
+    store: integrationStore(),
+    ...pathOverrides(),
+    ...(integrationMutationTestHooks?.io ? { io: integrationMutationTestHooks.io } : {}),
+  }, ["pi"]);
+  const ok = results.every(result => result.ok);
+  return jsonResponse({ ok, clientId: "pi", results }, ok ? 200 : 207, ctx.req, ctx.config);
 }
 
 function writerFailureResponse(
@@ -563,12 +683,14 @@ async function handleJournalDelete(ctx: ManagementContext): Promise<Response> {
       code: "invalid_op_id",
     }, 400, req, ctx.config);
   }
-  const aside = await asideJournalDeleteResponse(ctx, opId, asideOptions(ctx));
-  if (aside) return aside;
+  if (!hermesRequestScope(ctx.req)) {
+    const aside = await asideJournalDeleteResponse(ctx, opId, asideOptions(ctx));
+    if (aside) return aside;
+  }
   try {
-    const store = integrationStore();
+    const store = integrationStore(ctx);
     const operation = store.findOperation(opId);
-    if (!operation) {
+    if (!operation || outsideHermesScope(ctx, operation.clientId)) {
       // Already retired, or never existed. Both are 404: the tombstone hides
       // the row from findOperation, so a double-click is idempotent here
       // rather than a second deletion of something.
@@ -625,10 +747,53 @@ async function handleJournalDelete(ctx: ManagementContext): Promise<Response> {
 }
 
 export async function handleIntegrationRoutes(ctx: ManagementContext): Promise<Response | null> {
+  // The Antigravity app and agy CLI connectors are only read by their dashboard tab and CLI; load on demand.
+  if (ctx.url.pathname === "/api/gateway-clients" || ctx.url.pathname.startsWith("/api/gateway-clients/")) {
+    const { handleGatewayClientRoutes } = await import("./gateway-client-routes");
+    return handleGatewayClientRoutes(ctx);
+  }
+  // Aside delegates before the ordinary client handler. Reject unsupported intent before that
+  // delegation can enumerate profiles, load catalogs, or write a different preference.
+  let asideBody: unknown;
+  if (/^\/api\/client-integrations\/aside\/profiles(?:\/|$)/.test(ctx.url.pathname)
+    && (ctx.req.method === "PUT" || ctx.req.method === "POST")) {
+    const body = await readJsonBody({ ...ctx, req: ctx.req.clone() });
+    if (body instanceof Response) return body;
+    asideBody = body;
+    if (isPlainRecord(body)) {
+      const naming = readModelNames(ctx, body, "aside", "apply");
+      if (naming instanceof Response) return naming;
+    }
+  }
+  const hermesBase = { store: integrationStore(), ...pathOverrides() };
+  const hermesProfiles = await hermesProfileListResponse(ctx, hermesBase, () => loadExportModels(ctx.config),
+    (scope, models) => readIntegrationState({
+      clientId: "hermes", models, config: ctx.config,
+      port: managementInferencePort(ctx), store: scope?.store ?? hermesBase.store, ...pathOverrides(),
+      ...(scope?.resolvedPaths ? { env: scope.env, resolvedPaths: { ...scope.resolvedPaths } } : {}),
+    }));
+  if (hermesProfiles) return hermesProfiles;
+  const hermesScoped = scopeHermesProfileRequest(ctx, hermesBase);
+  if (hermesScoped instanceof Response) return hermesScoped;
+  if (hermesScoped) ctx = hermesScoped;
   const { req, url } = ctx;
   const profileOptions = asideOptions(ctx);
-  const aside = await handleAsideProfileRoutes(ctx, profileOptions);
+  // An Aside profile change is the Home's decision (home-integration-decision.ts).
+  const asideDecision = ctx.config.runtimeRole === "client" ? undefined : await asideDecisionScope(ctx, asideBody);
+  let aside: Response | null;
+  try {
+    aside = asideDecision === undefined ? await handleAsideProfileRoutes(ctx, profileOptions) : await withLinkApply(async () => {
+      const refused = prepareHomeIntegrationDecision(ctx, "aside", asideDecision);
+      if (refused) return refused;
+      const response = await handleAsideProfileRoutes(ctx, profileOptions);
+      return response && response.status >= 200 && response.status < 300 ? recordHomeIntegrationDecision(ctx, "aside", response) : response;
+    });
+  } catch (error) {
+    if (error instanceof LinkApplyBusyError) return jsonResponse({ error: "integration mutation busy", code: "integration_mutation_busy", clientId: "aside" }, 409, req, ctx.config);
+    throw error;
+  }
   if (aside) return aside;
+  if (url.pathname === PI_SYNC_PATH && req.method === "POST") return piSyncResponse(ctx);
   if (url.searchParams.has("profile")
     && (url.pathname === INTEGRATION_COLLECTION_PATH || url.pathname.startsWith(INTEGRATION_ROUTE_PREFIX))
     && !INTEGRATION_HISTORY_PATHS.includes(url.pathname)) {
@@ -673,10 +838,10 @@ export async function handleIntegrationRoutes(ctx: ManagementContext): Promise<R
     if (requestedClient !== null && !isIntegrationClientId(requestedClient)) {
       return invalidClientResponse(ctx);
     }
-    const asideJournal = await asideJournalResponse(ctx, requestedClient, profileOptions);
+    const asideJournal = hermesRequestScope(req) ? null : await asideJournalResponse(ctx, requestedClient, profileOptions);
     if (asideJournal) return asideJournal;
     try {
-      const store = integrationStore();
+      const store = integrationStore(ctx);
       const storedOperations = store.listOperations(requestedClient ?? undefined);
       const newestByClient = new Map<IntegrationClientId, string>();
       for (const operation of storedOperations) {
@@ -770,6 +935,9 @@ export async function handleIntegrationRoutes(ctx: ManagementContext): Promise<R
     if (previewClient === "aside") {
       return jsonResponse({ error: "Use the canonical Aside profile path", code: "invalid_aside_profile_path" }, 400, req, ctx.config);
     }
+    if (outsideHermesScope(ctx, previewClient as IntegrationClientId)) {
+      return jsonResponse({ error: "A Hermes profile plan must name the Hermes client", code: "invalid_hermes_profile" }, 400, req, ctx.config);
+    }
     const operation = parsed.operation;
     if (operation !== "apply" && operation !== "overwrite" && operation !== "disable") {
       return jsonResponse({
@@ -779,9 +947,11 @@ export async function handleIntegrationRoutes(ctx: ManagementContext): Promise<R
     }
     const droidDefaults = readDroidReasoningDefaults(ctx, parsed, previewClient, operation);
     if (droidDefaults instanceof Response) return droidDefaults;
+    const modelNames = readModelNames(ctx, parsed, previewClient, operation);
+    if (modelNames instanceof Response) return modelNames;
     try {
       const captured = await buildIntegrationPreviewInput(
-        previewClient as IntegrationClientId, ctx, integrationStore(), droidDefaults,
+        previewClient as IntegrationClientId, ctx, integrationStore(ctx), droidDefaults, modelNames,
       );
       if (!captured) return previewUnavailableResponse(ctx);
       if (droidDefaults !== undefined) {
@@ -798,6 +968,10 @@ export async function handleIntegrationRoutes(ctx: ManagementContext): Promise<R
     if (req.method !== "POST") return null;
     const parsed = await readJsonBody(ctx);
     if (parsed instanceof Response) return parsed;
+    if (isPlainRecord(parsed)) {
+      const naming = readModelNames(ctx, parsed, "", "restore");
+      if (naming instanceof Response) return naming;
+    }
     if (!isPlainRecord(parsed) || typeof parsed.opId !== "string" || parsed.opId.trim().length === 0) {
       return jsonResponse({ error: "opId must be a non-empty string", code: "invalid_op_id" }, 400, req, ctx.config);
     }
@@ -808,14 +982,14 @@ export async function handleIntegrationRoutes(ctx: ManagementContext): Promise<R
     const scopeResponse = restoreClientScopeResponse(ctx, opId, parsed.expectedClientId, url.pathname === "/api/client-integrations/commandcode/restore/preview" ? "commandcode" : undefined);
     if (scopeResponse) return scopeResponse;
     try {
-      const store = integrationStore();
+      const store = integrationStore(ctx);
       const operation = store.findOperation(opId);
       /*
        * Answered as "not found" rather than by reading the row back to the caller. A preview is
        * reached before any confirmation, so it is the cheapest place to probe journal contents,
        * and it declines to be one.
        */
-      if (!operation) {
+      if (!operation || outsideHermesScope(ctx, operation.clientId)) {
         return jsonResponse({
           error: "integration operation not found",
           code: "integration_operation_not_found",
@@ -844,6 +1018,10 @@ export async function handleIntegrationRoutes(ctx: ManagementContext): Promise<R
     if (req.method !== "POST") return null;
     const parsed = await readJsonBody(ctx);
     if (parsed instanceof Response) return parsed;
+    if (isPlainRecord(parsed)) {
+      const naming = readModelNames(ctx, parsed, "", "restore");
+      if (naming instanceof Response) return naming;
+    }
     if (!isPlainRecord(parsed) || typeof parsed.opId !== "string" || parsed.opId.trim().length === 0) {
       return jsonResponse({
         error: "opId must be a non-empty string",
@@ -871,18 +1049,34 @@ export async function handleIntegrationRoutes(ctx: ManagementContext): Promise<R
     }
     // The binding travels with the request. Dropping it here routed a bound Aside restore into
     // the unbound path, which executed the mutation while its confirmation went unexamined.
-    const asideRestore = await asideRestoreResponse(ctx, {
+    // A Hermes-scoped restore never delegates: its operation lives in the selected Hermes store.
+    // A restore on the Home is its decision (home-integration-decision.ts); a Hermes profile's is not.
+    const restoreDecides = ctx.config.runtimeRole !== "client" && !hermesRequestScope(req)?.resolvedPaths;
+    const restoreAside = () => asideRestoreResponse(ctx, {
       opId,
       confirmDrift,
       ...(parsed.operation === undefined ? {} : { operation: parsed.operation }),
       ...(parsed.planFingerprint === undefined ? {} : { planFingerprint: parsed.planFingerprint }),
     }, profileOptions);
+    let asideRestore: Response | null;
+    try {
+      const rootEntry = integrationStore(ctx).findOperation(opId);
+      asideRestore = hermesRequestScope(req) ? null : rootEntry && rootEntry.clientId !== "aside" ? await restoreAside() : restoreDecides ? await withLinkApply(async () => {
+        const refused = prepareHomeIntegrationDecision(ctx, undefined);
+        if (refused) return refused;
+        const response = await restoreAside();
+        return response && response.status >= 200 && response.status < 300 ? recordHomeIntegrationDecision(ctx, "aside", response) : response;
+      }) : await restoreAside();
+    } catch (error) {
+      if (error instanceof LinkApplyBusyError) return jsonResponse({ error: "integration mutation busy", code: "integration_mutation_busy" }, 409, req, ctx.config);
+      return internalErrorResponse(error, ctx);
+    }
     if (asideRestore) return asideRestore;
     let restoreClientId: IntegrationClientId | undefined;
     try {
-      const store = integrationStore();
+      const store = integrationStore(ctx);
       const operation = store.findOperation(opId);
-      if (!operation) {
+      if (!operation || outsideHermesScope(ctx, operation.clientId)) {
         return jsonResponse({
           error: "integration operation not found",
           code: "integration_operation_not_found",
@@ -899,52 +1093,63 @@ export async function handleIntegrationRoutes(ctx: ManagementContext): Promise<R
         }, 410, req, ctx.config);
       }
 
+      // Every caller must hold a current passive roster before it can join a flight.
       const boundRestore = restoreBinding === "none"
         ? null
         : await buildIntegrationPreviewInput(operation.clientId, ctx, store);
       if (restoreBinding !== "none" && boundRestore === null) return previewUnavailableResponse(ctx);
-      const writeInput = boundRestore
-        ? boundRestore.input
-        : await buildIntegrationWriteInput(operation.clientId, ctx, store);
-      const restoreGuard = restoreBinding === "none" ? null : stalePlanGuard(
-        operation.clientId,
-        ctx,
-        store,
-      { operation: "restore", opId, confirmDrift },
-      restoreBinding.fingerprint,
-        boundRestore === null ? null : boundRestore.identity,
-    );
-      const restoreInput: IntegrationRestoreInput = {
-        ...writeInput,
-        opId,
-        confirmDrift,
-      };
-      const result = await runIntegrationMutationFlight(
-        operation.clientId,
-        `restore:${opId}:${confirmDrift}`,
-        writeInput.io?.now ?? Date.now,
-        () => restoreIntegrationCoordinated(restoreInput, {
-          lockSeams: integrationMutationTestHooks?.lockSeams,
-          ...(restoreGuard ? { revalidate: restoreGuard.revalidate } : {}),
-        }),
-      );
-      const restoreStale = restoreGuard?.response();
-      if (restoreStale) return restoreStale;
-      if (!result.ok) {
-        /*
-         * Drift is NOT special-cased here.
-         *
-         * It used to be, and the hand-written branch dropped the writer's
-         * `message` — which is the only thing that tells the user WHICH file
-         * drifted and where its backup went. Every refusal leaves through the
-         * one serializer, so a refusal cannot lose its recovery fields by
-         * being routed through a shorter path.
-         */
-        return writerFailureResponse(operation.clientId, result, ctx);
+      if (boundRestore && integrationMutationTestHooks?.afterBoundSnapshot) await integrationMutationTestHooks.afterBoundSnapshot();
+      if (boundRestore && exportSnapshotIdentity(ctx.config) !== boundRestore.identity) {
+        const current = buildIntegrationPreviewInput(operation.clientId, ctx, store);
+        return current === null ? previewUnavailableResponse(ctx) : jsonResponse({
+          error: "integration preview is stale", code: "integration_preview_stale",
+          plan: previewIntegration(current.input, { operation: "restore", opId, confirmDrift }),
+        }, 409, req, ctx.config);
       }
-      return jsonResponse(result satisfies IntegrationRestoreEnvelope, 200, req, ctx.config);
+
+      const response = await runIntegrationMutationFlight(
+        operation.clientId,
+        scopedFlightKey(ctx, `restore:${opId}:${confirmDrift}:${restoreBinding === "none" ? "unbound" : JSON.stringify([restoreBinding.fingerprint, boundRestore?.identity])}`),
+        integrationMutationTestHooks?.io?.now ?? Date.now,
+        async () => {
+          const apply = async () => {
+            if (restoreDecides) {
+              const refused = prepareHomeIntegrationDecision(ctx, operation.clientId);
+              if (refused) return refused;
+            }
+            const writeInput = boundRestore
+              ? boundRestore.input
+              : await buildIntegrationWriteInput(operation.clientId, ctx, store);
+            const restoreGuard = restoreBinding === "none" ? null : stalePlanGuard(
+              operation.clientId,
+              ctx,
+              store,
+              { operation: "restore", opId, confirmDrift },
+              restoreBinding.fingerprint,
+              boundRestore === null ? null : boundRestore.identity,
+            );
+            const restoreInput: IntegrationRestoreInput = {
+              ...writeInput,
+              opId,
+              confirmDrift,
+            };
+            const result = await restoreIntegrationCoordinated(restoreInput, {
+              lockSeams: integrationMutationTestHooks?.lockSeams,
+              ...(restoreGuard ? { revalidate: restoreGuard.revalidate } : {}),
+              restoreGuard: () => hermesBoundaryRefusal(ctx),
+            });
+            const stale = restoreGuard?.response();
+            if (stale) return stale;
+            if (!result.ok) return writerFailureResponse(operation.clientId, result, ctx);
+            const restored = jsonResponse(result satisfies IntegrationRestoreEnvelope, 200, req, ctx.config);
+            return restoreDecides ? recordHomeIntegrationDecision(ctx, operation.clientId, restored, () => ownedIntent(store, operation.clientId)) : restored;
+          };
+          return restoreDecides ? withLinkApply(apply) : apply();
+        },
+      );
+      return jsonResponse(await response.clone().json(), response.status, req, ctx.config);
     } catch (error) {
-      if (error instanceof IntegrationMutationBusyError || error instanceof IntegrationWriterLockBusyError) {
+      if (error instanceof IntegrationMutationBusyError || error instanceof IntegrationWriterLockBusyError || error instanceof LinkApplyBusyError) {
         return jsonResponse({
           error: "integration mutation busy",
           code: "integration_mutation_busy",
@@ -967,8 +1172,9 @@ export async function handleIntegrationRoutes(ctx: ManagementContext): Promise<R
 
   if (req.method === "GET") {
     try {
-      const input = await buildIntegrationWriteInput(requestedClient, ctx, integrationStore());
+      const input = await buildIntegrationWriteInput(requestedClient, ctx, integrationStore(ctx));
       const state = readIntegrationState(input);
+      const scope = hermesRequestScope(req);
       // Detection runs only for the client that needs it: `defaults` is a
       // process spawn, and no other client's read should pay for it.
       const envelope: IntegrationStateEnvelope = requestedClient === "raycast"
@@ -981,7 +1187,7 @@ export async function handleIntegrationRoutes(ctx: ManagementContext): Promise<R
                 defaults: readOwnedDroidReasoningDefaults(input),
               },
             }
-          : state;
+          : scope ? { ...state, hermesProfile: scope.profile.name } : state;
       return jsonResponse(envelope, 200, req, ctx.config);
     } catch (error) {
       return internalErrorResponse(error, ctx);
@@ -1020,6 +1226,8 @@ export async function handleIntegrationRoutes(ctx: ManagementContext): Promise<R
     : "disable";
   const droidDefaults = readDroidReasoningDefaults(ctx, parsed, requestedClient, requestedOperation);
   if (droidDefaults instanceof Response) return droidDefaults;
+  const modelNames = readModelNames(ctx, parsed, requestedClient, requestedOperation);
+  if (modelNames instanceof Response) return modelNames;
   const binding = planBindingOf(parsed);
   if (binding === "half") return halfBoundResponse(ctx);
   if (binding === "unknown-operation" || (binding !== "none" && binding.operation !== requestedOperation)) {
@@ -1032,53 +1240,112 @@ export async function handleIntegrationRoutes(ctx: ManagementContext): Promise<R
   }
 
   try {
+    // The toggle is the Home's decision (home-integration-decision.ts): Children's defaults are
+    // saved first, an unreadable route-intent.json refuses while nothing has changed, and the
+    // result is recorded below. A selected Hermes profile is not the Home's client.
+    const recordsDecision = ctx.config.runtimeRole !== "client" && isRouteClientId(requestedClient) && !hermesRequestScope(req)?.resolvedPaths;
+    const boundToggle = binding === "none"
+      ? null
+      : await buildIntegrationPreviewInput(requestedClient, ctx, integrationStore(ctx), droidDefaults, modelNames);
+    if (binding !== "none" && boundToggle === null) return previewUnavailableResponse(ctx);
+    if (boundToggle && integrationMutationTestHooks?.afterBoundSnapshot) await integrationMutationTestHooks.afterBoundSnapshot();
     /*
      * A bound request is built from the same passive roster the guard re-plans against, and an
      * unbound one keeps its existing refreshing path. Building the refreshing input first would
      * have had the mutation and its own confirmation check disagree about the roster by
      * construction, which is the disagreement this binding exists to detect.
      */
-    const boundToggle = binding === "none"
-      ? null
-      : await buildIntegrationPreviewInput(requestedClient, ctx, integrationStore(), droidDefaults);
-    if (binding !== "none" && boundToggle === null) return previewUnavailableResponse(ctx);
-    const input = boundToggle
-      ? boundToggle.input
-      : await buildIntegrationWriteInput(requestedClient, ctx, integrationStore(), droidDefaults);
-    if (droidDefaults !== undefined) {
-      const invalid = validateDroidReasoningDefaults(input.models, droidDefaults);
-      if (invalid) return invalidDroidDefaultsResponse(ctx, invalid);
+    if (boundToggle && exportSnapshotIdentity(ctx.config) !== boundToggle.identity) {
+      const current = buildIntegrationPreviewInput(requestedClient, ctx, integrationStore(ctx), droidDefaults, modelNames);
+      return current === null ? previewUnavailableResponse(ctx) : jsonResponse({
+        error: "integration preview is stale", code: "integration_preview_stale",
+        plan: previewIntegration(current.input, { operation: requestedOperation }),
+      }, 409, req, ctx.config);
     }
-    const guard = binding === "none" ? null : stalePlanGuard(
+    const response = await runIntegrationMutationFlight(
       requestedClient,
-      ctx,
-      integrationStore(),
-      { operation: binding.operation },
-      binding.fingerprint,
-      boundToggle === null ? null : boundToggle.identity,
-      droidDefaults,
-    );
-    const result = await runIntegrationMutationFlight(
-      requestedClient,
-      parsed.enabled ? (parsed.overwriteConflict === true ? "overwrite" : "apply") : "disable",
-      input.io?.now ?? Date.now,
-      () => {
-        const options = {
-          lockSeams: integrationMutationTestHooks?.lockSeams,
-          ...(guard ? { revalidate: guard.revalidate } : {}),
+      scopedFlightKey(ctx, `${requestedOperation}:modelNames:${modelNames ?? "omitted"}:binding:${binding === "none" ? "unbound" : JSON.stringify([binding.fingerprint, boundToggle?.identity])}:defaults:${JSON.stringify(droidDefaults ?? null)}`),
+      integrationMutationTestHooks?.io?.now ?? Date.now,
+      async () => {
+        const apply = async () => {
+          if (recordsDecision) {
+            const refused = prepareHomeIntegrationDecision(ctx, requestedClient);
+            if (refused) return refused;
+          }
+          const input = boundToggle
+            ? boundToggle.input
+            : await buildIntegrationWriteInput(requestedClient, ctx, integrationStore(ctx), droidDefaults, modelNames);
+          if (droidDefaults !== undefined) {
+            const invalid = validateDroidReasoningDefaults(input.models, droidDefaults);
+            if (invalid) return invalidDroidDefaultsResponse(ctx, invalid);
+          }
+          const guard = binding === "none" ? null : stalePlanGuard(
+            requestedClient,
+            ctx,
+            integrationStore(ctx),
+            { operation: binding.operation },
+            binding.fingerprint,
+            boundToggle === null ? null : boundToggle.identity,
+            droidDefaults,
+            modelNames,
+          );
+          const options = {
+            lockSeams: integrationMutationTestHooks?.lockSeams,
+            ...(guard ? { revalidate: guard.revalidate } : {}),
+            guard: () => hermesBoundaryRefusal(ctx),
+          };
+          const pending = !parsed.enabled ? disableIntegrationCoordinated(input, options)
+            : parsed.overwriteConflict === true ? overwriteIntegrationCoordinated(input, options)
+            : applyIntegrationCoordinated(input, options);
+          // Coordinators freeze their input synchronously before returning the promise.
+          integrationMutationTestHooks?.afterWriterStart?.();
+          const result = await pending;
+          const stale = guard?.response();
+          if (stale) return stale;
+          if (!result.ok) return writerFailureResponse(requestedClient, result, ctx);
+          let advisorMcp: unknown;
+          if (!integrationMutationTestHooks?.io && !hermesRequestScope(req)) {
+            try {
+              const { isAdvisorMcpClientId, reconcileAdvisorMcpForRoutedClient } =
+                await import("../../advisor/client-mcp");
+              if (isAdvisorMcpClientId(requestedClient)) {
+                const overrides = pathOverrides();
+                const customStore = integrationMutationTestHooks?.store;
+                const mcpOptions = {
+                  ...(overrides.home ? { homeDir: overrides.home } : {}),
+                  ...(overrides.env ? { env: overrides.env } : {}),
+                  ...(customStore ? { configDir: dirname(customStore.root) } : {}),
+                };
+                advisorMcp = reconcileAdvisorMcpForRoutedClient(
+                  requestedClient,
+                  parsed.enabled === true,
+                  ctx.config,
+                  mcpOptions,
+                );
+              }
+            } catch (error) {
+              // Optional Advisor MCP reconciliation must degrade without interrupting a committed
+              // Routing change or skipping Home route-intent recording below.
+              advisorMcp = {
+                ok: false,
+                changed: false,
+                error: error instanceof Error ? error.message : String(error),
+              };
+            }
+          }
+          const envelope: IntegrationToggleEnvelope = advisorMcp === undefined
+            ? (result satisfies IntegrationToggleEnvelope)
+            : { ...(result satisfies IntegrationToggleEnvelope), advisorMcp };
+          const toggled = jsonResponse(envelope, 200, req, ctx.config);
+          return recordsDecision ? recordHomeIntegrationDecision(ctx, requestedClient, toggled, () => ({ enabled: parsed.enabled === true,
+            ...(modelNames !== undefined && (requestedClient === "hermes" || requestedClient === "commandcode") ? { modelNames } : {}) })) : toggled;
         };
-        if (!parsed.enabled) return disableIntegrationCoordinated(input, options);
-        return parsed.overwriteConflict === true
-          ? overwriteIntegrationCoordinated(input, options)
-          : applyIntegrationCoordinated(input, options);
+        return recordsDecision ? withLinkApply(apply) : apply();
       },
     );
-    const stale = guard?.response();
-    if (stale) return stale;
-    if (!result.ok) return writerFailureResponse(requestedClient, result, ctx);
-    return jsonResponse(result satisfies IntegrationToggleEnvelope, 200, req, ctx.config);
+    return jsonResponse(await response.clone().json(), response.status, req, ctx.config);
   } catch (error) {
-    if (error instanceof IntegrationMutationBusyError || error instanceof IntegrationWriterLockBusyError) {
+    if (error instanceof IntegrationMutationBusyError || error instanceof IntegrationWriterLockBusyError || error instanceof LinkApplyBusyError) {
       return jsonResponse({
         error: "integration mutation busy",
         code: "integration_mutation_busy",

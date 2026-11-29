@@ -1,7 +1,13 @@
+import { messagesUnknownEndpointMessage } from "../../lib/messages-error-body";
 import type { Server, ServerWebSocket } from "bun";
+import {
+  claudeInterceptRouteAllowed,
+  trustedLoopbackForIngress,
+  type ServeOptionsContext,
+} from "./serve-contract";
 import { modelAliasIdPromoter } from "./model-alias-id";
-import type { StartServerDeps } from "./startup-warnings";
 import { isLinkManagementPath } from "../../link/management-routes";
+import { takeRouteProof } from "../../link/route-proof";
 import {
   GUI_PAIRING_EXCHANGE_BODY_LIMIT,
   REMOTE_WORKSPACE_PAIRING_BODY_LIMIT,
@@ -27,7 +33,6 @@ import {
 } from "./startup-warnings";
 
 import { remoteWorkspaceEnabled } from "../../remote-control/workspace-activation";
-import { isClaudeInterceptedPath } from "../../claude/intercept/listener";
 import { markActivity } from "../../lib/sidecar-tracker";
 import { knownModelIdsForProvider } from "../../router";
 import {
@@ -42,7 +47,6 @@ import {
 } from "../ws-bridge";
 import { websocketsEnabled } from "../../config";
 import { metricsExportEnabled } from "../../config/feature-flags";
-import { grokDefaultReasoningEffort } from "../../grok/effort";
 import { OPENAI_CODEX_PROVIDER_ID } from "../../providers/openai-tiers";
 import { providerCodexAccountMode } from "../../providers/registry";
 import {
@@ -88,6 +92,7 @@ import {
   type RequestLogEntry,
 } from "../request-log";
 import { sessionLaneIdFromRequest } from "../request-log-conversation";
+import { mintConnectionReplayScope, releaseConnectionReplayScope } from "../../responses/state/connection-scope";
 import { responseWithDeferredRequestLog } from "../relay";
 import { createRequestMetricsOwner } from "../request-metrics";
 import { cachedKiroQuotaMetricRows } from "../../providers/kiro-quota-metrics";
@@ -98,17 +103,21 @@ import {
   isAllowedManagementOrigin,
   isApiAuthRequired,
   isLoopbackHostname,
+  markDashboardProxyPeer,
   markTrustedHubManagementRequest,
   jsonResponse,
   admissionFields,
   resolveApiAuth,
   resolveResponsesApiAuth,
+  resolveFilteredReplayPrincipal,
+  resolveContextPrincipal,
   type RequestPolicyView,
   withCors,
   withManagementCors,
 } from "../auth-cors";
 import { managementSessionIssuance } from "../management-auth";
 import { resolveAdmissionModelScope, routeAllowedByScope } from "../admission-model-scope";
+import { captureAdmissionPolicy } from "../capture-admission-policy";
 import {
   disableResponsesRequestTimeout,
   handleResponses,
@@ -120,13 +129,12 @@ import {
 } from "../claude-messages";
 import { handleChatCompletions } from "../chat-completions";
 import { anthropicErrorResponse } from "../../claude/outbound";
-import {
-  buildDesktop3pRegistry,
-  desktop3pModelOptions,
-  generateDesktop3pModels,
-} from "../../claude/desktop-3p";
+import { desktopSnapshotBusyResponse, renderAnthropicModelListing } from "./anthropic-model-listing";
 import { buildDesktopDiscoveryInputs } from "../../claude/desktop-discovery-inputs";
+import { observeModelCacheRevision } from "../../codex/model-cache";
 import { handleImages } from "../images";
+import { handleVideos } from "../videos";
+import { matchVideoRoute } from "../../lib/video-routes";
 import {
   handleLive,
   logLiveSidebandFrame,
@@ -134,6 +142,7 @@ import {
   resolveLiveSidebandUpgrade,
 } from "../live";
 import { handleAudioTranscriptions } from "../audio-transcriptions";
+import { handleLiveSessionCreate } from "../audio-live-sessions";
 import {
   resolveAudioAdmission,
   TRANSCRIPTION_MODEL,
@@ -146,7 +155,6 @@ import {
 } from "../audio-live";
 import {
   EXTERNAL_CALL_PREFIX,
-  type LiveCallBindings,
 } from "../live-call-bindings";
 import { clearableDeadline } from "../../lib/abort";
 import { handleSearch } from "../search";
@@ -166,9 +174,12 @@ import {
   issueGuiSession,
   managementPrincipal,
   requireManagementAuth,
-  type ManagementAuthState,
-  type ManagementSessionControl,
 } from "../management-auth";
+import {
+  HUB_RELAY_CREDENTIAL_PATH, HUB_RELAY_ENROLLMENT_ID_HEADER, HUB_RELAY_READ_PREFIX, hubRelayReadTarget,
+} from "../../remote/hub-management-relay";
+import { issueHubRelayCredential, revokeHubRelayCredential } from "../hub-relay-auth";
+import { dispatchPassiveManagementRead } from "./passive-management-read";
 import {
   LOCAL_ATTESTATION_CHALLENGE_HEADER,
   LOCAL_ATTESTATION_PROOF_HEADER,
@@ -181,6 +192,7 @@ import { LOCAL_ASIDE_SYNC_CAPABILITY_VERSION } from "../../lib/local-aside-sync-
 import {
   GUI_PAIR_CAPABILITY_VERSION,
   GUI_PAIR_PATH,
+  DESKTOP_GUI_PAIR_PATH,
 } from "../../lib/gui-pair-capability";
 import {
   GuiPairingGrantRateLimitError,
@@ -198,80 +210,31 @@ import {
   catalogFastRowEligible,
   expandFastRow,
 } from "../fast-row";
-import type { OcxConfig } from "../../types";
-import type { PackageTreeIntegrityGuard } from "../../lib/package-tree-integrity";
-import type { ReadinessGate } from "../readiness";
-import type { WorkflowRefusalLog } from "../workflow-refusal";
+import { classifyUsageClient } from "../../usage/client";
+import { isOllamaNativePath } from "../ollama-native-paths";
+import { ollamaError } from "../ollama-inbound";
+import { dispatchOllamaRoute } from "./ollama-routes";
+import { isGeminiNativePath } from "../gemini-native-paths";
+import { geminiError } from "../gemini-inbound";
+import { dispatchGeminiRoute } from "./gemini-routes";
 
 import { readyProtocolMetadata } from "../../remote/protocol";
-import { modelCapabilityFields } from "../models-capabilities";
+import { homeInstanceId, stampServedBy } from "../../remote/served-by";
+import { grokEffortFields, modelCapabilityFields } from "../models-capabilities";
 import { createWebsocketHandler } from "./websocket-handler";
+import { reasoningArchiveErrorResponse } from "../responses/reasoning-archive-error";
 import { withGrokSessionIdentity } from "../../grok/session-identity";
 import { withCallerSessionIdentity } from "../caller-session-identity";
+import { agentAssertionUnsupportedResponse, hasAgentAssertionAuthorization } from "../../lib/authorization-scheme";
+import { runTurnStateCallerScope } from "../turn-state-handles";
+import { classifyRequestPeer, runWithRequestPeer } from "../../lib/request-peer-scope";
 
-export type ServerIngress = "public" | "unauthenticated-loopback" | "hub-management" | "claude-intercept" | "hub-link";
-
-export function trustedLoopbackForIngress(ingress: ServerIngress, hostname: string): boolean {
-  return ingress === "unauthenticated-loopback"
-    || (ingress === "public" && isLoopbackHostname(hostname));
-}
-
-/**
- * Routes the Claude intercept TLS listener may reach. Everything else on that socket is relayed
- * to the real upstream by the listener itself, so a request that lands here with another path
- * is a bug, not a client — refuse it.
- */
-export function claudeInterceptRouteAllowed(url: URL, req: Request): boolean {
-  return isClaudeInterceptedPath(url.pathname, req.method);
-}
-
-export interface ServeOptionsContext {
-  readonly server: Server<WsData>;
-  readonly boundPort: number | null;
-  readonly remoteWorkspaceStopping: boolean;
-
-  drainingResponse: (req: Request, policy: RequestPolicyView) => Response;
-  ingressForServer: (requestServer: Server<WsData>) => ServerIngress;
-  loopbackRouteAllowed: (url: URL, req: Request) => boolean;
-  managementIngressRouteAllowed: (url: URL, req: Request) => boolean;
-  linkRouteAllowed: (url: URL, req: Request) => boolean;
-  onAuthenticatedCatalog: (apiKeyId: string) => void;
-  linkPolicy: () => RequestPolicyView;
-  packageTreeChangedResponse: (
-    req: Request,
-    policy: RequestPolicyView,
-    message: string,
-  ) => Response;
-  serverBusyResponse: (
-    req: Request,
-    resource: string,
-    policy: RequestPolicyView,
-  ) => Response;
-  runAdmittedHttpTurn: (
-    req: Request,
-    policy: RequestPolicyView,
-    work: (lease: ActiveTurnLease) => Promise<Response>,
-    refusalLog?: WorkflowRefusalLog,
-  ) => Promise<Response>;
-
-  config: OcxConfig;
-  inboundBodyLimitBytes: number;
-  listenPort: number;
-  liveCallBindings: LiveCallBindings;
-  loadRemoteWorkspaceRuntime: () => Promise<
-    typeof import("../../remote-control/workspace-runtime")
-  >;
-  localAttestationSecret: string;
-  loopbackPolicy: () => RequestPolicyView;
-  managementApiDeps: ManagementApiDeps;
-  managementAuth: ManagementAuthState;
-  managementSessionControl: ManagementSessionControl;
-  packageTreeIntegrity: PackageTreeIntegrityGuard;
-  readinessGate: ReadinessGate;
-
-  deps: StartServerDeps;
-  port: number | undefined;
-}
+export {
+  claudeInterceptRouteAllowed,
+  trustedLoopbackForIngress,
+  type ServerIngress,
+  type ServeOptionsContext,
+} from "./serve-contract";
 
 export function createServeOptions(ctx: ServeOptionsContext) {
   const {
@@ -318,9 +281,9 @@ export function createServeOptions(ctx: ServeOptionsContext) {
       const ingress = ingressForServer(requestServer);
       // Bind management-origin trust to the actual Bun listener object resolved above.
       // Neither Host nor any X-Forwarded-* header can manufacture this process-local mark.
-      if (ingress === "hub-management" && config.runtimeRole === "hub") {
-        markTrustedHubManagementRequest(req);
-      }
+      if (ingress === "hub-management" && config.runtimeRole === "hub") markTrustedHubManagementRequest(req);
+      // #8338: the kernel-observed peer, so the configured standalone dashboard proxy can be verified.
+      else if (ingress === "public" && config.dashboardTrustedProxy !== undefined) markDashboardProxyPeer(req, requestServer.requestIP(req)?.address);
       const requestUrl = codexCompatibleUrl(req.url);
       const linkPolicyView = ingress === "hub-link" ? linkPolicy() : undefined;
       // The unauthenticated loopback listener (#1102) serves a fixed allowlist and nothing
@@ -328,14 +291,14 @@ export function createServeOptions(ctx: ServeOptionsContext) {
       // silently when a route is added below.
       if (ingress === "unauthenticated-loopback" && !loopbackRouteAllowed(codexCompatibleUrl(req.url), req)) {
         return withCors(
-          formatErrorResponse(404, "not_found", `Unknown endpoint: ${req.method} ${new URL(req.url).pathname}`),
+          formatErrorResponse(404, "not_found", messagesUnknownEndpointMessage(req)),
           req,
           loopbackPolicy(),
         );
       }
       if (ingress === "hub-link" && !linkRouteAllowed(requestUrl, req)) {
         return withCors(
-          formatErrorResponse(404, "not_found", `Unknown endpoint: ${req.method} ${new URL(req.url).pathname}`),
+          formatErrorResponse(404, "not_found", messagesUnknownEndpointMessage(req)),
           req,
           linkPolicyView!,
         );
@@ -344,14 +307,14 @@ export function createServeOptions(ctx: ServeOptionsContext) {
       // dispatch so no data, readiness, health, WebSocket, or unknown-static handler can run.
       if (ingress === "hub-management" && !managementIngressRouteAllowed(codexCompatibleUrl(req.url), req)) {
         return withCors(
-          formatErrorResponse(404, "not_found", `Unknown endpoint: ${req.method} ${new URL(req.url).pathname}`),
+          formatErrorResponse(404, "not_found", messagesUnknownEndpointMessage(req)),
           req,
           config,
         );
       }
       if (ingress === "claude-intercept" && !claudeInterceptRouteAllowed(codexCompatibleUrl(req.url), req)) {
         return withCors(
-          formatErrorResponse(404, "not_found", `Unknown endpoint: ${req.method} ${new URL(req.url).pathname}`),
+          formatErrorResponse(404, "not_found", messagesUnknownEndpointMessage(req)),
           req,
           loopbackPolicy(),
         );
@@ -366,20 +329,27 @@ export function createServeOptions(ctx: ServeOptionsContext) {
       // Anthropic credentials, not opencodex admission tokens — so it takes the loopback view too.
       const policy: RequestPolicyView = ingress === "hub-link"
         ? linkPolicyView!
-        : ingress === "unauthenticated-loopback" || ingress === "claude-intercept"
+        : ingress === "unauthenticated-loopback" || ingress === "claude-intercept" || ingress === "local-control"
           ? loopbackPolicy()
           : config;
+      // Codex runtime agent assertion_only (Authorization: AgentAssertion) is refused before
+      // admission or routing: it is never a bearer, never an admission secret, and no pool or
+      // routed credential may stand in for it.
+      if (hasAgentAssertionAuthorization(req.headers)) return withCors(agentAssertionUnsupportedResponse(), req, policy);
       if (ingress === "hub-link") {
         const admission = resolveApiAuth(req, policy);
         if (!admission) return withCors(formatErrorResponse(401, "authentication_error", "opencodex API key required"), req, policy);
-        if (requestUrl.pathname === "/v1/catalog" && requestUrl.search === ""
-          && (req.method === "GET" || req.method === "HEAD")
-          && admission.kind === "configured") onAuthenticatedCatalog(admission.keyId);
+        if (requestUrl.pathname === "/v1/catalog" && requestUrl.search === "" && (req.method === "GET" || req.method === "HEAD")
+          && admission.kind === "configured") onAuthenticatedCatalog(admission.keyId, takeRouteProof(req));
         // #6957: the Child's read-only view of this Home. Admitted by the link key above and by
         // the shared table in src/link/management-routes.ts; never reachable on another ingress.
         if (isLinkManagementPath(requestUrl.pathname)) {
           const { handleLinkManagementRequest } = await import("./link-management");
-          return withCors(await handleLinkManagementRequest(req, requestUrl, config, requestManagementApiDeps, managementSessionControl), req, policy);
+          return withCors(await handleLinkManagementRequest(
+            req, requestUrl, config, requestManagementApiDeps, managementSessionControl,
+            admission.kind === "configured" ? admission.keyId : undefined,
+            () => { const current = resolveApiAuth(req, linkPolicy()); return current?.kind === "configured" ? current.keyId : undefined; },
+          ), req, policy);
         }
       }
       const url = requestUrl;
@@ -403,15 +373,19 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         url.pathname === "/healthz"
         || readyzPath !== undefined
         || url.pathname.startsWith("/v1/")
+        || isOllamaNativePath(url.pathname)
+        || isGeminiNativePath(url.pathname)
       )) {
         const message = "OpenCodex package files changed while this proxy was running; it restarts on its own, or run 'ocx restart' ('ocx service restart' for a background service).";
         const fencedPort = ctx.boundPort ?? requestServer.port ?? listenPort;
         const fencedHealth = url.pathname === "/healthz";
+        const fencedInstanceId = fencedHealth ? homeInstanceId() : undefined;
         const response = fencedHealth || readyzPath !== undefined
           ? jsonResponse({
               status: "restart_required",
               service: "opencodex",
               version: VERSION,
+              ...(fencedInstanceId ? { instanceId: fencedInstanceId } : {}),
               uptime: process.uptime(),
               pid: process.pid,
               port: fencedPort,
@@ -424,7 +398,11 @@ export function createServeOptions(ctx: ServeOptionsContext) {
               } : {}),
               error: { code: "package_tree_changed", message },
             }, 503, req, policy)
-          : packageTreeChangedResponse(req, policy, message);
+          : isOllamaNativePath(url.pathname)
+            ? withCors(ollamaError(503, message), req, policy)
+            : isGeminiNativePath(url.pathname)
+              ? withCors(geminiError(503, message), req, policy)
+              : packageTreeChangedResponse(req, policy, message);
         const headers = new Headers(response.headers);
         headers.set("Retry-After", "5");
         const challenge = fencedHealth ? req.headers.get(LOCAL_ATTESTATION_CHALLENGE_HEADER) : null;
@@ -438,9 +416,11 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         // path) must answer the deterministic JSON 404, never the generic 204
         // preflight response that the SPA fallback would otherwise allow.
         if (readyzPath !== undefined) {
-          return withCors(formatErrorResponse(404, "not_found", `Unknown endpoint: ${req.method} ${url.pathname}`), req, policy);
+          return withCors(formatErrorResponse(404, "not_found", messagesUnknownEndpointMessage(req)), req, policy);
         }
-        const managementPreflight = url.pathname.startsWith("/api/");
+        // The exact Ollama-compatible paths are data-plane routes and take data-plane CORS.
+        const managementPreflight = url.pathname.startsWith("/api/") && !isOllamaNativePath(url.pathname);
+        // Gemini routes are data-plane paths too (never under /api/), so they take the data-plane branch.
         const allowed = managementPreflight
           ? isAllowedManagementOrigin(req, config)
           : isAllowedRequestOrigin(req, policy);
@@ -603,18 +583,27 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         }
         const websocketLease = tryReserveCodexWebSocket();
         if (!websocketLease) return serverBusyResponse(req, "Codex WebSockets", policy);
+        const forwardHeaders = selectForwardHeaders(req.headers);
+        const replayPrincipal = resolveFilteredReplayPrincipal(req, config, admission, forwardHeaders);
+        // An unidentified loopback caller gets a server-minted replay scope bound to this
+        // socket and its handshake thread; a keyed caller keeps the durable principal path.
+        const replayScope = admission.kind === "loopback" && resolveContextPrincipal(req, config, admission) === undefined
+          ? mintConnectionReplayScope(req.headers.get("thread-id") ?? undefined)
+          : undefined;
         // Upgrade on the server that RECEIVED this request, not the captured `server`
         // binding. They are the same object for the public listener, but the
         // unauthenticated loopback listener (#1102) is a second Bun.serve, and handing its
         // request to the public server's upgrade would fail or cross sockets.
         if (requestServer.upgrade(req, {
-          data: buildResponsesWsData(
-            selectForwardHeaders(req.headers),
+          data: { ...buildResponsesWsData(
+            forwardHeaders,
             admission,
             websocketLease,
             sessionLaneIdFromRequest(req.headers),
-          ),
+            classifyUsageClient(req.headers), replayPrincipal, replayScope,
+          ), peerLocal: classifyRequestPeer(ingress, requestServer.requestIP?.(req)?.address, config.dashboardTrustedProxy, req.headers).local },
         })) return undefined as unknown as Response;
+        releaseConnectionReplayScope(replayScope);
         websocketLease.release();
         return withCors(formatErrorResponse(426, "upgrade_required", "WebSocket upgrade failed"), req, policy);
       }
@@ -622,10 +611,13 @@ export function createServeOptions(ctx: ServeOptionsContext) {
       if (url.pathname === "/healthz" && req.method === "GET") {
         // service/pid/port let CLI liveness reject foreign 200s and verify pid identity.
         const healthPort = ctx.server.port ?? listenPort;
+        // Opaque Home instance id (src/remote/served-by.ts); omitted until the identity exists.
+        const instanceId = homeInstanceId();
         const response = jsonResponse({
           status: "ok",
           service: "opencodex",
           version: VERSION,
+          ...(instanceId ? { instanceId } : {}),
           uptime: process.uptime(),
           pid: process.pid,
           port: healthPort,
@@ -651,7 +643,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
       // fallback (which would serve index.html with HTTP 200 once gui/dist exists).
       if (readyzPath !== undefined) {
         if (readyzPath !== "/readyz" || req.method !== "GET") {
-          return withCors(formatErrorResponse(404, "not_found", `Unknown endpoint: ${req.method} ${url.pathname}`), req, policy);
+          return withCors(formatErrorResponse(404, "not_found", messagesUnknownEndpointMessage(req)), req, policy);
         }
         // A draining proxy must never advertise ready: every data-plane branch
         // answers drainingResponse while isDraining() is set, but the one-shot
@@ -679,7 +671,20 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         return new Response(resp.body, { status: 503, headers });
       }
 
+      // Checked synchronously: an await here would delay every later route's admission capture.
+      if (isOllamaNativePath(url.pathname)) {
+        const native = await dispatchOllamaRoute(req, url, { config, policy, requestServer, requestMetricsLogContext, drainingResponse, runAdmittedHttpTurn });
+        if (native) return native;
+      }
+      if (isGeminiNativePath(url.pathname)) {
+        const native = await dispatchGeminiRoute(req, url, { config, policy, requestServer, requestMetricsLogContext, drainingResponse, runAdmittedHttpTurn });
+        if (native) return native;
+      }
+
       if (url.pathname.startsWith("/api/")) {
+        if (url.pathname === HUB_RELAY_CREDENTIAL_PATH && req.method === "DELETE") {
+          return withManagementCors(revokeHubRelayCredential(managementAuth, req, config), req, config);
+        }
         const localManagementAuth = {
           attestationSecret: localAttestationSecret,
           pid: process.pid,
@@ -691,7 +696,31 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         // gate used. Consent-bearing routes need this: request headers are forgeable
         // by anything holding the admin token, the credential is not.
         const principal = managementPrincipal(req, managementAuth, config, localManagementAuth) ?? undefined;
-        if (url.pathname === GUI_PAIR_PATH) {
+        if (url.pathname === HUB_RELAY_CREDENTIAL_PATH) {
+          const response = principal === "admin-token"
+            || (principal === "gui-session" && managementSessionControl.isPaired(req, config))
+            ? issueHubRelayCredential(managementAuth, req, config)
+            : Response.json({ error: "hub relay enrollment authority required" }, { status: 403 });
+          return withManagementCors(response, req, config);
+        }
+        if (url.pathname.startsWith(HUB_RELAY_READ_PREFIX + "/")) {
+          const target = hubRelayReadTarget(req);
+          if (config.runtimeRole !== "hub" || !target
+            || (principal !== "hub-relay-read" && principal !== "gui-session" && principal !== "admin-token")) {
+            return withManagementCors(Response.json({ error: "hub relay read refused" }, { status: 404 }), req, config);
+          }
+          const keyId = principal === "hub-relay-read" ? req.headers.get(HUB_RELAY_ENROLLMENT_ID_HEADER) : null;
+          if (principal === "hub-relay-read" && !keyId) {
+            return withManagementCors(Response.json({ error: "hub relay enrollment required" }, { status: 401 }), req, config);
+          }
+          const enrollment = keyId ? { keyId, stillAdmitted: () => managementPrincipal(req, managementAuth, config) === "hub-relay-read" } : undefined;
+          const response = await dispatchPassiveManagementRead(req.method, target, config, requestManagementApiDeps, undefined, { enrollment });
+          return withManagementCors(response, req, config);
+        }
+        if (url.pathname === GUI_PAIR_PATH || url.pathname === DESKTOP_GUI_PAIR_PATH) {
+          if (url.pathname === DESKTOP_GUI_PAIR_PATH && (!trustedLoopbackForIngress(ingress, config.hostname ?? "127.0.0.1")
+            || !["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(requestServer.requestIP(req)?.address ?? "")
+            || localManagementAuth.port !== config.port)) return Response.json({ error: "desktop_authorization_required" }, { status: 403 });
           if (req.method !== "POST" || principal !== "gui-pair-capability" || !managementAuth.available) {
             return withManagementCors(Response.json({ error: "GUI pairing capability required" }, { status: 403 }), req, config);
           }
@@ -712,7 +741,9 @@ export function createServeOptions(ctx: ServeOptionsContext) {
           }
         }
         const mgmtResponse = await handleManagementAPI(req, url, config, requestManagementApiDeps, principal, managementSessionControl, {
-          trustedLoopback: trustedLoopbackForIngress(ingress, config.hostname ?? "127.0.0.1"),
+          trustedLoopback: trustedLoopbackForIngress(ingress, config.hostname ?? "127.0.0.1")
+            && (!url.pathname.startsWith("/api/codex/desktop-compatibility/")
+              || ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(requestServer.requestIP(req)?.address ?? "")),
           guiSessionIssuance: managementSessionIssuance(req, managementAuth),
         });
         // A local read capability authenticates the request; sign its single-use nonce so the
@@ -727,7 +758,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
           return withManagementCors(signed, req, config);
         }
         if (mgmtResponse) return withManagementCors(mgmtResponse, req, config);
-        return withManagementCors(formatErrorResponse(404, "not_found", `Unknown endpoint: ${req.method} ${url.pathname}`), req, config);
+        return withManagementCors(formatErrorResponse(404, "not_found", messagesUnknownEndpointMessage(req)), req, config);
       }
 
       if (url.pathname === "/v1/catalog" && (req.method === "GET" || req.method === "HEAD")) {
@@ -817,6 +848,11 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         return handleHubUsage(req, config, policy);
       }
 
+      if (url.pathname === "/v1/usage/windows" && req.method === "GET") {
+        const { handleHubUsageWindows } = await import("../hub-usage-windows");
+        return handleHubUsageWindows(req, config, policy);
+      }
+
       if (url.pathname === "/v1/hub-state" && (req.method === "GET" || req.method === "HEAD")) {
         // #4236: a connected client had no way to learn which providers this hub can actually
         // serve, so `ocx status` on the client reported the CLIENT's empty credential store as
@@ -843,13 +879,13 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         }
         // Role gate AFTER admission, deliberately: answering an unauthenticated caller would
         // turn this into a free "is that machine a hub?" probe. A standalone or client install
-        // gains no surface at all — the route simply does not exist there.
+        // gains no public surface — only a hub or an active `hub-link` listener serves it.
         //
         // Built, not formatErrorResponse'd, for the same reason /v1/catalog builds its 404: the
         // code has to distinguish "this route exists and this host is not a hub" from "this
         // build has no such route", which is the difference between admission proof and a
         // vacuous pass in tests/server/api-key-attribution.test.ts.
-        if (config.runtimeRole !== "hub") {
+        if (config.runtimeRole !== "hub" && ingress !== "hub-link") {
           return withCors(
             new Response(JSON.stringify({
               error: {
@@ -895,6 +931,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
       }
 
       if (url.pathname === "/v1/models" && req.method === "GET") {
+        let config = ctx.config;
         // #809: the catalog read sits immediately before model discovery because it shares
         // that route's admission rationale exactly. Keep them adjacent so a future change to
         // one is made in sight of the other.
@@ -913,11 +950,15 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         // The Integrations page reports whether a Cursor client has reached this proxy; the
         // recorder keeps only a bounded User-Agent value and a timestamp, in memory.
         recordCursorSeen(req.headers);
+        const providerContentRevisions = new Map<string, string>();
+        // Entitlement resolution and imports can outlive the gather that chose these rows.
+        const canInstallAliases = () => config === ctx.config
+          && [...providerContentRevisions].every(([provider, revision]) => observeModelCacheRevision(provider) === revision);
         let goModels;
         let modelEntitlements;
         try {
           [goModels, modelEntitlements] = await Promise.all([
-            fetchAllModels(config),
+            fetchAllModels(config, { providerContentRevisions, allowSuperseded: true, publishProjection: projection => { config = projection; } }),
             // Codex sends its own client_version on this request, and upstream filters the
             // entitlement roster by it. Passing it through is what stops an entitled account
             // being told it cannot use models a newer client can (#2886).
@@ -931,6 +972,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
           ]);
         } catch (error) {
           if (error instanceof CatalogGatherBusyError) {
+            if (wantsDesktopConfig && !canInstallAliases()) return desktopSnapshotBusyResponse(req, policy);
             return withCors(new Response(JSON.stringify({ error: { type: "server_error", code: "catalog_busy", message: error.message } }), {
               status: 503,
               headers: { "content-type": "application/json", "Retry-After": "1" },
@@ -938,7 +980,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
           }
           throw error;
         }
-        const { accountBoundNativeOpenAiSlugsBySelector, applyNativeVisibility, buildCatalogEntries, configuredNativeAliasSlugs, desktopAllowlistSuppressedNativeSlugs, disabledNativeSlugs, exactComboCatalogSlugs, loadCatalogTemplate, NATIVE_OPENAI_MODELS, nativeContextLimits, nativeInputModalities, nativeOpenAiContextWindow, nativeOpenAiMaxOutputTokens, nativeOpenAiContextTier, nativeOpenAiSlugs, nativeReasoningEfforts, nativeDefaultReasoningEffort, shouldIncludeAccountBoundNativeOpenAi, shouldIncludeNativeOpenAi, uniqueCatalogModelsForRawPublicList, visibleCodexAccountSelectors, visibleNativeSlugs, desktopVisibleNativeSlugs } = await import("../../codex/catalog");
+        const { accountBoundNativeOpenAiSlugsBySelector, configuredNativeAliasSlugs, desktopAllowlistSuppressedNativeSlugs, disabledNativeSlugs, exactComboCatalogSlugs, NATIVE_OPENAI_MODELS, nativeContextLimits, nativeInputModalities, nativeOpenAiContextWindow, nativeOpenAiMaxOutputTokens, nativeOpenAiContextTier, nativeOpenAiSlugs, nativeReasoningEfforts, nativeDefaultReasoningEffort, shouldIncludeAccountBoundNativeOpenAi, shouldIncludeNativeOpenAi, uniqueCatalogModelsForRawPublicList, visibleCodexAccountSelectors, visibleNativeSlugs, desktopVisibleNativeSlugs } = await import("../../codex/catalog");
         const { ACCOUNT_GATED_NATIVE_OPENAI_MODELS } = await import("../../codex/catalog/native-models");
         const includeNativeOpenAi = shouldIncludeNativeOpenAi(config);
         const includeAccountBoundNativeOpenAi = shouldIncludeAccountBoundNativeOpenAi(config);
@@ -992,7 +1034,6 @@ export function createServeOptions(ctx: ServeOptionsContext) {
           config, models: goModels, modelEntitlements,
           desktopNativeCandidates: desktopVisibleNativeSlugs(config),
         });
-        const desktopNativeSlugs = desktopInputs.nativeSlugs;
         const goOrdered = desktopInputs.routedModels;
         // Claude Code / Claude Desktop gateway model discovery (GET /v1/models with
         // Anthropic-style headers; 003 G1-G8 + devlog 131). Entries use the official
@@ -1011,10 +1052,6 @@ export function createServeOptions(ctx: ServeOptionsContext) {
          * `additional_speed_tiers` the Codex picker's own toggle is built from — but an
          * operator capability override or the final wire resolution can still make the
          * route ineligible, and `decideTier` would then drop the tier the row advertised.
-         *
-         * Declared here, above the Claude discovery call, because that call reads it while
-         * the raw OpenAI mapper further down does too; defining it there would leave this
-         * use in its temporal dead zone.
          */
         const nativeFastEligible = (metadataId: string): boolean =>
           catalogFastRowEligible(config, { provider: OPENAI_CODEX_PROVIDER_ID, id: metadataId, native: true });
@@ -1027,131 +1064,28 @@ export function createServeOptions(ctx: ServeOptionsContext) {
          * cannot classify it. Its aggregated `supportsServiceTier` is already true only
          * when EVERY member supports the tier (aggregation.ts:201), which is the right
          * rule for a row that fans out to all of them.
-         *
-         * Declared beside nativeFastEligible, above the Claude discovery call that reads
-         * both; defining it near the raw OpenAI mapper below would leave that use in its
-         * temporal dead zone.
          */
         const catalogRowFastEligible = (m: { provider: string; id: string; supportsServiceTier?: boolean }): boolean =>
           catalogFastRowEligible(config, m);
 
         if (wantsAnthropicList && !url.searchParams.has("client_version")) {
-          if (wantsDesktopConfig) {
-            const models = config.claudeCode?.enabled === false ? [] : generateDesktop3pModels(
-              desktopInputs.nativeSlugs, desktopInputs.routedModels,
-              config.claudeCode?.desktopProfile, desktopInputs.nativeContextCap,
-              desktop3pModelOptions(config.claudeCode),
-            );
-            const response = jsonResponse({ version: 1, models }, 200, req, policy);
-            response.headers.set("Cache-Control", "no-store");
-            return response;
-          }
-          if (config.claudeCode?.enabled === false) return jsonResponse({ data: [] }, 200, req, policy);
-          // Build Desktop 3P registry so inbound alias resolution works for subsequent requests.
-          buildDesktop3pRegistry(
-            desktopNativeSlugs,
-            desktopInputs.routedModels,
-            config.claudeCode?.desktopProfile,
-            desktopInputs.nativeContextCap,
-          );
-          const { buildAnthropicModelInfos } = await import("../../claude/model-info");
-          const { resolveAutoContext } = await import("../../claude/context-windows");
-          const { resolvableDesktop3pAlias } = await import("../../claude/desktop-3p");
-          // Per-surface id family (devlog 050): explicit ?ids= wins; otherwise the
-          // Claude Code CLI discovery UA (`claude-code/<version>`, binary n_()) gets
-          // readable claude-ocx ids and every other client (Desktop 3P) keeps the
-          // hashed family its config was written with. Unknown UA -> hashed (safe).
-          const idsParam = url.searchParams.get("ids");
-          const idStyle = idsParam === "cli"
-            ? "readable" as const
-            : idsParam === "desktop"
-              ? "desktop3p" as const
-              : (/^claude-code\//i.test(req.headers.get("user-agent") ?? "") ? "readable" as const : "desktop3p" as const);
-          const data = buildAnthropicModelInfos(
-            desktopNativeSlugs,
-            goOrdered,
-            resolveAutoContext(config.claudeCode),
-            idStyle,
-            resolvableDesktop3pAlias,
-            desktopInputs.nativeContextCap,
-            config.fastMode,
-            // Explicit opt-out omits the Fast predicate.
-            config.fastRows !== false
-              ? (model: { provider: string; id: string; supportsServiceTier?: boolean }) =>
-                model.provider === "native"
-                  ? nativeFastEligible(model.id)
-                  : catalogRowFastEligible(model)
-              : undefined,
-            { modelPickerOrder: config.modelPickerOrder, featured: config.subagentModels },
-          );
-          return jsonResponse({ data }, 200, req, policy);
+          return renderAnthropicModelListing({
+            req, url, policy, config, desktopInputs, wantsDesktopConfig, canInstallAliases,
+            fastEligible: model => model.provider === "native"
+              ? nativeFastEligible(model.id)
+              : catalogRowFastEligible(model),
+          });
         }
         if (url.searchParams.has("client_version")) {
-          // Codex client → Codex catalog shape: native gpt + namespaced routed models,
-          // cloned from a native template so required fields (base_instructions, etc.) are present.
-          // Pass the subagent picks so featured models lead by priority (matches the on-disk file).
-          // Disabled natives stay in the catalog shape with visibility "hide" (mirrors the
-          // on-disk sync; codex-rs keeps them out of the picker itself).
-          const maMode = config.multiAgentMode === "v1" || config.multiAgentMode === "v2" ? config.multiAgentMode : "default";
-          // Account rows use the same hidden-inclusive supported set as on-disk sync. This lets a
-          // newly re-enabled native reappear under each selector before the next sync, while the
-          // no-selector path keeps nativeOpenAiSlugs()'s existing visibility-sensitive behavior.
-          const catalogNativeSlugs = accountSelectors.length > 0
-            ? [...new Set([
-              ...availableAccountNativeSlugs,
-              ...accountNativeSlugs,
-            ])]
-            : nativeSlugs;
-          const entries = buildCatalogEntries(
-            loadCatalogTemplate(),
-            catalogNativeSlugs,
-            goOrdered,
-            config.subagentModels,
-            websocketsEnabled(config),
-            maMode as "v1" | "default" | "v2",
-            exactComboSlugs,
-            accountSelectors,
-            suppressedBareNativeSlugs,
-            new Set(),
-            nativeContextLimits(config),
-            accountNativeSlugs,
-            accountNativeSlugsBySelector,
-            config.keepNativeChatGptOnV1 === true,
-            config.modelPickerOrder,
-          );
-          return jsonResponse({
-            models: applyNativeVisibility(
-              entries,
-              disabledModels,
-              accountSelectors.length > 0,
-              new Set(accountNativeSlugs),
-            ),
-          }, 200, req, policy);
+          const { buildCodexModelList } = await import("../codex-model-list");
+          return jsonResponse(buildCodexModelList({
+            config, nativeSlugs, availableAccountNativeSlugs, accountNativeSlugs,
+            accountNativeSlugsBySelector, goOrdered, exactComboSlugs, accountSelectors,
+            suppressedBareNativeSlugs, disabledModels, roster: { snapshot: modelEntitlements, accountTargets },
+          }), 200, req, policy);
         }
         // OpenAI list shape: native gpt bare + routed models namespaced "<provider>/<id>"
         // (pure availability list — disabled natives are omitted entirely).
-        // Grok Build discovers models through this endpoint too, and its model picker only
-        // enables /effort for entries that advertise the reasoning ladder in the Grok model
-        // catalog shape (supports_reasoning_effort + reasoning_efforts[]). The Codex catalog
-        // branch above already carries the same ladders, so mirror them here — native rows
-        // from the upstream snapshot, routed rows from the configured provider tiers. The
-        // default uses the same canonical fallback as the Codex catalog resolver
-        // (configured default, then medium, then high, then the first tier). Extra fields
-        // are ignored by plain OpenAI clients.
-        const grokEffortOption = (value: string, isDefault: boolean) => ({
-          value,
-          label: `${value[0].toUpperCase()}${value.slice(1)} Effort`,
-          ...(isDefault ? { default: true } : {}),
-        });
-        const grokEffortFields = (efforts: string[], configuredDefault?: string) => {
-          const defaultEffort = grokDefaultReasoningEffort(efforts, configuredDefault);
-          if (defaultEffort === undefined) return {};
-          return {
-            supports_reasoning_effort: true,
-            reasoning_effort: defaultEffort,
-            reasoning_efforts: efforts.map(effort => grokEffortOption(effort, effort === defaultEffort)),
-          };
-        };
         // Cursor's local-agent runtime (Private Inference build) reads api_types + capabilities
         // to enable its effort control; every other consumer ignores them. See
         // src/server/models-capabilities.ts.
@@ -1254,9 +1188,13 @@ export function createServeOptions(ctx: ServeOptionsContext) {
           ));
         };
         const promoteAliasId = modelAliasIdPromoter(config);
-        const routedRows = await Promise.all(uniqueCatalogModelsForRawPublicList(goOrdered)
+        const { effectiveModelAliases } = await import("../../providers/default-aliases");
+        // One synchronous view per provider for this projection, including empty collision results.
+        // Keep it request-local so later config or discovery changes cannot reuse stale aliases.
+        const aliasViews = new Map<string, ReturnType<typeof effectiveModelAliases>>();
+        const routedRows = uniqueCatalogModelsForRawPublicList(goOrdered)
           .filter(m => listAllows(m.provider, m.id))
-          .map(async m => {
+          .map(m => {
           // Same rule as the anthropic branch: with the global fast switch on, a client
           // that has no Fast toggle is offered the fast identity directly. An operator
           // alias is an explicit decision and still wins.
@@ -1264,13 +1202,12 @@ export function createServeOptions(ctx: ServeOptionsContext) {
           const publicId = m.alias ?? `${m.provider}/${fastModelId ?? m.id}`;
           const isCombo = m.provider === "combo" && exactComboSlugs.has(publicId);
           const provider = config.providers[m.provider];
-          const effective = provider
-            ? (await import("../../providers/default-aliases")).effectiveModelAliases(
-                config,
-                provider,
-                knownModelIdsForProvider(m.provider, provider, config),
-              ).get(m.id)
-            : undefined;
+          let aliases = aliasViews.get(m.provider);
+          if (provider && aliases === undefined) {
+            aliases = effectiveModelAliases(config, provider, knownModelIdsForProvider(m.provider, provider, config), m.provider);
+            aliasViews.set(m.provider, aliases);
+          }
+          const effective = aliases?.get(m.id);
           const effectiveId = !isCombo && !fastModelId && effective
             ? promoteAliasId(m.provider, m.id, effective.alias, catalogRowFastEligible(m)) ?? publicId
             : publicId;
@@ -1289,9 +1226,10 @@ export function createServeOptions(ctx: ServeOptionsContext) {
             ...(effectiveId !== publicId ? { native_id: publicId } : {}),
             ...grokEffortFields(m.reasoningEfforts ?? [], m.defaultReasoningEffort),
             ...modelCapabilityFields({
+              supportsReasoning: m.supportsReasoning, supportsReasoningEffort: m.supportsReasoningEffort,
+              supportsThinkingToggle: m.supportsThinkingToggle, defaultThinkingEnabled: m.defaultThinkingEnabled,
               reasoningEfforts: m.reasoningEfforts,
-              // contextWindow is already the post-cap effective value; contextCap is the raw
-              // operator knob and over-reports models whose real window sits below it.
+              // Use the post-cap window; the raw contextCap can exceed a model's real window.
               contextWindow: m.contextWindow,
               maxOutputTokens: m.maxOutputTokens,
               inputModalities: m.inputModalities,
@@ -1307,7 +1245,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
             config,
             effortRowKnownIds,
           ));
-        }));
+        });
         const data = [
           ...visibleNatives
             .filter(id => listAllows(OPENAI_CODEX_PROVIDER_ID, id))
@@ -1337,18 +1275,21 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         const logCtx: RequestLogContext = {
           model: "unknown",
           provider: "unknown",
-          ...requestMetricsLogContext,
+          ...requestMetricsLogContext, client: classifyUsageClient(req.headers),
           ...admissionFields(admission),
           inboundProtocol: "responses",
         };
+        const advisorAdmissionPolicy = captureAdmissionPolicy(config, admission);
         return runAdmittedHttpTurn(req, policy, async turnAdmissionLease => {
           let response: Response;
           try {
             response = await handleResponsesCompact(req, config, logCtx, turnAdmissionLease, admission, {
+              advisorAdmissionPolicy,
               onRequestBodyRead: () => disableResponsesRequestTimeout(req, requestServer),
             });
-          } catch {
-            response = formatErrorResponse(500, "server_error", "Unexpected compact request failure");
+          } catch (error) {
+            response = reasoningArchiveErrorResponse(error)
+              ?? formatErrorResponse(500, "server_error", "Unexpected compact request failure");
           }
           addFinalRequestLog(requestId, start, logCtx, response.status,
             response.status === 499 ? { closeReason: "client_cancel" } : undefined);
@@ -1374,7 +1315,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         const logCtx: RequestLogContext = {
           model: "image_gen",
           provider: "unknown",
-          ...requestMetricsLogContext,
+          ...requestMetricsLogContext, client: classifyUsageClient(req.headers),
           ...admissionFields(admission),
         };
         const endpoint = url.pathname.endsWith("/edits") ? "edits" as const : "generations" as const;
@@ -1383,6 +1324,34 @@ export function createServeOptions(ctx: ServeOptionsContext) {
           addFinalRequestLog(requestId, start, logCtx, response.status, response.status === 499 ? { closeReason: "client_cancel" } : undefined);
           return withCors(response, req, policy);
         }, { requestId, start, logCtx });
+      }
+
+      // Public OpenAI Videos routes (#9110): images-endpoint admission; every upstream call takes a turn slot.
+      const videoRoute = url.pathname.startsWith("/v1/videos") ? matchVideoRoute(req.method, url.pathname) : undefined;
+      if (videoRoute) {
+        // A create keeps the listener timeout until its body is read, so a stalled upload cannot hold its slots.
+        if (videoRoute.kind !== "create") disableResponsesRequestTimeout(req, requestServer);
+        if (isDraining()) return drainingResponse(req, policy);
+        const admission = resolveApiAuth(req, policy);
+        if (!admission) return withCors(formatErrorResponse(401, "authentication_error", "opencodex API key required"), req, policy);
+        if (!isAllowedRequestOrigin(req, policy)) {
+          return withCors(formatErrorResponse(403, "origin_rejected", "cross-origin data-plane request blocked"), req, policy);
+        }
+        const start = Date.now();
+        const requestId = nextRequestLogId(start);
+        const logCtx: RequestLogContext = {
+          model: "video", provider: "unknown",
+          ...requestMetricsLogContext, client: classifyUsageClient(req.headers),
+          ...admissionFields(admission),
+        };
+        const run = async (lease: import("../../lib/admission").AdmissionLease): Promise<Response> => {
+          const response = await handleVideos(req, url, config, videoRoute, logCtx, admission, {
+            lease, onRequestBodyRead: () => disableResponsesRequestTimeout(req, requestServer),
+          });
+          addFinalRequestLog(requestId, start, logCtx, response.status, response.status === 499 ? { closeReason: "client_cancel" } : undefined);
+          return withCors(response, req, policy);
+        };
+        return runAdmittedHttpTurn(req, policy, run, { requestId, start, logCtx }, { existingJobRead: videoRoute.kind !== "create" });
       }
 
       if (req.method === "GET" && url.pathname.startsWith("/v1/opencodex/artifacts/")) {
@@ -1432,7 +1401,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         const logCtx: RequestLogContext = {
           model: "context_history",
           provider: "unknown",
-          ...requestMetricsLogContext,
+          ...requestMetricsLogContext, client: classifyUsageClient(req.headers),
           ...admissionFields(admission),
         };
         return runAdmittedHttpTurn(req, policy, async turnAdmissionLease => {
@@ -1459,7 +1428,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         const logCtx: RequestLogContext = {
           model: "web_search",
           provider: "unknown",
-          ...requestMetricsLogContext,
+          ...requestMetricsLogContext, client: classifyUsageClient(req.headers),
           ...admissionFields(admission),
         };
         return runAdmittedHttpTurn(req, policy, async turnAdmissionLease => {
@@ -1484,7 +1453,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         const logCtx: RequestLogContext = {
           model: "unknown",
           provider: "unknown",
-          ...requestMetricsLogContext,
+          ...requestMetricsLogContext, client: classifyUsageClient(req.headers),
           ...admissionFields(admission),
           inboundProtocol: "responses",
         };
@@ -1499,14 +1468,18 @@ export function createServeOptions(ctx: ServeOptionsContext) {
           addFinalRequestLog(requestId, start, logCtx, status, meta);
         };
         const sessionReq = withCallerSessionIdentity(withGrokSessionIdentity(req), admission);
+        // Capture at authentication: runAdmittedHttpTurn can wait for body capacity first (#7859).
+        const advisorAdmissionPolicy = captureAdmissionPolicy(config, admission);
         return runAdmittedHttpTurn(sessionReq, policy, async turnAdmissionLease => {
           let response: Response;
           try {
             response = await handleResponses(sessionReq, config, logCtx, {
               turnAdmissionLease,
               admission,
+              advisorAdmissionPolicy,
               onRequestBodyRead: () => disableResponsesRequestTimeout(req, requestServer),
               abortSignal: req.signal,
+              comboSelectionKeepalive: {},
               onFirstOutput: () => recordFirstOutput(logCtx, start),
               onNativePassthroughTerminal: status => {
                 finalizeNativePassthroughLog(httpStatusForRequestLogTerminal(status, logCtx), {
@@ -1519,6 +1492,10 @@ export function createServeOptions(ctx: ServeOptionsContext) {
               },
             });
           } catch (error) {
+            const archiveError = reasoningArchiveErrorResponse(error);
+            if (archiveError) return withRequestLogId(
+              withCors(responseWithDeferredRequestLog(archiveError, requestId, start, logCtx), req, policy), requestId,
+            );
             // A bounded upstream body can fail before handleResponses returns a client response.
             // Finalize before rethrow so accounting observes the physical send while the caller
             // retains the existing reset/rejection instead of receiving a synthesized response.
@@ -1572,7 +1549,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         const logCtx: RequestLogContext = {
           model: "unknown",
           provider: "unknown",
-          ...requestMetricsLogContext,
+          ...requestMetricsLogContext, client: classifyUsageClient(req.headers),
           ...admissionFields(admission),
           inboundProtocol: "messages",
         };
@@ -1584,8 +1561,10 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         let ownsRequestLog = false;
         const claimRequestLog = (work: (lease: ActiveTurnLease) => Promise<Response>) =>
           (lease: ActiveTurnLease) => { ownsRequestLog = true; return work(lease); };
+        // Capture at authentication: runAdmittedHttpTurn can wait for body capacity first (#7859).
+        const advisorAdmissionPolicy = captureAdmissionPolicy(config, admission);
         const response = await runAdmittedHttpTurn(sessionReq, policy, claimRequestLog(async turnAdmissionLease => withCors(
-          await handleClaudeMessages(sessionReq, config, logCtx, { requestId, start, turnAdmissionLease, admission }, policy, { claudeIntercept: ingress === "claude-intercept" }),
+          await handleClaudeMessages(sessionReq, config, logCtx, { requestId, start, turnAdmissionLease, admission, advisorAdmissionPolicy }, policy, { claudeIntercept: ingress === "claude-intercept" }),
           req,
           policy,
         )), { requestId, start, logCtx, onLogged: () => { ownsRequestLog = true; } });
@@ -1608,7 +1587,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         const logCtx: RequestLogContext = {
           model: "unknown",
           provider: "unknown",
-          ...requestMetricsLogContext,
+          ...requestMetricsLogContext, client: classifyUsageClient(req.headers),
           ...admissionFields(admission),
           inboundProtocol: "chat",
         };
@@ -1620,10 +1599,12 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         const sessionReq = withCallerSessionIdentity(req, admission);
         // Only expose an id when the handler or a logged refusal owns its history row.
         let ownsRequestLog = false;
+        // Capture at authentication: runAdmittedHttpTurn can wait for body capacity first (#7859).
+        const advisorAdmissionPolicy = captureAdmissionPolicy(config, admission);
         const response = await runAdmittedHttpTurn(sessionReq, policy, async turnAdmissionLease => {
           ownsRequestLog = true;
           return withCors(
-            await handleChatCompletions(sessionReq, config, logCtx, { requestId, start, turnAdmissionLease, admission }),
+            await handleChatCompletions(sessionReq, config, logCtx, { requestId, start, turnAdmissionLease, admission, advisorAdmissionPolicy }),
             req,
             policy,
           );
@@ -1644,7 +1625,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         const logCtx: RequestLogContext = {
           model: TRANSCRIPTION_MODEL,
           provider: "unknown",
-          ...requestMetricsLogContext,
+          ...requestMetricsLogContext, client: classifyUsageClient(req.headers),
           ...admissionFields(admission),
         };
         return runAdmittedHttpTurn(req, policy, async lease => {
@@ -1655,6 +1636,32 @@ export function createServeOptions(ctx: ServeOptionsContext) {
       }
 
       // ChatGPT / Codex App voice (GPT‑Live / Frameless Bidi) + OpenAI Realtime call-create.
+      // Public GPT-Live session creation: an external audio key on an API-key provider only.
+      if (req.method === "POST" && url.pathname === "/v1/live/sessions") {
+        disableResponsesRequestTimeout(req, requestServer);
+        if (isDraining()) return drainingResponse(req, policy);
+        const audioClient = resolveAudioClient(req, config, true, admissionOptions);
+        if (!audioClient || audioClient instanceof Response) {
+          return withCors(audioClient ?? formatErrorResponse(401, "authentication_error", "opencodex API key required"), req, policy);
+        }
+        if (!isAllowedRequestOrigin(req, policy)) {
+          return withCors(formatErrorResponse(403, "origin_rejected", "cross-origin data-plane request blocked"), req, policy);
+        }
+        const start = Date.now();
+        const requestId = nextRequestLogId(start);
+        const logCtx: RequestLogContext = {
+          model: "gpt-live",
+          provider: "unknown",
+          ...requestMetricsLogContext, client: classifyUsageClient(req.headers),
+          ...admissionFields(audioClient.admission),
+        };
+        return runAdmittedHttpTurn(req, policy, async turnAdmissionLease => {
+          const response = await handleLiveSessionCreate(req, config, logCtx, { client: audioClient, lease: turnAdmissionLease, bindings: liveCallBindings });
+          addFinalRequestLog(requestId, start, logCtx, response.status, response.status === 499 ? { closeReason: "client_cancel" } : undefined);
+          return withCors(response, req, policy);
+        }, { requestId, start, logCtx });
+      }
+
       // Clients hit either /v1/live (Frameless App) or /v1/realtime/calls (codex RealtimeCallClient /
       // public Realtime API). Sideband WS joins are handled just below.
       if (
@@ -1677,7 +1684,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         const logCtx: RequestLogContext = {
           model: "gpt-live",
           provider: "unknown",
-          ...requestMetricsLogContext,
+          ...requestMetricsLogContext, client: classifyUsageClient(req.headers),
           ...admissionFields(admission),
         };
         return runAdmittedHttpTurn(req, policy, async turnAdmissionLease => {
@@ -1715,6 +1722,9 @@ export function createServeOptions(ctx: ServeOptionsContext) {
           && liveSidebandTarget.callId.startsWith(EXTERNAL_CALL_PREFIX)) {
           return withCors(formatErrorResponse(401, "authentication_error", "Live call requires its creator API key"), req, policy);
         }
+        if (!audioClient && (liveSidebandTarget?.style === "live-session-start" || liveSidebandTarget?.style === "live-session")) {
+          return withCors(formatErrorResponse(401, "authentication_error", "opencodex API key required"), req, policy);
+        }
         const admission = audioClient?.admission ?? resolveApiAuth(req, policy);
         if (!admission) return withCors(formatErrorResponse(401, "authentication_error", "opencodex API key required"), req, policy);
         if (!isAllowedRequestOrigin(req, policy)) {
@@ -1725,7 +1735,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         const logCtx: RequestLogContext = {
           model: "gpt-live",
           provider: "unknown",
-          ...requestMetricsLogContext,
+          ...requestMetricsLogContext, client: classifyUsageClient(req.headers),
           ...admissionFields(admission),
         };
         let liveRequestFinalized = false;
@@ -1746,7 +1756,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         if (audioController) registerTurn(audioController, turnAdmissionLease);
         const acquisition = audioController
           ? clearableDeadline(120_000, AbortSignal.any([req.signal, audioController.signal])) : undefined;
-        const detachClientAbort = turnAdmissionLease.bindAbortSignal(req.signal);
+        const detachClientAbort = turnAdmissionLease.bindAbortSignal(req.signal); // detached at the dial; then close/CLOSED owns release
         const releaseAcquisition = () => {
           detachClientAbort();
           acquisition?.clear();
@@ -1799,6 +1809,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
           finally { finalizeLiveRequest(499, { closeReason: "client_cancel" }); }
           return withCors(formatErrorResponse(499, "client_closed_request", "Audio connection canceled"), req, policy);
         }
+        detachClientAbort();
         const upstreamHandshake = await openLiveSidebandUpstream(
           resolved.upstreamWsUrl,
           resolved.headers,
@@ -1840,6 +1851,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
             ...(audioClient?.protocol ? { headers: { "sec-websocket-protocol": audioClient.protocol } } : {}),
             data: {
               kind: "live-sideband",
+              authContext: resolved.authContext,
               liveUpstream: upstreamHandshake.socket,
               liveUpstreamUrl: resolved.upstreamWsUrl,
               liveUpstreamHeaders: resolved.headers,
@@ -1848,6 +1860,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
               liveUpstreamProtocols: audio?.protocols,
               liveValidateFrame: audio?.validateFrame,
               liveMaxSessionMs: audio?.maxSessionMs,
+              liveFinalizationMs: audio?.finalizationMs,
               liveFinish: finish,
               liveAbortSignal: audioController?.signal,
               livePending: [],
@@ -1867,7 +1880,6 @@ export function createServeOptions(ctx: ServeOptionsContext) {
           return withCors(formatErrorResponse(502, "upstream_error", "Audio WebSocket upgrade failed"), req, policy);
         }
         if (upgraded) {
-          detachClientAbort();
           acquisition?.clear();
           finalizeLiveRequest(101);
           return undefined as unknown as Response;
@@ -1882,12 +1894,12 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         return withCors(formatErrorResponse(426, "upgrade_required", "WebSocket upgrade failed"), req, policy);
       }
 
-      // Data-plane guard: unknown /v1/* paths must fail with JSON 404, never fall through to the
+      // Data-plane guard: unknown /v1/* and /v1beta/* paths must fail with JSON 404, never fall through to the
       // GUI static handler (extensionless paths would get index.html with HTTP 200 and codex-rs
       // endpoint clients — memories/*, realtime/* — would surface confusing
       // serde decode errors instead of a clean not-found).
-      if (url.pathname.startsWith("/v1/")) {
-        return withCors(formatErrorResponse(404, "not_found", `Unknown endpoint: ${req.method} ${url.pathname}`), req, policy);
+      if (url.pathname.startsWith("/v1/") || url.pathname.startsWith("/v1beta/")) {
+        return withCors(formatErrorResponse(404, "not_found", messagesUnknownEndpointMessage(req)), req, policy);
       }
 
       if (url.pathname === "/opencodex-session") {
@@ -1948,7 +1960,7 @@ export function createServeOptions(ctx: ServeOptionsContext) {
             ? withManagementCors(serveSessionBootstrap(pairing), req, config)
             : withManagementCors(new Response(null, { status: 401, headers: { "Cache-Control": "no-store" } }), req, config);
         }
-        return withCors(formatErrorResponse(404, "not_found", `Unknown endpoint: ${req.method} ${url.pathname}`), req, policy);
+        return withCors(formatErrorResponse(404, "not_found", messagesUnknownEndpointMessage(req)), req, policy);
       }
       const guiSessionCandidate = req.method === "GET" && (url.pathname === "/" || !url.pathname.includes("."))
         ? issueGuiSession(req, config, managementAuth, {
@@ -1967,9 +1979,15 @@ export function createServeOptions(ctx: ServeOptionsContext) {
         return jsonResponse(rootFallbackPayload());
       }
 
-      return withCors(formatErrorResponse(404, "not_found", `Unknown endpoint: ${req.method} ${url.pathname}`), req, config);
+      return withCors(formatErrorResponse(404, "not_found", messagesUnknownEndpointMessage(req)), req, config);
     },
     websocket: createWebsocketHandler(ctx, requestMetrics),
   } as const;
-  return serveOptions;
+  const routeFetch = serveOptions.fetch;
+  // x-opencodex-served-by on GET /v1/models, whichever branch answered (src/remote/served-by.ts).
+  // Each request runs with its own caller slot, which admission fills for turn-state handle binding.
+  // Each request also carries its peer snapshot (listener + kernel-observed address), read by local-only providers.
+  return { ...serveOptions, fetch: (req: Request, requestServer: Server<WsData>): Promise<Response> => runWithRequestPeer(
+    classifyRequestPeer(ingressForServer(requestServer), requestServer.requestIP?.(req)?.address, config.dashboardTrustedProxy, req.headers), () => runTurnStateCallerScope(async () =>
+      stampServedBy(req.method, codexCompatibleUrl(req.url).pathname, await routeFetch(req, requestServer)))) } as const;
 }

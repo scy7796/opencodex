@@ -1,4 +1,5 @@
 import { formatRetryAfterAdvice, parseRetryAfterFromMessage } from "./retry-delay";
+import { isMetaMusePlanFailure, META_MUSE_PLAN_REFUSAL_MESSAGE } from "../providers/meta-muse-plan-refusal";
 
 export interface OcxErrorPayload {
   message: string;
@@ -25,6 +26,114 @@ export const SPEND_LEDGER_STORAGE_UNAVAILABLE_CODE = "spend_ledger_storage_unava
  * envelope formatter decides whether the identity survives serialization.
  */
 export const UNDECLARED_TOOL_CALL_ERROR_CODE = "undeclared_tool_call";
+/** A buffered combo child completed without the call explicitly required by tool_choice. */
+export const REQUIRED_TOOL_CONTRACT_CODE = "required_tool_contract_unsatisfied";
+/** A combo child ended its turn carrying only reasoning/commentary prelude — no tool call or final answer. */
+export const COMBO_DEGENERATE_COMPLETION_CODE = "degenerate_completion";
+
+/**
+ * Wire code for a provider's model-scoped plan refusal (#7684): the account's plan does not
+ * include the requested model. It travels as a 400 so Codex ends the turn instead of
+ * reconnecting through its retry budget on the upstream 403, and the shared formatter keeps it so
+ * combo and policy fallback can hop past the one refused target. Neither the body code nor the
+ * marker header is trusted: an upstream can send both. Only object identity is provenance.
+ */
+export const MODEL_NOT_IN_PLAN_CODE = "model_not_in_plan";
+/** Diagnostic `x-opencodex-refusal` value on the adapter's refusal; never read as provenance. */
+export const MODEL_NOT_IN_PLAN_REFUSAL_MARKER = "model-not-in-plan";
+/**
+ * The code a verified plan refusal carries once the response is already a 200 stream. The 400
+ * status can no longer stop Codex there, and it reconnects on any `response.failed` code outside
+ * {@link TERMINAL_REFUSAL_CODES}; `invalid_prompt` is the member that says "this request, as sent,
+ * cannot succeed" without naming a policy family. The message keeps `MODEL_NOT_IN_PLAN`.
+ */
+export const MODEL_NOT_IN_PLAN_STREAM_CODE = "invalid_prompt";
+
+/**
+ * Responses this process built as a verified plan refusal: the Command Code adapter's normalized
+ * refusal, and the client envelope `formatErrorResponse` built from one. Owned wrappers carry
+ * membership the way they carry non-replayability; a wrapper that drops it fails closed (no hop).
+ */
+const verifiedPlanRefusalResponses = new WeakSet<Response>();
+
+export function markVerifiedModelNotInPlanResponse(response: Response): void {
+  verifiedPlanRefusalResponses.add(response);
+}
+
+export function isVerifiedModelNotInPlanResponse(response: Response): boolean {
+  return verifiedPlanRefusalResponses.has(response);
+}
+
+/**
+ * Request contexts whose undeclared-tool guard refused the turn (#9163). The guard records its
+ * own trip on the context of the attempt it rewrote, so a combo reads the refusal's provenance
+ * from the guard rather than from the words: an upstream body that merely repeats the code or
+ * message never sets it, and a wire on which the guard stands down never trips it.
+ */
+const undeclaredToolGuardRefusals = new WeakSet<object>();
+
+export function markUndeclaredToolGuardRefusal(context: object): void {
+  undeclaredToolGuardRefusals.add(context);
+}
+
+export function undeclaredToolGuardRefused(context: object | undefined): boolean {
+  return context !== undefined && undeclaredToolGuardRefusals.has(context);
+}
+
+/** True for a verified plan refusal that still carries the canonical code in its 400 body. */
+export function isModelNotInPlanRefusal(response: Response, bodyCode: string | null | undefined): boolean {
+  return response.status === 400 && bodyCode === MODEL_NOT_IN_PLAN_CODE && verifiedPlanRefusalResponses.has(response);
+}
+
+/**
+ * The proxy's own fixed message from a verified plan refusal's body, or `undefined` for any other
+ * response. Sidecar loops rebuild a failed iteration as their own error envelope and use this to
+ * keep the actionable copy; the text is trusted only because the marked object is ours.
+ */
+export function verifiedPlanRefusalMessage(response: Response, bodyText: string): string | undefined {
+  if (response.status !== 400 || !verifiedPlanRefusalResponses.has(response)) return undefined;
+  try {
+    const error = (JSON.parse(bodyText) as { error?: { code?: unknown; message?: unknown } }).error;
+    return error?.code === MODEL_NOT_IN_PLAN_CODE && typeof error.message === "string" ? error.message : undefined;
+  } catch { return undefined; }
+}
+
+/**
+ * Whether a code names the plan refusal in any spelling combo failover folds into it (case,
+ * surrounding space, hyphens). The trust gate has to match the same set, or an unmarked
+ * `MODEL_NOT_IN_PLAN` would pass the gate and still be read as the hop code downstream.
+ */
+export function namesModelNotInPlanCode(code: string | null | undefined): boolean {
+  return typeof code === "string" && code.trim().toLowerCase().replaceAll("-", "_") === MODEL_NOT_IN_PLAN_CODE;
+}
+
+type CompletionError = { type?: string; code?: string; message?: string };
+
+/** Meaningful error evidence on either carrier overrides an SSE completion. */
+export function responsesCompletionError(payload: unknown): CompletionError | undefined {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) return undefined;
+  const event = payload as {
+    type?: unknown;
+    error?: unknown;
+    last_error?: unknown;
+    response?: { error?: unknown; last_error?: unknown };
+  };
+  if (event.type !== "response.completed") return undefined;
+  const nonblank = (value: unknown): string | undefined =>
+    typeof value === "string" && value.trim() ? value : undefined;
+  for (const candidate of [event.error, event.last_error, event.response?.error, event.response?.last_error]) {
+    if (typeof candidate === "string") {
+      if (nonblank(candidate)) return { message: candidate };
+    } else if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
+      const record = candidate as Record<string, unknown>;
+      const type = nonblank(record.type);
+      const code = nonblank(record.code);
+      const message = nonblank(record.message);
+      if (type || code || message) return { type, code, message };
+    }
+  }
+  return undefined;
+}
 
 /** First nonblank string across the canonical upstream error paths, in priority order. */
 export function upstreamErrorMessageFromPayload(payload: unknown): string | undefined {
@@ -36,12 +145,14 @@ export function upstreamErrorMessageFromPayload(payload: unknown): string | unde
     last_error?: { message?: unknown };
     response?: {
       error?: { message?: unknown };
+      last_error?: { message?: unknown };
       incomplete_details?: { message?: unknown };
     };
   };
   const messages = [json.error?.message,
     json.last_error?.message,
     json.response?.error?.message,
+    json.response?.last_error?.message,
     json.response?.incomplete_details?.message,
     // The Responses stream error event carries a flat message (type/code/message),
     // unlike the response.failed envelope the branches above already cover.
@@ -151,7 +262,7 @@ export function safetyRefusalCodeFromMessage(text: string): string | undefined {
   return undefined;
 }
 
-function isSubscriptionGateMessage(text: string): boolean {
+export function isSubscriptionGateMessage(text: string): boolean {
   return (
     text.includes("requires a subscription") ||
     text.includes("requires subscription") ||
@@ -438,8 +549,10 @@ export function classifyError(status: number, type: string, message: string): Oc
     text.includes("insufficient_quota") ||
     text.includes("exceeded your current quota") ||
     text.includes("quota exhausted") ||
+    text.includes("quota has been exhausted") ||
     text.includes("account quota exceeded") ||
     text.includes("monthly quota exceeded") ||
+    text.includes("weekly quota exceeded") ||
     text.includes("daily quota exceeded")
   ) {
     return { message, type: "insufficient_quota", code: "insufficient_quota" };
@@ -480,6 +593,16 @@ export function classifyError(status: number, type: string, message: string): Oc
     isAuthenticationMessage(text)
   ) {
     return { message, type: "authentication_error", code: "invalid_api_key" };
+  }
+  // Meta scopes a Muse Code subscription key to its own client and refuses every other caller with
+  // one fixed 403 (#8352). The key is valid and no login lifts the restriction, so the verdict is a
+  // plan/entitlement class rather than a rejected credential. This sits above the generic
+  // `permission_denied` branch because the envelope carries that code as its own detail.
+  if (isMetaMusePlanFailure(status, message)) {
+    // One proxy sentence says what Meta's refusal means and what path does work; the upstream
+    // body names the restriction but not the alternative, and relaying it verbatim reads as a
+    // rejected credential.
+    return { message: META_MUSE_PLAN_REFUSAL_MESSAGE, type: "permission_error", code: "subscription_required" };
   }
   // An explicit permission enum must not acquire a more specific inferred reason.
   if (type === "PERMISSION_DENIED" || text.includes("permission_denied")) {
@@ -713,6 +836,7 @@ export function httpStatusFromTerminalError(error: {
   if (message && isClientClosedMessage(message)) return 499;
   if (error.type === "invalid_request_error") return 400;
   if (error.type === "proxy_error") return 500;
+  if (error.code === "upstream_stall_timeout") return 504;
   // A structured server class must not be downgraded to a CLIENT error by message wording.
   // classifyError assigns `server_error` + `upstream_server_error` to every 5xx it sees, so
   // the class is authoritative about blame: the upstream failed, the caller did not send a

@@ -320,6 +320,43 @@ describe("combo management API", () => {
     });
   });
 
+  test("a draft preview resolves redirects with the same billing policy as dispatch", async () => {
+    const config = baseConfig({ blockedModelRedirects: { "a/m1": "b/m2" } });
+    config.providers.a = { ...config.providers.a!, authMode: "local", baseUrl: "http://127.0.0.1:19012" };
+    const response = await comboApi(config, "GET", "/api/combos?fallbackTarget=a%2Fm1&fallbackTarget=missing%2Fm");
+    expect(await responseJson(response)).toEqual({ routes: {
+      "a/m1": { provider: "b", model: "m2", requiresConsent: true },
+      "missing/m": null,
+    } });
+  });
+
+  test("the Combo list reports each provider's billing class for the dashboard", async () => {
+    const config = baseConfig();
+    config.providers.b = { ...config.providers.b!, authMode: "local", baseUrl: "http://127.0.0.1:19012/v1" };
+    const listed = await responseJson(await comboApi(config, "GET", "/api/combos"));
+    expect(listed.providerBilling).toEqual({ a: "consent", b: "local", c: "consent" });
+    expect(listed.combos.map((combo: { id: string }) => combo.id)).toEqual(["free"]);
+  });
+
+  test("quota-only and same-model options survive a partial PUT and can be cleared", async () => {
+    await withTempHome(async () => {
+      const config = baseConfig({ combos: undefined });
+      saveConfig(config);
+      const targets = [{ provider: "a", model: "m1" }];
+      const put = (changes: Record<string, unknown>) => comboApi(config, "PUT", "/api/combos", {
+        id: "quota-route", combo: { targets, ...changes },
+      });
+      expect((await put({ quotaOnlyFallback: "yes" }))?.status).toBe(400);
+      expect((await put({ strategy: "round-robin", quotaOnlyFallback: true }))?.status).toBe(400);
+      const flags = { quotaOnlyFallback: true, preserveFallbackModel: true };
+      expect((await responseJson(await put(flags))).combo).toMatchObject(flags);
+      expect((await responseJson(await put({}))).combo).toMatchObject(flags);
+      expect((await responseJson(await put({ quotaOnlyFallback: false, preserveFallbackModel: false }))).combo)
+        .not.toHaveProperty("quotaOnlyFallback");
+      expect(config.combos?.["quota-route"]).not.toHaveProperty("preserveFallbackModel");
+    });
+  });
+
   test("model notes round-trip across strategies and reject invalid lengths", async () => {
     await withTempHome(async () => {
       const config = baseConfig({ combos: undefined });
@@ -672,6 +709,47 @@ describe("combo management API", () => {
         reasoningEffortMode: "adaptive",
         imageInput: "disabled",
       });
+    });
+  });
+
+  test("PUT stores and echoes jevEffortMode only for the client opt-in (#8041)", async () => {
+    await withTempHome(async () => {
+      const config = baseConfig({ combos: undefined });
+      saveConfig(config);
+      const targets = [{ provider: "a", model: "m1" }];
+      // A failover save, a JEV save that omits the field and an explicit "decide" never
+      // materialize the default on the wire, in memory or on disk.
+      for (const [id, combo] of [
+        ["plain", { targets }],
+        ["jev-omitted", { strategy: "jev", targets }],
+        ["jev-decide", { strategy: "jev", targets, jevEffortMode: "decide" }],
+      ] as const) {
+        const saved = await comboApi(config, "PUT", "/api/combos", { id, combo });
+        expect(saved?.status).toBe(200);
+        expect((await responseJson(saved)).combo).not.toHaveProperty("jevEffortMode");
+        expect(config.combos?.[id]).not.toHaveProperty("jevEffortMode");
+      }
+      const client = await comboApi(config, "PUT", "/api/combos", {
+        id: "jev-client",
+        combo: { strategy: "jev", targets, jevEffortMode: "client" },
+      });
+      expect(client?.status).toBe(200);
+      expect((await responseJson(client)).combo).toMatchObject({ jevEffortMode: "client" });
+      expect(config.combos?.["jev-client"]).toMatchObject({ jevEffortMode: "client" });
+      const disk = JSON.parse(readFileSync(getConfigPath(), "utf8")) as OcxConfig;
+      expect(disk.combos?.["jev-client"]).toMatchObject({ jevEffortMode: "client" });
+      for (const id of ["plain", "jev-omitted", "jev-decide"]) expect(disk.combos?.[id]).not.toHaveProperty("jevEffortMode");
+      const listed = (await responseJson(await comboApi(config, "GET", "/api/combos"))).combos as Array<Record<string, unknown>>;
+      expect(listed.map(row => [row.id, row.jevEffortMode])).toEqual([
+        ["jev-client", "client"], ["jev-decide", undefined], ["jev-omitted", undefined], ["plain", undefined],
+      ]);
+      // Switching back to "decide" clears the stored key instead of pinning the default.
+      const reset = await comboApi(config, "PUT", "/api/combos", {
+        id: "jev-client",
+        combo: { strategy: "jev", targets, jevEffortMode: "decide" },
+      });
+      expect(reset?.status).toBe(200);
+      expect(config.combos?.["jev-client"]).not.toHaveProperty("jevEffortMode");
     });
   });
 

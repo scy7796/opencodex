@@ -52,7 +52,7 @@ function providerFixture(adapterId: string, wire: AdapterWire): OcxProviderConfi
     codebuddy: "https://www.codebuddy.ai",
   };
   // Semantic wrappers with provider-specific URL shapes must override the wire-family default here.
-  const baseUrl = adapterId === "mimo-free"
+  const baseUrl = adapterId === "workbuddy-ai" ? "https://www.workbuddy.ai/v2" : adapterId === "mimo-free"
     ? "https://api.xiaomimimo.com/api/free-ai/openai/chat"
     : adapterId === "azure" || adapterId === "azure-openai"
       ? "https://example.openai.azure.com/openai/v1"
@@ -71,6 +71,7 @@ function providerFixture(adapterId: string, wire: AdapterWire): OcxProviderConfi
 }
 
 function prepareForWire(parsed: OcxParsedRequest, wire: AdapterWire): OcxParsedRequest {
+  parsed._workbuddyAuthContext = { uid: "fixture-user", domain: "international" };
   if (wire !== "kiro") return parsed;
   return { ...parsed, _kiroAuthContext: { apiRegion: "us-east-1" } };
 }
@@ -433,12 +434,21 @@ describe("registry-derived routed tool conformance", () => {
   // Zed is not tool-less: it forwards client tools through the Anthropic, Google, Responses and
   // Chat builders, which this suite covers under their own ids. It is skipped because its
   // envelope needs a live account catalog, so read its entry as "not covered here".
-  const TOOL_LESS_ADAPTERS = new Set(["codebuddy", "qoder", "claude-cli", "zed"]);
+  // step-cli joins its CLI-backed siblings: the StepCode adapter is runTurn-only over the CLI's own
+  // length-prefixed `step-agent-sdk` transport, so buildRequest returns a placeholder and the client's
+  // tools travel as inline-schema `sdkTools` over stdio rather than through an outbound body. Its tool
+  // surface is covered where it actually lives — tests/adapters/step-cli-tool-bridge.test.ts exercises
+  // the shared catalog builder's namespacing, tool_choice: none and required-choice behaviour through
+  // the SDK projection, and step-cli-provider.test.ts pins the refusals — so read this entry as "not
+  // covered by this suite", not as unchecked.
+  const TOOL_LESS_ADAPTERS = new Set(["codebuddy", "qoder", "claude-cli", "step-cli", "zed"]);
   // The Devin adapter is runTurn-only: it streams Connect-RPC from runTurn, so
   // buildRequest returns a placeholder and tools never travel the wire path.
   // Both Devin provider rows share it and differ only in where the credential
   // came from.
-  const RUN_TURN_ONLY_WIRES = new Set(["devin"]);
+  // The Antigravity ACP adapter is runTurn-only too, and ACP prompts carry text only: client tools are
+  // never offered to the CLI (plan 080). tests/adapters/agy-acp-*.test.ts cover what it does send.
+  const RUN_TURN_ONLY_WIRES = new Set(["devin", "agy-acp"]);
 
   test("every registered adapter keeps the nested apply_patch helper in its final request", async () => {
     for (const [adapterId] of adapterDefinitions()) {

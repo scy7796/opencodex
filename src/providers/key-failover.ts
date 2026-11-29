@@ -9,9 +9,16 @@
  * Modelled after src/codex/routing.ts cooldown logic but scoped to plain API-key pools.
  */
 import { isKeyInCooldown, getKeyCooldownUntil, setKeyCooldown } from "./api-key-cooldowns";
-export { clearKeyCooldowns, getKeyCooldownUntil, sweepExpiredApiKeyCooldowns } from "./api-key-cooldowns";
-import { commitProviderApiKeySelection, providerApiKeySelectionIsCurrent } from "./api-key-selection";
-import { RequestPacingQueueOverloadError } from "./request-pacing";
+export {
+  clearKeyCooldowns,
+  getKeyCooldownUntil,
+  sweepExpiredApiKeyCooldowns,
+} from "./api-key-cooldowns";
+import { affinitySelectionIsCurrent, commitProviderApiKeySelection, providerApiKeySelectionIsCurrent } from "./api-key-selection";
+import { currentCacheAffinityIdentity } from "./cache-affinity-identity";
+import { providerRequestPacingStatus, REQUEST_PACING_MAX_QUEUE_AGE_MS, RequestPacingQueueOverloadError } from "./request-pacing";
+import { isCanonicalOpenAiForwardProvider } from "./openai-tiers-destination";
+import { isCanonicalMistralChat } from "./mistral-transport";
 import type { ProviderApiKeySelection } from "../types/provider";
 import { routedProviderConfig } from "./routed-config";
 import { getProviderRegistryEntry } from "./registry";
@@ -20,12 +27,15 @@ import type { OcxConfig, OcxProviderConfig, RateLimitRetryPolicy, ResetReplayPol
 import { OPENCODE_GO_SESSION_HEADER } from "./opencode-go-transport";
 import { resolveProviderTransport, type OcxProviderTransport } from "./xai-transport";
 import { sweepExpiredOnWrite } from "../lib/state-store-sweeper";
+import { cacheAffinityApplies, consultProviderCacheAffinity, releaseProviderCacheAffinity } from "./cache-affinity";
+import { ProviderApiKeyPausedError } from "./api-key-pause-state";
 // quota-key-accounts imports only node:crypto, the key store and the quota types -- NOT
 // providers/quota.ts -- so the cached reader reaches the dispatch path without dragging the
 // probe machinery onto it.
 import { cachedApiKeyQuota } from "./quota-key-accounts";
+import { isDisplayOnlyQuota } from "./quota-types";
 
-// ---- cooldown state (in-memory, same as codex/routing.ts) ----
+// ---- cooldown state (api-key-cooldowns.ts; a running server persists it until expiry) ----
 
 const DEFAULT_COOLDOWN_MS = 60_000;
 const MAX_COOLDOWN_MS = 10 * 60_000; // cap at 10 min for api-key rotation
@@ -35,8 +45,8 @@ const MAX_COOLDOWN_MS = 10 * 60_000; // cap at 10 min for api-key rotation
  * ten-minute credential cap would hand a dead key back to rotation six times an hour. One hour
  * keeps it out of replacement and proactive selection while a funded sibling exists, and still
  * notices a top-up without a restart. When every key is held, requests keep using the active
- * key and return Anthropic's original refusal. The hold is in memory; dashboard key management
- * clears it.
+ * key and return Anthropic's original refusal. The hold survives a restart until it expires
+ * while the key is unchanged; dashboard key management clears it.
  */
 export const ANTHROPIC_BILLING_COOLDOWN_MS = 60 * 60_000;
 
@@ -94,19 +104,20 @@ function replayOnlyResponse(response: Response, chunks: readonly Uint8Array[]): 
  * before streaming the unread remainder. A rotation storm must not be gated on
  * reading N full error payloads. Any failure — no body, already consumed, slow,
  * malformed — returns undefined and leaves the `Retry-After` path in charge.
+ * `text` is the decoded prefix, so a caller can classify the refusal without a second read.
  */
 export async function readQuotaResetAt(
   response: Response,
   nowOrOptions: number | QuotaResetReadOptions = {},
-): Promise<{ at: number | undefined; response: Response }> {
-  if (!response.body) return { at: undefined, response };
+): Promise<{ at: number | undefined; response: Response; text: string }> {
+  if (!response.body) return { at: undefined, response, text: "" };
   const options = typeof nowOrOptions === "number" ? { now: nowOrOptions } : nowOrOptions;
   const now = options.now ?? Date.now();
   let reader: ReadableStreamDefaultReader<Uint8Array>;
   try {
     reader = response.body.getReader();
   } catch {
-    return { at: undefined, response };
+    return { at: undefined, response, text: "" };
   }
   const chunks: Uint8Array[] = [];
   let transferred = false;
@@ -182,14 +193,14 @@ export async function readQuotaResetAt(
       },
     });
     transferred = true;
-    return { at: parseQuotaResetAt(text, now), response: rebuiltResponse(response, rest) };
+    return { at: parseQuotaResetAt(text, now), response: rebuiltResponse(response, rest), text };
   } catch (error) {
     const clientAborted = options.signal?.aborted === true;
     void reader.cancel(error).catch(() => {}).finally(() => {
       try { reader.releaseLock(); } catch { /* already released */ }
     });
     if (clientAborted) throw options.signal!.reason ?? error;
-    return { at: undefined, response: replayOnlyResponse(response, chunks) };
+    return { at: undefined, response: replayOnlyResponse(response, chunks), text: "" };
   } finally {
     if (timer !== undefined) clearTimeout(timer);
     if (!transferred) {
@@ -421,7 +432,7 @@ type ApiKeyPoolEntry = NonNullable<OcxProviderConfig["apiKeyPool"]>[number];
  */
 function keyHeadroom(providerName: string, provider: OcxProviderConfig, entry: ApiKeyPoolEntry): number | null {
   const quota = cachedApiKeyQuota(providerName, provider, entry.id, entry.key);
-  if (!quota) return null;
+  if (!quota || isDisplayOnlyQuota(quota)) return null;
   const percents = [
     quota.fiveHourPercent,
     quota.weeklyPercent,
@@ -458,7 +469,6 @@ function rankKeysByHeadroom(
     .map(row => row.entry);
 }
 
-
 /**
  * Pick a better key BEFORE the first attempt when the committed one is already cooling.
  *
@@ -486,16 +496,18 @@ export function selectProactiveApiKey(
 ): OcxProviderConfig | null {
   const provider = config.providers?.[providerName];
   if (!provider) return null;
-  const strategy = provider.apiKeyPoolStrategy;
-  if (!strategy) return null;
   if (!hasKeyPoolFailover(provider)) return null;
   const pool = provider.apiKeyPool ?? [];
 
-  const activeEntry = pool.find(entry => entry.key === provider.apiKey);
+  const activeEntry = pool.find(entry => entry.key === provider.apiKey && !entry.disabled)
+    ?? pool.find(entry => entry.key === provider.apiKey);
+  const activeDisabled = Boolean(activeEntry?.disabled || (!provider.apiKey && pool.some(entry => entry.disabled)));
+  const strategy = provider.apiKeyPoolStrategy ?? (activeDisabled ? "fill-first" : undefined);
+  if (!strategy) return null;
   // A healthy committed key wins, whether the operator chose it or a previous rotation did.
-  if (activeEntry && !isKeyInCooldown(providerName, activeEntry.id, now)) return null;
+  if (activeEntry && !activeEntry.disabled && !isKeyInCooldown(providerName, activeEntry.id, now)) return null;
 
-  const eligible = pool.filter(entry => !isKeyInCooldown(providerName, entry.id, now));
+  const eligible = pool.filter(entry => !entry.disabled && !isKeyInCooldown(providerName, entry.id, now));
   if (eligible.length === 0) return null;
 
   let chosen = eligible[0]!;
@@ -504,7 +516,7 @@ export function selectProactiveApiKey(
     const lastIndex = lastId ? pool.findIndex(entry => entry.id === lastId) : -1;
     for (let offset = 1; offset <= pool.length; offset += 1) {
       const candidate = pool[(lastIndex + offset) % pool.length]!;
-      if (isKeyInCooldown(providerName, candidate.id, now)) continue;
+      if (candidate.disabled || isKeyInCooldown(providerName, candidate.id, now)) continue;
       chosen = candidate;
       break;
     }
@@ -518,11 +530,12 @@ export function selectProactiveApiKey(
   const outcome = commitProviderApiKeySelection<string | null>(config, providerName, freshProvider => {
     const freshPool = freshProvider.apiKeyPool ?? [];
     const target = freshPool.find(entry => entry.id === chosen.id);
-    if (!target) return { changed: false, value: null };
+    if (!target || target.disabled) return { changed: false, value: null };
     if (freshProvider.apiKey === target.key) return { changed: false, value: null };
-    const freshActive = freshPool.find(entry => entry.key === freshProvider.apiKey);
+    const freshActive = freshPool.find(entry => entry.key === freshProvider.apiKey && !entry.disabled)
+      ?? freshPool.find(entry => entry.key === freshProvider.apiKey);
     // Re-check under the lock: a concurrent manual selection may have landed a healthy key.
-    if (freshActive && !isKeyInCooldown(providerName, freshActive.id, now)) {
+    if (freshActive && !freshActive.disabled && !isKeyInCooldown(providerName, freshActive.id, now)) {
       return { changed: false, value: null };
     }
     freshProvider.apiKey = target.key;
@@ -534,6 +547,49 @@ export function selectProactiveApiKey(
   const committed = structuredClone(outcome.provider);
   config.providers[providerName] = committed;
   return structuredClone(committed);
+}
+
+/** Conversation context for the cache-affinity preference inside proactive selection. */
+export interface ProactiveKeyAffinityContext {
+  /** Explicit session lane of the request; absent lanes never bind or consult. */
+  lane?: string;
+  model?: string;
+  /** The request continues the lane's in-progress turn (tool results being returned). */
+  continuation?: boolean;
+  /** Decision sink (the request log context); only bounded enum strings are written. */
+  log?: {
+    cacheAffinity?: string;
+    cacheAffinityReason?: string;
+    cacheAffinityApplicable?: boolean;
+    affinityModel?: string;
+    affinityKeptEntryId?: string;
+  };
+}
+
+/**
+ * Whether the bound entry is pacing-limited right now: its per-key
+ * concurrency bucket is full, or its next permitted start (minimum interval
+ * or per-minute cap, as the pacer computes it) is further out than the send
+ * queue tolerates before expiring a waiter. Below that bound, queueing is
+ * pacing working as designed — ordinary selection queues too — so affinity
+ * stands. Only the provider-level keys rule is consulted here; per-model
+ * caps still apply at the send queue exactly as they do for ordinary
+ * selection.
+ */
+function affinityPacingSaturated(
+  providerName: string,
+  configured: OcxProviderConfig,
+  entryId: string,
+  now: number,
+): boolean {
+  const pacing = configured.requestPacing;
+  if (!pacing?.enabled) return false;
+  const key = providerRequestPacingStatus(providerName, configured, now).keys
+    ?.find(candidate => candidate.id === entryId);
+  if (!key) return false;
+  if (key.nextSlotInMs > REQUEST_PACING_MAX_QUEUE_AGE_MS) return true;
+  const cap = pacing.keys?.maxConcurrentRequests;
+  return cap !== undefined && cap > 0 && key.inFlight >= cap;
 }
 
 /**
@@ -551,11 +607,76 @@ export function selectProactiveApiKeyTransport(
   routedProvider: OcxProviderTransport,
   promptCacheKey?: string,
   now = Date.now(),
+  affinity?: ProactiveKeyAffinityContext,
 ): OcxProviderTransport | null {
   const configured = config.providers[providerName];
-  if (configured?.requestPacing?.enabled && configured.requestPacing.keySelection === "round-robin"
-    && hasKeyPoolFailover(configured)) {
-    return applyRotatedTransport(providerName, routedProvider, allocateDistributedKey(providerName, configured, now), promptCacheKey);
+  // Cache affinity first: a conversation stays on the credential whose upstream
+  // prompt cache it built, while that credential is still eligible. The
+  // preference never commits a global selection — it rebuilds this request's
+  // transport only — and it yields to every eligibility rule the normal paths
+  // enforce (entry removed or disabled releases the binding; a cooling or
+  // pacing-saturated entry falls through to ordinary selection, and whoever
+  // ultimately serves is who the binding is refreshed to at finalization).
+  if (affinity?.lane && configured) {
+    if (affinity.log) {
+      affinity.log.cacheAffinityApplicable = cacheAffinityApplies(configured);
+      affinity.log.affinityModel = affinity.model;
+    }
+    const hit = consultProviderCacheAffinity({
+      lane: affinity.lane,
+      providerName,
+      provider: configured,
+      model: affinity.model ?? "",
+      continuation: affinity.continuation === true,
+      now,
+    });
+    if (hit) {
+      const entry = configured.apiKeyPool?.find((candidate) => candidate.id === hit.entryId);
+      if (!entry || entry.disabled) {
+        releaseProviderCacheAffinity(affinity.lane, providerName, hit.entryId);
+      } else if (
+        !isKeyInCooldown(providerName, entry.id, now) &&
+        !affinityPacingSaturated(providerName, configured, entry.id, now) &&
+        !(configured.apiKeyPoolStrategy === "quota" &&
+          (keyHeadroom(providerName, configured, entry) ?? 1) <= 0 &&
+          configured.apiKeyPool?.some(candidate => !candidate.disabled &&
+            !isKeyInCooldown(providerName, candidate.id, now) &&
+            (keyHeadroom(providerName, configured, candidate) ?? 0) > 0))
+      ) {
+        if (affinity.log) {
+          affinity.log.cacheAffinity = "kept";
+          affinity.log.cacheAffinityReason = hit.reason;
+          affinity.log.affinityKeptEntryId = entry.id;
+        }
+        const affinityTransport = applyRotatedTransport(
+          providerName,
+          routedProvider,
+          { ...configured, apiKey: entry.key },
+          promptCacheKey,
+        );
+        // Mark the pick as request-local affinity so selection re-reads keep it
+        // while the entry stays live, without committing a global selection.
+        affinityTransport._apiKeyAttempt = {
+          ...affinityTransport._apiKeyAttempt!,
+          cacheAffinity: true,
+          cacheAffinityGeneration: currentCacheAffinityIdentity(providerName, configured, entry.id),
+          distributed: configured.requestPacing?.enabled === true && configured.requestPacing.keySelection === "round-robin",
+        };
+        return affinityTransport;
+      }
+    }
+  }
+  if (
+    configured?.requestPacing?.enabled &&
+    configured.requestPacing.keySelection === "round-robin" &&
+    hasKeyPoolFailover(configured)
+  ) {
+    return applyRotatedTransport(
+      providerName,
+      routedProvider,
+      allocateDistributedKey(providerName, configured, now),
+      promptCacheKey,
+    );
   }
   const committed = selectProactiveApiKey(config, providerName, now);
   if (!committed) return null;
@@ -564,7 +685,8 @@ export function selectProactiveApiKeyTransport(
 
 const dispatchKeyCursor = new Map<string, string>();
 function allocateDistributedKey(providerName: string, provider: OcxProviderConfig, now: number): OcxProviderConfig {
-  const pool = (provider.apiKeyPool ?? []).filter((entry, index, all) => all.findIndex(other => other.key === entry.key) === index);
+  const pool = (provider.apiKeyPool ?? []).filter(entry => !entry.disabled).filter((entry, index, all) => all.findIndex(other => other.key === entry.key) === index);
+  if (pool.length === 0) throw new ProviderApiKeyPausedError();
   const previous = dispatchKeyCursor.get(providerName);
   const start = pool.findIndex(entry => entry.id === previous);
   for (let offset = 1; offset <= pool.length; offset++) {
@@ -575,7 +697,7 @@ function allocateDistributedKey(providerName: string, provider: OcxProviderConfi
       entryId: entry.id, reference: entry.key, revision: provider.apiKeySelectionRevision, distributed: true,
     } };
   }
-  const next = Math.min(...pool.map(entry => getKeyCooldownUntil(providerName, entry.id, now) ?? now + 1000));
+  const next = pool.length ? Math.min(...pool.map(entry => getKeyCooldownUntil(providerName, entry.id, now) ?? now + 1000)) : now + 1000;
   throw new RequestPacingQueueOverloadError(providerName, "keys_exhausted", Math.max(1, Math.ceil((next - now) / 1000)));
 }
 
@@ -585,7 +707,7 @@ function allocateDistributedKey(providerName: string, provider: OcxProviderConfi
  * (subscription traffic such as Muse Spark) falls back to a patient same-key policy so a
  * burst 429 waits and replays instead of surfacing to the client and aborting a long
  * session; key-auth Command Code at its canonical endpoints gets the same fallback (#5180), and
- * every other provider without the knob keeps today's fail-fast behavior.
+ * canonical Mistral Chat uses a slower fallback; other destinations stay fail-fast.
  * OAuth/forward/local credentials are never replayed on the same token. The returned
  * policy is fully defaulted so callers never re-check fields.
  */
@@ -609,8 +731,15 @@ export function rateLimitRetryPolicyFor(
       respectRetryAfter: policy.respectRetryAfter ?? DEFAULT_RATE_LIMIT_RETRY.respectRetryAfter,
     };
   }
-  // No explicit knob: patient fallback for OpenCode Go and canonical Command Code only.
+  // No explicit knob: destination-specific fallbacks, never OAuth or local credentials.
   if (provider.authMode !== undefined && provider.authMode !== "key") return null;
+  // Mistral's token-throughput and temporary capacity refusals both use HTTP 429.
+  // Keep relays and other wire adapters opt-in, and reuse the existing send budget.
+  if (typeof provider.baseUrl === "string" && typeof provider.adapter === "string" && isCanonicalMistralChat({
+    adapter: provider.adapter, authMode: provider.authMode, baseUrl: provider.baseUrl,
+  })) {
+    return { ...DEFAULT_RATE_LIMIT_RETRY, attempts: 6, intervalMs: 10_000 };
+  }
   if (isOpenCodeGoDestination(provider)) return { ...OPENCODE_GO_RATE_LIMIT_RETRY };
   // Command Code's Provider API rate-limits long muse-spark turns the same way (#5180): a single
   // key cannot fail over, and the Codex client does not retry a 429, so the turn aborts. The key
@@ -622,30 +751,24 @@ export function rateLimitRetryPolicyFor(
   return null;
 }
 
-/**
- * Normalize a provider's `transientRetryOn5xx` policy, or return null when it is absent,
- * explicitly disabled, not key-auth, or not an adapter this policy governs.
- *
- * The adapter gate is part of the accepted scope, not incidental: it names the adapters whose
- * lanes actually read this policy, so no generic key-auth adapter can opt in by accident.
- * Auth mode follows the same fail-closed rule as `rateLimitRetryPolicyFor` —
- * explicit `key` or the documented omitted default, never OAuth, forward, local, or an
- * unknown value.
- */
-export function transientRetryPolicyFor(
-  provider: Pick<OcxProviderConfig, "transientRetryOn5xx" | "authMode" | "adapter">,
-): Required<TransientRetryPolicy> | null {
+/** Configured total sends for key-auth OpenAI adapters and explicitly opted-in ChatGPT subscriptions. */
+export function transientRetryPolicyFor(provider: OcxProviderConfig): Required<TransientRetryPolicy> | null {
   const policy = provider.transientRetryOn5xx;
-  if (!policy || policy.enabled === false) return null;
-  // Both adapters this policy governs. The first version covered chat only, which left a
-  // key-auth Responses provider unable to tune its ladder in either direction, because the
-  // Responses passthrough lane hard-coded TRANSIENT_RETRY_MAX_ATTEMPTS (#4893). Widening this
-  // gate is necessary and not sufficient: the lane also has to call this function, which it
-  // now does. Still an explicit list, so no generic key-auth adapter opts in by accident, and
-  // the auth check below keeps the ChatGPT forward pool out -- those providers are
-  // `authMode: "forward"` and keep the default ladder they have always had.
-  if (provider.adapter !== "openai-chat" && provider.adapter !== "openai-responses") return null;
-  if (provider.authMode !== undefined && provider.authMode !== "key") return null;
+  if (!policy || policy.enabled === false) {
+    return null;
+  }
+  // Keep the adapter allowlist aligned with the lanes that consume this policy.
+  // Responses passthrough and native compact read it alongside Chat Completions (#4893).
+  if (provider.adapter !== "openai-chat" && provider.adapter !== "openai-responses") {
+    return null;
+  }
+  // Like retryOn429, auth fails closed: explicit key or the documented omitted key default.
+  // The only exception is canonical ChatGPT forward auth with an explicit total. An empty
+  // block must not activate the hold or change the historical Pool allowance.
+  if (provider.authMode !== undefined && provider.authMode !== "key"
+    && (policy.attempts === undefined || !isCanonicalOpenAiForwardProvider(provider))) {
+    return null;
+  }
   return {
     enabled: policy.enabled ?? DEFAULT_TRANSIENT_RETRY.enabled,
     attempts: policy.attempts ?? DEFAULT_TRANSIENT_RETRY.attempts,
@@ -707,15 +830,17 @@ export function rateLimitRetryDelayMs(
 export function recordDistributedKeyFailure(
   config: OcxConfig, providerName: string, selection: ProviderApiKeySelection | undefined,
   status: 401 | 429 | "billing", now = Date.now(), retryAfter?: string | null, quotaResetAt?: number,
+  quotaExhausted = false,
 ): boolean {
   const provider = config.providers[providerName];
   if (!selection?.distributed || !provider || provider.authMode === "oauth" || provider.authMode === "forward") return false;
+  if (selection.cacheAffinity && (!cacheAffinityApplies(provider) || !affinitySelectionIsCurrent(providerName, provider, selection))) return false;
   const failed = provider.apiKeyPool?.find(entry => entry.id === selection.entryId && entry.key === selection.reference);
-  if (!failed || provider.apiKeySelectionRevision !== selection.revision) return false;
+  if (!failed || failed.disabled || (!selection.cacheAffinity && provider.apiKeySelectionRevision !== selection.revision)) return false;
   const delay = status === "billing" ? ANTHROPIC_BILLING_COOLDOWN_MS : status === 401 ? MAX_COOLDOWN_MS : quotaResetAt !== undefined
     ? Math.max(1, quotaResetAt - now) : parseRetryAfterMs(retryAfter, now) ?? DEFAULT_COOLDOWN_MS;
   for (const entry of provider.apiKeyPool ?? []) if (entry.key === failed.key) {
-    setKeyCooldown(providerName, entry.id, now + delay);
+    setKeyCooldown(providerName, entry.id, now + delay, status === "billing" || quotaExhausted, entry.key);
   }
   sweepExpiredOnWrite(now);
   return true;
@@ -731,6 +856,8 @@ function rotateKeyAfterFailure(
   attemptedSelection?: ProviderApiKeySelection,
   quotaResetAt?: number,
   acceptsFreshProvider?: (provider: OcxProviderConfig) => boolean,
+  /** The refusal body proved the key's quota spent. A credit refusal (`billing`) always does. */
+  quotaExhausted = false,
 ): OcxProviderConfig | null {
   const provider = config.providers[providerName];
   if (!provider) return null;
@@ -738,8 +865,8 @@ function rotateKeyAfterFailure(
 
   if (attemptedSelection?.distributed) {
     if (acceptsFreshProvider && !acceptsFreshProvider(provider)) return null;
-    if (!recordDistributedKeyFailure(config, providerName, attemptedSelection, failureStatus, now, retryAfterHeader, quotaResetAt)) return null;
-    if (!(provider.apiKeyPool ?? []).some(entry => !isKeyInCooldown(providerName, entry.id, now))) return null;
+    if (!recordDistributedKeyFailure(config, providerName, attemptedSelection, failureStatus, now, retryAfterHeader, quotaResetAt, quotaExhausted)) return null;
+    if (!(provider.apiKeyPool ?? []).some(entry => !entry.disabled && !isKeyInCooldown(providerName, entry.id, now))) return null;
     return allocateDistributedKey(providerName, provider, now);
   }
 
@@ -763,8 +890,9 @@ function rotateKeyAfterFailure(
       : pool.find(entry => entry.key === failedKey);
 
     if (freshProvider.apiKey !== failedKey) {
-      const activeEntry = pool.find(entry => entry.key === freshProvider.apiKey);
-      if (activeEntry && !isKeyInCooldown(providerName, activeEntry.id, now)) {
+      const activeEntry = pool.find(entry => entry.key === freshProvider.apiKey && !entry.disabled)
+        ?? pool.find(entry => entry.key === freshProvider.apiKey);
+      if (activeEntry && !activeEntry.disabled && !isKeyInCooldown(providerName, activeEntry.id, now)) {
         return {
           changed: false,
           value: { failedId: failedEntry?.id },
@@ -776,7 +904,7 @@ function rotateKeyAfterFailure(
     const candidateCount = failedEntry ? pool.length - 1 : pool.length;
     for (let offset = 1; offset <= candidateCount; offset += 1) {
       const candidate = pool[(currentIndex + offset) % pool.length]!;
-      if (isKeyInCooldown(providerName, candidate.id, now)) continue;
+      if (candidate.disabled || isKeyInCooldown(providerName, candidate.id, now)) continue;
       freshProvider.apiKey = candidate.key;
       return {
         changed: true,
@@ -790,6 +918,7 @@ function rotateKeyAfterFailure(
   }, attemptedSelection);
   if (outcome.status === "unavailable") return null;
   if (outcome.status === "superseded") {
+    if (attemptedSelection?.cacheAffinity) return null;
     // Billing authority is bound to the sent selection; a newer manual choice grants no replay.
     if (acceptsFreshProvider) return null;
     // A newer manual selection (including A→B→A) owns subsequent dispatch. Reusing the
@@ -811,7 +940,7 @@ function rotateKeyAfterFailure(
       : quotaResetAt !== undefined
         ? Math.max(quotaResetAt - now, 1)
         : parseRetryAfterMs(retryAfterHeader, now) ?? DEFAULT_COOLDOWN_MS;
-    setKeyCooldown(providerName, outcome.value.failedId, now + cooldownMs);
+    setKeyCooldown(providerName, outcome.value.failedId, now + cooldownMs, failureStatus === "billing" || quotaExhausted, failedKey);
     sweepExpiredOnWrite(now);
   }
   if ("exhaustedCount" in outcome.value) {
@@ -842,8 +971,10 @@ export function rotateKeyOn429(
   attemptedKey?: string,
   attemptedSelection?: ProviderApiKeySelection,
   quotaResetAt?: number,
+  quotaExhausted?: boolean,
 ): OcxProviderConfig | null {
-  return rotateKeyAfterFailure(config, providerName, 429, retryAfterHeader, now, attemptedKey, attemptedSelection, quotaResetAt);
+  return rotateKeyAfterFailure(config, providerName, 429, retryAfterHeader, now, attemptedKey, attemptedSelection, quotaResetAt,
+    undefined, quotaExhausted);
 }
 
 /**
@@ -868,6 +999,8 @@ interface RotateProviderTransportOptions {
   retryAfter?: string | null;
   /** Epoch ms from `parseQuotaResetAt`, when the upstream dated the reset in its body. */
   quotaResetAt?: number;
+  /** The 429 body proved the key's quota or credit spent, so a quota-only Combo may leave the pool. */
+  quotaExhausted?: boolean;
   now?: number;
   attemptedKey?: string;
   attemptedSelection?: ProviderApiKeySelection;
@@ -894,6 +1027,7 @@ export function rotateProviderTransportOn429(
     options.attemptedKey,
     options.attemptedSelection ?? routedProvider._apiKeyAttempt,
     options.quotaResetAt,
+    options.quotaExhausted,
   );
   if (!rotated) return null;
   return applyRotatedTransport(providerName, routedProvider, rotated, options.promptCacheKey);

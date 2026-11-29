@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
 import { execFile } from "node:child_process";
 import { readFile as readFileAsync } from "node:fs/promises";
@@ -8,22 +9,26 @@ import { getConfigPath } from "../config/paths";
 import { readBoundedResponseBytes } from "../lib/bounded-body";
 import { linkDir, linkKnownHostsPath } from "../link/paths";
 import { buildTunnelArgv } from "../link/ssh-argv";
+import { defaultSshCaptureOpener, openSshCapture, retainSshCapture, type SshCaptureOpener } from "../link/ssh-capture";
 import { createSshRunner, type SshChild, type SshRunner } from "../link/ssh-runner";
 import {
   CLIENT_TUNNEL_RETRY_POLICY,
   classifySshStderr,
   dueForSpawn,
-  failedTunnel,
+  failedSpawnTunnel,
   IDLE,
   reduceTunnel,
   type StderrClass,
   type TunnelState,
 } from "../link/tunnel-state";
 import { isLinkPort } from "../link/ports";
-import { ownsIpv4LoopbackListener } from "../server/port-reclaim";
+import { inspectIpv4LoopbackListener, type LoopbackOwnerLookupResult } from "../server/port-reclaim";
+import type { LinkDiagnosticSink } from "../link/diagnostics";
+import { createTunnelHistoryBook, exitCause, type TunnelCause } from "../link/tunnel-history";
 import { isLinkConnection, readClientConnectionState } from "./state";
 import { clientLinkStatePath, readClientLinkState, type ClientLinkState } from "./link-state";
-import type { LinkTunnelGate } from "./link-relay";
+import type { LinkTunnelGate, LinkAdmissionResult } from "./link-relay";
+import { nextLinkConnectionGeneration } from "../link/relay-auth";
 
 /**
  * The client-owned `ssh -N -L 127.0.0.1:<tunnelPort>:127.0.0.1:<peerListenerPort> <alias>`
@@ -49,6 +54,8 @@ export interface ClientLinkTunnelDeps {
   runner?: SshRunner;
   configDir?: string;
   knownHostsFile?: string;
+  /** Opt-in SSH capture (src/link/ssh-capture.ts); defaults to the one for this configuration home. */
+  sshCapture?: SshCaptureOpener;
   setTimer?: (callback: () => void, ms: number) => ReturnType<typeof setTimeout>;
   clearTimer?: (timer: ReturnType<typeof setTimeout>) => void;
 }
@@ -104,6 +111,8 @@ export interface ClientLinkSupervisor extends LinkTunnelGate {
   /** Stops the tunnel (TERM, up to 5 s, KILL). The runtime calls this before stopping its listener. */
   stop(): Promise<void>;
   status(): ClientLinkSupervisorStatus;
+  /** Changes on every transition into connected, initial or recovery; undefined while not connected. */
+  connectionGeneration(): string | undefined;
 }
 
 /** Read-only status bridge for a client whose persisted sidecar cannot be trusted. */
@@ -131,10 +140,13 @@ export interface ClientLinkSupervisorDeps extends ClientLinkTunnelDeps, OrphanRe
   connectedLinkId?: () => string | null | typeof CONNECTION_UNREADABLE;
   /** Called once after the tunnel stopped because the link ended (the runtime recycles here). */
   onLinkEnded?: () => void;
+  /** Test seam: called once the start-up check (leftover tunnel, first spawn) has finished. */
+  onInitialized?: () => void;
   /** The link key for the keyed readiness probe. The runtime passes its cached key source. */
   linkKey?: () => string | null;
   /** Async local IPv4 LISTEN ownership; an unknown or foreign owner never receives the link key. */
-  ownsLoopbackListener?: (port: number, pid: number) => Promise<boolean>;
+  inspectLoopbackListener?: (port: number, pid: number) => Promise<LoopbackOwnerLookupResult>;
+  diagnostic?: LinkDiagnosticSink;
   fetchImpl?: typeof fetch;
   now?: () => number;
   random?: () => number;
@@ -161,6 +173,8 @@ export interface ClientTunnelPidfile {
 }
 
 const STOP_TIMEOUT_MS = 5_000;
+/** A Child supervises one tunnel; its history needs one fixed key, never the link id. */
+const CHILD_TUNNEL_HISTORY_KEY = "child";
 const REAP_POLL_MS = 100;
 const TIMER_MS = 1_000;
 /** Consecutive unreadable reads before the supervisor acts on them. */
@@ -375,14 +389,18 @@ export function spawnClientLinkTunnel(spec: ClientLinkTunnelSpec, deps: ClientLi
   if (!isLinkPort(spec.tunnelPort)) throw new Error("client tunnel port is outside the link range");
   const knownHostsFile = deps.knownHostsFile ?? linkKnownHostsPath(deps.configDir);
   const runner = deps.runner ?? createSshRunner();
+  // Off unless the operator opened a capture window on this machine; then only the level changes.
+  const capture = openSshCapture(deps.sshCapture ?? defaultSshCaptureOpener(linkDir(deps.configDir)), "child", spec.linkId);
   const argv = buildTunnelArgv({
     alias: spec.alias,
     direction: "L",
     bindPort: spec.tunnelPort,
     targetPort: spec.peerListenerPort,
     knownHostsFile,
+    ...(capture ? { logLevel: capture.logLevel } : {}),
+    route: null,
   });
-  const child = runner.spawnTunnel(argv);
+  const child = capture ? runner.spawnTunnel(argv, { stderrLine: capture.stderrLine }) : runner.spawnTunnel(argv);
   const pidfile = clientTunnelPidfilePath(deps.configDir);
   const startTime = processStartTime(child.pid, process.platform, deps);
   try {
@@ -563,6 +581,10 @@ async function probeTunnel(fetchImpl: typeof fetch, tunnelPort: number, key: str
   }
 }
 
+/**
+ * Own the Child's SSH lifecycle and reconnect holds. Each connected() call checks fresh listener
+ * ownership and fences results against tunnel replacement or stop; diagnostics cannot admit it.
+ */
 export function createClientLinkSupervisor(deps: ClientLinkSupervisorDeps = {}): ClientLinkSupervisor {
   const sidecarPath = (): string => clientLinkStatePath(deps.configDir);
   const readSidecar = deps.readSidecar ?? readWhenFileChanges(sidecarPath, () => readClientLinkState(sidecarPath()));
@@ -573,7 +595,7 @@ export function createClientLinkSupervisor(deps: ClientLinkSupervisorDeps = {}):
   const policy = CLIENT_TUNNEL_RETRY_POLICY;
   const isAlive = deps.isAlive ?? defaultIsAlive;
   const linkKey = deps.linkKey ?? (() => null);
-  const ownerLookup = deps.ownsLoopbackListener ?? ownsIpv4LoopbackListener;
+  const ownerLookup = deps.inspectLoopbackListener ?? inspectIpv4LoopbackListener;
   const fetchImpl = deps.fetchImpl ?? fetch;
   const setSupervisorTimer = deps.setTimer ?? ((callback: () => void, ms: number) => {
     const interval = setInterval(callback, ms);
@@ -582,9 +604,19 @@ export function createClientLinkSupervisor(deps: ClientLinkSupervisorDeps = {}):
   });
   const clearSupervisorTimer = deps.clearTimer
     ?? ((timer: ReturnType<typeof setTimeout>) => clearInterval(timer as unknown as ReturnType<typeof setInterval>));
+  // Capture files an earlier process wrote are deleted on time even if this one never spawns.
+  if (!deps.sshCapture) retainSshCapture(linkDir(deps.configDir));
   let timer: ReturnType<typeof setTimeout> | undefined;
   let started = false;
   let stopping = false;
+  // Told once when stop() begins or the link ends (endLink), before the tunnel is signalled (the link
+  // WebSocket drains here).
+  const stoppingListeners: Array<() => void> = [];
+  const notifyStopping = (): void => {
+    for (const listener of stoppingListeners.splice(0)) {
+      try { listener(); } catch { /* a listener never delays the stop */ }
+    }
+  };
   let initialized = false;
   let initializing = false;
   let onLinkEndedCalled = false;
@@ -594,7 +626,23 @@ export function createClientLinkSupervisor(deps: ClientLinkSupervisorDeps = {}):
   let adoptedRecord: ClientTunnelPidfile | null = null;
   let tunnelPort: number | null = null;
   let ownerGeneration = 0;
+  /** Minted on every transition into connected from the process-wide sequence (relay-auth.ts). */
+  let connection: string | undefined;
   let state: TunnelState = IDLE;
+  /**
+   * Child tunnel transitions go to the same bounded diagnostics file as the Home's, with the same
+   * fixed causes (#7297). The port is remembered past stop, which clears the live port first.
+   */
+  let lastTunnelPort: number | undefined;
+  // The record is built at the transition but delivered after the current synchronous step, so a
+  // sink that re-enters the supervisor (stop, status) never runs in the middle of a transition.
+  const transitionSink = deps.diagnostic;
+  const history = createTunnelHistoryBook({
+    diagnostic: transitionSink
+      ? record => queueMicrotask(() => { try { transitionSink(record); } catch { /* best effort */ } })
+      : undefined,
+    tunnelPort: () => lastTunnelPort,
+  });
   let linkId: string | null = null;
   let failure: ClientLinkSupervisorStatus | undefined;
   let tickFlight: Promise<void> | undefined;
@@ -620,9 +668,16 @@ export function createClientLinkSupervisor(deps: ClientLinkSupervisorDeps = {}):
     if (pid === null || pid === undefined || (adopted !== null && !adoptedRecord)) return null;
     return { pid, generation: ownerGeneration };
   };
-  const listenerOwnedByTunnel = async (port: number): Promise<boolean> => {
+  const listenerOwnedByTunnel = async (port: number, context?: { requestId?: string }): Promise<LinkAdmissionResult> => {
     const candidate = ownerCandidate(port);
-    if (!candidate) return false;
+    if (!candidate) return { kind: "unavailable" };
+    const checkId = randomUUID();
+    const report = (kind: LinkAdmissionResult["kind"], elapsedMs = 0): LinkAdmissionResult => {
+      const check = { kind, elapsedMs, checkId, generation: candidate.generation, state: state.kind };
+      if (kind !== "match") try { deps.diagnostic?.({ event: "owner_lookup", outcome: kind, requestId: context?.requestId,
+        checkId, generation: candidate.generation, state: state.kind, elapsedMs }); } catch { /* best effort */ }
+      return check;
+    };
     if (adopted !== null) {
       const record = adoptedRecord;
       const identity = record ? await inspectAdoptedIdentity(record, deps) : "unknown";
@@ -640,16 +695,28 @@ export function createClientLinkSupervisor(deps: ClientLinkSupervisorDeps = {}):
           invalidateOwnerProof();
           setState(IDLE);
         }
-        return false;
+        return report(identity === "mismatch" ? "identity_mismatch" : "identity_unknown");
       }
     }
-    const owned = await Promise.resolve().then(() => ownerLookup(port, candidate.pid)).catch(() => false);
-    return owned && !stopping && ownerGeneration === candidate.generation
-      && ownerCandidate(port)?.pid === candidate.pid;
+    const result = await Promise.resolve().then(() => ownerLookup(port, candidate.pid))
+      .catch((): LoopbackOwnerLookupResult => ({ kind: "lookup_error", elapsedMs: 0 }));
+    if (stopping || failure !== undefined || ownerGeneration !== candidate.generation || ownerCandidate(port)?.pid !== candidate.pid) {
+      return report("stale", result.elapsedMs);
+    }
+    return report(result.kind, result.elapsedMs);
   };
-  const connected = async (): Promise<boolean> => started && !stopping && failure === undefined
-    && state.kind === "connected" && linkId !== null && tunnelPort !== null
-    && await listenerOwnedByTunnel(tunnelPort);
+  const connected = async (context?: { requestId?: string }): Promise<LinkAdmissionResult> => {
+    if (!started || stopping || failure !== undefined || state.kind !== "connected" || linkId === null || tunnelPort === null) {
+      return { kind: "unavailable" };
+    }
+    const result = await listenerOwnedByTunnel(tunnelPort, context);
+    // State may change during the asynchronous lookup or an optional diagnostic callback.
+    if (result.kind === "match" && (!started || stopping || failure !== undefined
+      || state.kind !== "connected" || result.generation !== ownerGeneration)) {
+      return { ...result, kind: "stale" };
+    }
+    return result;
+  };
 
   const settleWaiters = (): void => {
     if (waiters.size === 0) return;
@@ -658,8 +725,12 @@ export function createClientLinkSupervisor(deps: ClientLinkSupervisorDeps = {}):
     for (const settle of [...waiters]) settle(ready);
   };
 
-  const setState = (next: TunnelState): void => {
+  const setState = (next: TunnelState, cause: TunnelCause | null = null): void => {
+    const before = state;
+    if (next.kind === "connected" && state.kind !== "connected") connection = nextLinkConnectionGeneration();
     state = next;
+    // Records only a real change and swallows sink errors; diagnostics never steer the lifecycle.
+    history.observe(CHILD_TUNNEL_HISTORY_KEY, before, next, cause, now());
     settleWaiters();
   };
 
@@ -710,6 +781,8 @@ export function createClientLinkSupervisor(deps: ClientLinkSupervisorDeps = {}):
   };
 
   const endLink = async (): Promise<void> => {
+    // The link ended and the runtime recycles: listeners drain before the tunnel goes, as on stop().
+    notifyStopping();
     await stopTunnel();
     if (onLinkEndedCalled || stopping) return;
     linkId = null;
@@ -718,7 +791,7 @@ export function createClientLinkSupervisor(deps: ClientLinkSupervisorDeps = {}):
   };
 
   const onExit = (stderrClass: StderrClass): void => {
-    setState(reduceTunnel(state, { type: "exit", now: now(), stderrClass }, random, policy));
+    setState(reduceTunnel(state, { type: "exit", now: now(), stderrClass }, random, policy), exitCause(stderrClass));
   };
 
   const spawn = (sidecar: ClientLinkState): void => {
@@ -733,13 +806,17 @@ export function createClientLinkSupervisor(deps: ClientLinkSupervisorDeps = {}):
         peerListenerPort: sidecar.peerListenerPort,
       }, deps);
     } catch {
-      setState(failedTunnel("forward", timestamp, policy, state.kind === "failed" ? state.since : timestamp));
+      // A due retry that cannot start counts as a failed retry, so the backoff keeps its step.
+      lastTunnelPort = sidecar.tunnelPort;
+      setState(failedSpawnTunnel(state, "forward", timestamp, policy), "spawn_failed");
       deps.warn?.("client link tunnel could not be started");
       return;
     }
     invalidateOwnerProof();
     linkId = sidecar.linkId;
     tunnelPort = sidecar.tunnelPort;
+    lastTunnelPort = sidecar.tunnelPort;
+    history.spawned(CHILD_TUNNEL_HISTORY_KEY);
     probe = null;
     probeFailures = 0;
     nextProbeAt = timestamp;
@@ -800,7 +877,7 @@ export function createClientLinkSupervisor(deps: ClientLinkSupervisorDeps = {}):
     probeFlight = flight;
     const wasConnected = state.kind === "connected";
     void (async () => {
-      if (!await listenerOwnedByTunnel(tunnelPort)) return;
+      if ((await listenerOwnedByTunnel(tunnelPort)).kind !== "match") return;
       if (probeFlight !== flight || stopping || flight.abort.signal.aborted
         || child !== flight.child || adopted !== flight.adopted) return;
       const key = linkKey();
@@ -808,7 +885,7 @@ export function createClientLinkSupervisor(deps: ClientLinkSupervisorDeps = {}):
       const result = await probeTunnel(fetchImpl, tunnelPort, key, flight.abort.signal);
       // An aborted probe, or one whose listener changed while it ran, proves nothing.
       if (probeFlight !== flight || stopping || child !== flight.child || adopted !== flight.adopted
-        || !await listenerOwnedByTunnel(tunnelPort)) return;
+        || (await listenerOwnedByTunnel(tunnelPort)).kind !== "match") return;
       applyProbe(result, wasConnected);
     })().catch(() => undefined).finally(() => {
       if (probeFlight === flight) probeFlight = undefined;
@@ -838,6 +915,7 @@ export function createClientLinkSupervisor(deps: ClientLinkSupervisorDeps = {}):
       invalidateOwnerProof();
       linkId = afterReap.sidecar.linkId;
       tunnelPort = afterReap.sidecar.tunnelPort;
+      lastTunnelPort = afterReap.sidecar.tunnelPort;
       nextProbeAt = now();
       setState({ kind: "connecting", since: now() });
       return;
@@ -886,7 +964,8 @@ export function createClientLinkSupervisor(deps: ClientLinkSupervisorDeps = {}):
       probe = null;
       setState(IDLE);
     }
-    setState(reduceTunnel(state, { type: "tick", now: now() }, random, policy));
+    // A tick changes state only when the outage limit fails the link, so its cause is the timeout.
+    setState(reduceTunnel(state, { type: "tick", now: now() }, random, policy), "timeout");
     // An adopted tunnel is never killed. Failed identity or socket-owner proof keeps it
     // unprobed and unable to promote, even when the process stays alive after a timeout.
     if (state.kind === "failed" && !state.inFlight && adopted !== null) setState({ ...state, inFlight: true });
@@ -925,6 +1004,7 @@ export function createClientLinkSupervisor(deps: ClientLinkSupervisorDeps = {}):
       initialized = true;
       initializing = false;
       settleWaiters();
+      try { deps.onInitialized?.(); } catch { /* a test seam never alters the supervisor */ }
     }
   };
 
@@ -947,6 +1027,7 @@ export function createClientLinkSupervisor(deps: ClientLinkSupervisorDeps = {}):
         return;
       }
       stopping = true;
+      notifyStopping();
       abortProbe();
       settleWaiters();
       if (timer !== undefined) {
@@ -956,6 +1037,13 @@ export function createClientLinkSupervisor(deps: ClientLinkSupervisorDeps = {}):
       if (tickFlight) await tickFlight;
       await stopTunnel();
       failure = undefined;
+    },
+    onStopping(listener: () => void): void {
+      stoppingListeners.push(listener);
+    },
+    connectionGeneration(): string | undefined {
+      if (!started || stopping || failure !== undefined || state.kind !== "connected") return undefined;
+      return connection;
     },
     status(): ClientLinkSupervisorStatus {
       if (failure) return failure;
@@ -971,7 +1059,7 @@ export function createClientLinkSupervisor(deps: ClientLinkSupervisorDeps = {}):
     pending,
     connected,
     waitForConnected(timeoutMs: number, signal?: AbortSignal): Promise<boolean> {
-      if (state.kind === "connected") return connected();
+      if (state.kind === "connected") return connected().then(result => result.kind === "match");
       if (!pending() || waiters.size >= CLIENT_LINK_MAX_HOLDS || signal?.aborted || !(timeoutMs > 0)) {
         return Promise.resolve(false);
       }

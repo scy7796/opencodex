@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { OcxProviderConfig } from "../../src/types";
@@ -78,6 +78,30 @@ afterEach(() => {
 });
 
 describe("models.dev reasoning metadata", () => {
+  test("an offline read uses a stale ladder without requesting a refresh", async () => {
+    const stale = snapshotFile({ "opencode-go": {
+      [MUSE_SPARK]: { reasoning: true, options: [{ type: "effort", values: ["low", "high"] }] },
+    } });
+    stale.fetchedAt = Date.now() - 25 * 60 * 60 * 1000;
+    const { effort, metadata } = await load({ "reasoning-metadata-cache.json": JSON.stringify(stale) });
+    const file = join(process.env.OPENCODEX_HOME!, "reasoning-metadata-cache.json");
+    const before = readFileSync(file, "utf8");
+    const previousFetch = globalThis.fetch;
+    let requests = 0;
+    try {
+      globalThis.fetch = (() => { requests++; return Promise.reject(new Error("offline fixture")); }) as typeof fetch;
+      expect(effort.configuredReasoningEfforts(ZEN_GO, MUSE_SPARK, { refreshMetadata: false })).toEqual(["low", "high"]);
+      expect(requests).toBe(0);
+      expect(readFileSync(file, "utf8")).toBe(before);
+      // Positive control: omission keeps the existing refresh behavior.
+      expect(effort.configuredReasoningEfforts(ZEN_GO, MUSE_SPARK)).toEqual(["low", "high"]);
+      expect(requests).toBe(1);
+    } finally {
+      globalThis.fetch = previousFetch;
+      metadata.resetReasoningMetadataCachesForTests();
+    }
+  });
+
   test("an expired snapshot read refreshes in the background with Codex integration off; a missing snapshot does not", async () => {
     const stale = snapshotFile({
       "opencode-go": {
@@ -322,7 +346,7 @@ describe("learned rung refusals", () => {
       provider: ZEN_GO, modelId: DEEPSEEK_FLASH, requested: "max", rejectionText: REJECTION_BODY,
     });
     expect(first).toEqual({ effort: "high", recorded: true });
-    metadata.flushReasoningSupportCache();
+    await metadata.flushReasoningSupportCache();
     const second = metadata.planReasoningEffortDowngrade({
       provider: ZEN_GO, modelId: DEEPSEEK_FLASH, requested: "max", rejectionText: REJECTION_BODY,
     });
@@ -358,6 +382,113 @@ describe("learned rung refusals", () => {
     expect(metadata.isReasoningEffortRejection(JSON.stringify({
       error: { param: "reasoning.effort", message: "Unsupported value for this model." },
     }))).toBe(true);
+  });
+});
+
+describe("reasoning diagnostic analysis budget", () => {
+  const limit = 1024;
+  const refusal = JSON.stringify({ error: { param: "reasoning_effort", message: "Invalid reasoning effort." } });
+
+  test("accepts a complete refusal at the limit, but not one extra character", async () => {
+    const { metadata } = await load();
+    const exact = refusal.padEnd(limit, " ");
+    expect(exact.length).toBe(limit);
+    expect(metadata.hasConflictingReasoningEffortCode(exact)).toBe(false);
+    expect(metadata.isReasoningEffortRejection(exact)).toBe(true);
+    expect(metadata.hasConflictingReasoningEffortCode(exact + " ")).toBe(true);
+    expect(metadata.isReasoningEffortRejection(exact + " ")).toBe(false);
+  });
+
+  test("exact-refusal failover allows long metadata without widening prose or repair budgets", async () => {
+    const { metadata } = await load();
+    const error = { param: "reasoning_effort", message: "Invalid reasoning effort." };
+    const longMetadata = JSON.stringify({ request_id: "x".repeat(1100), error });
+    expect(metadata.hasConflictingReasoningEffortCode(longMetadata, 16_384)).toBe(false);
+    expect(metadata.hasConflictingReasoningEffortCode(longMetadata)).toBe(true);
+    expect(metadata.isReasoningEffortRejection(longMetadata)).toBe(false);
+    expect(metadata.hasConflictingReasoningEffortCode(longMetadata.padEnd(16_385, " "), 16_384)).toBe(true);
+    for (const message of ["parameter" + " ".repeat(1100) + "!", "a-".repeat(550) + "!"]) {
+      const hostile = JSON.stringify({ error: { ...error, message } });
+      expect(metadata.hasConflictingReasoningEffortCode(hostile, 16_384)).toBe(true);
+    }
+    const conflicting = JSON.stringify({ request_id: "x".repeat(1100), error,
+      details: { param: "temperature", message: "Invalid temperature." } });
+    expect(metadata.hasConflictingReasoningEffortCode(conflicting, 16_384)).toBe(true);
+  });
+
+  test.each([
+    ["parameter whitespace", "parameter" + " ".repeat(1024) + "!"],
+    ["optional field whitespace", "missing" + " ".repeat(1024) + "!"],
+    ["hyphenated token", "a-".repeat(512) + "!"],
+    ["dotted token", "a.".repeat(512) + "!"],
+  ])("declines an oversized %s diagnostic", async (_name, message) => {
+    const { metadata } = await load();
+    const text = JSON.stringify({ error: { message } });
+    expect(text.length).toBeGreaterThan(limit);
+    expect(metadata.hasConflictingReasoningEffortCode(text)).toBe(true);
+    expect(metadata.isReasoningEffortRejection(text)).toBe(false);
+  });
+
+  test("counts the entire envelope and never learns from an accepted prefix", async () => {
+    const { metadata } = await load();
+    const provider = { ...ZEN_GO, reasoningEfforts: ["low", "high", "max"] } as OcxProviderConfig;
+    const conflictingTail = JSON.stringify({ error: { details: { param: "temperature", message: "Invalid temperature." } } });
+    const manySmallFields = JSON.stringify({ error: { param: "reasoning_effort", message: "Invalid reasoning effort.",
+      details: Array.from({ length: 20 }, () => ({ message: "ordinary diagnostic note ".repeat(3) })) } });
+    const inputs = [refusal.padEnd(limit, " ") + conflictingTail, manySmallFields, refusal.padEnd(limit + 1, " ")];
+    try {
+      for (const rejectionText of inputs) {
+        expect(rejectionText.length).toBeGreaterThan(limit);
+        expect(metadata.hasConflictingReasoningEffortCode(rejectionText)).toBe(true);
+        expect(metadata.isReasoningEffortRejection(rejectionText)).toBe(false);
+        expect(metadata.planReasoningEffortDowngrade({ provider, modelId: MUSE_SPARK, requested: "max", rejectionText })).toBeUndefined();
+        expect(metadata.isReasoningEffortLearnedUnsupported(provider, MUSE_SPARK, "max")).toBe(false);
+      }
+    } finally {
+      metadata.resetReasoningMetadataCachesForTests();
+    }
+  });
+
+  test.each([
+    ["cannot use parameter 'reasoning_effort'", false],
+    ["cannot use parameter'reasoning_effort'", false],
+    ["missing parameter `reasoning_effort`", false],
+    ['cannot set param"reasoning.effort"', false],
+    ["unexpected field`reasoning_effort`", false],
+    ["cannot use parameter 'sampling_knob'", true],
+    ["cannot use field`sampling_knob`", true],
+    ["cannot use parametersampling_knob", true],
+    ["the use parameter is invalid", true],
+    ["cannot 'use' parameter", true],
+    ["'missing' parameter is invalid", true],
+  ] as const)("matches complete diagnostic labels: %s", async (diagnostic, conflicting) => {
+    const { metadata } = await load();
+    const message = `Invalid reasoning effort. ${diagnostic}`;
+    for (const text of [message, JSON.stringify({ error: { message } })]) {
+      expect(metadata.hasConflictingReasoningEffortCode(text)).toBe(conflicting);
+      expect(metadata.isReasoningEffortRejection(text)).toBe(!conflicting);
+    }
+  });
+
+  test("keeps separators and quoted field names distinct from effort refusals", async () => {
+    const { metadata } = await load();
+    const forms = [
+      ["Unsupported parameter: 'reasoning_effort'", false],
+      ["Unsupported parameter: 'sampling.knob'", true],
+      ['Unsupported param = "sampling_knob"', true],
+      ["Unsupported argument\tsampling_knob", true],
+      ["Unsupported arg\nsampling_knob", true],
+      ["Unsupported field`sampling_knob`", true],
+      ['Unsupported property \'"custom-flag"', true],
+      ["missing\t'sampling_knob'", true],
+      ["unexpected\tfield 'sampling_knob'", true],
+      ["cannot use\tparameter 'sampling_knob'", true],
+    ] as const;
+    for (const [diagnostic, conflicting] of forms) {
+      const text = JSON.stringify({ error: { message: `Invalid reasoning effort. ${diagnostic}` } });
+      expect(metadata.hasConflictingReasoningEffortCode(text)).toBe(conflicting);
+      expect(metadata.isReasoningEffortRejection(text)).toBe(!conflicting);
+    }
   });
 });
 
@@ -400,5 +531,65 @@ describe("destination resolution", () => {
     expect(zenGo.publishedApi).toBeUndefined();
     expect(zenGo.confirmed).toBeUndefined();
     expect(zenGo.models).toBe(1);
+  });
+});
+
+describe("config-root ACL admission (#7815)", () => {
+  test("a refresh publishes its snapshot only after an in-flight config-root ACL flight settles", async () => {
+    const { metadata } = await load();
+    const home = process.env["OPENCODEX_HOME"]!;
+    const acl = await import("../../src/lib/windows-secret-acl");
+    const { setSyntheticWindowsPrincipalForTests } = await import("../../src/lib/windows-user-principal");
+    const { existsSync } = await import("node:fs");
+    const success = { success: true, exitCode: 0, timedOut: false, stdout: "" };
+    let entered!: () => void, release!: () => void, fetched!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const fetchedOnce = new Promise<void>(resolve => { fetched = resolve; });
+    const previousFetch = globalThis.fetch;
+    acl.resetHardenedStateForTests();
+    acl.setPlatformForTests("win32");
+    setSyntheticWindowsPrincipalForTests("*S-1-5-21-1-2-3-1001");
+    acl.setIcaclsRunnerForTests(() => success);
+    acl.setAsyncIcaclsRunnerForTests(async () => { entered(); await held; return success; });
+    try {
+      globalThis.fetch = (async () => { fetched(); return new Response("{}", { status: 200 }); }) as unknown as typeof fetch;
+      const flight = acl.hardenSecretDirAsync(home, { required: false });
+      await started;
+      let refresh: Promise<unknown> | undefined;
+      try {
+        refresh = metadata.refreshReasoningMetadata({ force: true });
+        await fetchedOnce;
+        await new Promise(resolve => setImmediate(resolve));
+        expect(existsSync(join(home, "reasoning-metadata-cache.json"))).toBe(false);
+      } finally { release(); await flight; }
+      expect(await refresh).toMatchObject({ ok: true, reason: "refreshed" });
+      expect(existsSync(join(home, "reasoning-metadata-cache.json"))).toBe(true);
+    } finally {
+      globalThis.fetch = previousFetch;
+      acl.setAsyncIcaclsRunnerForTests(null);
+      acl.setIcaclsRunnerForTests(null);
+      acl.setPlatformForTests(null);
+      setSyntheticWindowsPrincipalForTests(null);
+      acl.resetHardenedStateForTests();
+      metadata.resetReasoningMetadataCachesForTests();
+    }
+  });
+
+  test("a joined refresh reports the shared failure instead of a coalesced success", async () => {
+    const { metadata } = await load();
+    const previousFetch = globalThis.fetch;
+    let reject!: (error: Error) => void;
+    try {
+      globalThis.fetch = (() => new Promise((_resolve, fail) => { reject = fail; })) as unknown as typeof fetch;
+      const first = metadata.refreshReasoningMetadata({ force: true });
+      const joined = metadata.refreshReasoningMetadata({ force: true });
+      reject(new Error("fixture refusal"));
+      expect(await first).toEqual({ ok: false, reason: "fixture refusal" });
+      expect(await joined).toEqual({ ok: false, reason: "fixture refusal" });
+    } finally {
+      globalThis.fetch = previousFetch;
+      metadata.resetReasoningMetadataCachesForTests();
+    }
   });
 });

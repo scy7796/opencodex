@@ -31,9 +31,12 @@ import { catalogModelEfforts } from "../codex/catalog/effort";
  * not spawned children, and must never trip subagentEffortCap.
  */
 export function isThreadSpawnRequest(headers: Headers): boolean {
-  if (headers.get("x-openai-subagent") === "collab_spawn") return true;
-  const turnMeta = headers.get("x-codex-turn-metadata");
-  if (!turnMeta) return false;
+  return headers.get("x-openai-subagent") === "collab_spawn"
+    || isThreadSpawnTurnMetadata(headers.get("x-codex-turn-metadata"));
+}
+
+export function isThreadSpawnTurnMetadata(turnMeta: unknown): boolean {
+  if (typeof turnMeta !== "string" || !turnMeta) return false;
   try {
     const parsed = JSON.parse(turnMeta) as { subagent_kind?: unknown };
     return parsed.subagent_kind === "thread_spawn";
@@ -232,6 +235,7 @@ interface EffortSnapshot {
   modelId: string;
   reasoningPresent: boolean;
   reasoning: OcxParsedRequest["options"]["reasoning"];
+  thinkingEnabled: boolean | undefined;
   rawEffortPresent: boolean;
   rawEffort: unknown;
 }
@@ -239,7 +243,7 @@ interface EffortSnapshot {
 const effortSnapshots = new WeakMap<OcxParsedRequest, EffortSnapshot>();
 
 /** Capture effective synthetic/combo defaults before final model namespace rewriting.
- * A different destination restores effort alone; intervening summary/options edits survive.
+ * A different destination restores effort and thinking choice; intervening summary edits survive.
  * Credential retries do not change the destination and retain their existing decision.
  */
 export function prepareEffortNormalization(
@@ -255,6 +259,7 @@ export function prepareEffortNormalization(
       modelId: route.modelId,
       reasoningPresent: Object.hasOwn(parsed.options, "reasoning"),
       reasoning: parsed.options.reasoning,
+      thinkingEnabled: parsed.options.thinkingEnabled,
       rawEffortPresent: !!raw?.reasoning && Object.hasOwn(raw.reasoning, "effort"),
       rawEffort: raw?.reasoning?.effort,
     });
@@ -265,6 +270,8 @@ export function prepareEffortNormalization(
   }
   if (previous.reasoningPresent) parsed.options.reasoning = previous.reasoning;
   else delete parsed.options.reasoning;
+  if (previous.thinkingEnabled !== undefined) parsed.options.thinkingEnabled = previous.thinkingEnabled;
+  else delete parsed.options.thinkingEnabled;
   if (raw && previous.rawEffortPresent) {
     if (!raw.reasoning || typeof raw.reasoning !== "object") raw.reasoning = {};
     raw.reasoning.effort = previous.rawEffort;

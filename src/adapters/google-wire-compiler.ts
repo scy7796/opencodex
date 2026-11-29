@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import {
   addGoogleToolSchemaLoss,
   createGoogleToolSchemaLossReport,
@@ -13,7 +12,7 @@ import {
 type JsonObject = Record<string, unknown>;
 
 const GOOGLE_TOOL_NAME = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/;
-const GOOGLE_THINKING_LEVELS = new Set(["minimal", "low", "medium", "high"]);
+const GOOGLE_THINKING_LEVELS = new Set(["minimal", "low", "medium", "high", "xhigh"]);
 
 export class GoogleToolSchemaPolicyError extends Error {
   readonly phase = "initial" as const;
@@ -59,7 +58,7 @@ function toolNameCodec(names: readonly string[]): {
     const prefix = (cleaned || "tool").slice(0, 55);
     for (let salt = 0; ; salt++) {
       const hashInput = salt === 0 ? name : `${name}#${salt}`;
-      const suffix = createHash("sha256").update(hashInput).digest("hex").slice(0, 8);
+      const suffix = Bun.SHA256.hash(hashInput, "hex").slice(0, 8);
       const candidate = `${prefix}_${suffix}`;
       if (used.has(candidate)) continue;
       toWire.set(name, candidate);
@@ -170,8 +169,12 @@ function compileGenerationConfig(value: unknown): JsonObject | undefined {
       const raw = value.thinkingConfig.thinkingLevel.toLowerCase();
       const thinkingLevel = GOOGLE_THINKING_LEVELS.has(raw)
         ? raw
-        : (["xhigh", "max", "ultra"].includes(raw) ? "high" : undefined);
+        : (["max", "ultra"].includes(raw) ? "high" : undefined);
       if (thinkingLevel) thinking.thinkingLevel = thinkingLevel;
+    }
+    const rawBudget = finiteNumber(value.thinkingConfig.thinkingBudget ?? value.thinkingConfig.thinking_budget);
+    if (!thinking.thinkingLevel && rawBudget !== undefined && (rawBudget === -1 || rawBudget >= 0)) {
+      thinking.thinkingBudget = Math.floor(rawBudget);
     }
     // The one key that makes Google return `thought: true` text. Cloud Code Assist serves
     // thinking either way (thoughtsTokenCount stays non-zero) but withholds the text unless the

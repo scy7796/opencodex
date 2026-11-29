@@ -84,9 +84,14 @@ protects:
 
 - `getEligiblePoolAccounts` is consulted under the request model's quota scope whenever canonical
   `openai` is in Pool mode, so "the Pool can serve it" shares the dispatch's own eligibility and
-  scoped-cooldown rules. An empty eligible list (or Direct mode, which never consults stored Pool
-  accounts) is what makes the fallback the request's only way through; the lock excludes the main
-  account there itself.
+  scoped-cooldown rules. An empty eligible list permits fallback; the lock excludes the main
+  account from that list itself.
+- Direct does not consult stored Pool accounts. Fallback applies only when the original source
+  route's credential ownership selects stored-main substitution, or the caller's bearer and
+  effective workspace match the currently observed main credential. Caller-owned checks wait
+  boundedly for pending startup policy binding, then recheck identity and the blocked state before
+  rewriting. Other callers retain their native route; a missing caller bearer keeps its normal
+  authentication refusal.
 - Only bare Codex-native selectors qualify. Provider-qualified rows, combos, account namespaces
   (including `nativeAlias` combos), compaction triggers, shadow-intercepted helper calls and policy
   routes name their own destination on purpose, and Luna Reserve keeps its own admission. A
@@ -98,6 +103,11 @@ protects:
 - A malformed section (blank or padded model, undeclared effort) disables the reroute entirely —
   the same disable-don't-widen reading as the compaction override — while the load and write
   boundaries report the malformation. The lock's own refusal behavior is untouched either way.
+- Before rewriting, concrete targets resolve against the current configuration through the
+  shared chosen-target check. Unavailable targets and qualified selectors that only reach the
+  terminal default provider retain the source lock's refusal. Bare default targets, declared
+  slash-containing model ids, configured combos and policy profiles keep their ordinary routing
+  semantics; policies retain request-evidence evaluation at dispatch preparation.
 
 The dashboard row mirrors the shadow-call row: the model pick, the effort and the switch each
 save immediately, and the switch writes `enabled: false` — a remembered pause that keeps the
@@ -105,10 +115,49 @@ model — rather than clearing it. Settings projection and writes live beside th
 `src/server/management/config-routes.ts`; `null` clears the section. Coverage:
 `tests/codex-integration/main-account-hard-lock-fallback-routing.test.ts` and the fallback cases in
 `tests/config/settings-main-account-hard-lock.test.ts` plus
-`gui/tests/main-account-hard-lock-setting.test.tsx`.
+`gui/tests/main-account-hard-lock-setting.test.tsx`. Startup-binding rechecks are covered by
+`tests/codex-integration/main-account-policy-binding-wait.test.ts`.
 
 ## Stored-account authentication policy
 
 Exact pool selectors also honor the credits-after-limit policy. `pool-credit-policy.ts` reads cached usage and configured plan metadata without credential I/O. Authentication checks before and after credential acquisition; provider overrides, materialization and recovery rechecks retain the live policy privately by context identity. `createCodexAuthDispatchGuard` rechecks live credit policy at HTTP and Responses WebSocket dispatch after pacing or retry backoff, alongside the independent Reserve guard. A policy refusal releases unused probes and never quarantines a valid credential. Coverage: `tests/codex-integration/codex-pool-credit-policy.test.ts`.
 
 `src/providers/openai-sidecar-credit.ts` carries the resolved stored-account policy into direct vision and search sends. Every physical helper send, including reset and 429 replays, rechecks the live policy before contacting the provider. The alpha/search relay uses the same callback and returns a reset-bound 429 on refusal. Optional helpers return a policy error without recording a connection failure; an unused probe is released. Caller-owned Direct authentication and native-main policy remain separate. Coverage: `tests/codex-integration/codex-sidecar-credit-policy.test.ts`.
+## Pool-only policy (#7410)
+
+`codexPool.poolOnly` (default off) keeps automatic Pool resolution off native main. The single decision is
+`codexAccountUnusableReason` in `src/codex/account-usability.ts`, which reports `pool_only` for `__main__` whenever the
+policy is on, unless the caller sets `explicitAccountSelector`. Every selector, preview and recovery path that already
+consults usability (`src/codex/routing/selection.ts`, `src/codex/routing.ts` preserve paths, subagent fallback in
+`src/codex/subagent-model-fallback.ts`, the request-prepare preview) therefore agrees without its own branch; only an
+account-qualified subagent route passes `explicitAccountSelector`. `resolveCodexAuthContext` in `src/codex/auth-context.ts` adds
+the paths that never reach selection: it skips request-owned main pin preservation, stored-main discovery and main
+entitlement reads, both caller-main fallbacks (no candidate, stored-account cooldown) and the no-candidate main policy
+check, and refuses with `CodexPoolAuthenticationError` if any selector still names main. Fixed selectors (an exact account,
+`__main__`, Reserve) and Direct mode stay outside the policy: their selection options and `isCodexAuthContextUsable` for a
+`fixedAccount` main-pool context pass `explicitAccountSelector`. `src/sidecar/auth.ts` (web-search and vision login presence)
+gets no opt-out, so main alone counts as no Codex login under the policy. Paused, duplicate-main, entitlement and cooldown checks are
+unchanged, and the policy never makes an ineligible stored account usable. Coverage:
+`tests/codex-integration/codex-pool-only-policy.test.ts`; `tests/codex-integration/codex-pool-caller-fallback-policy.test.ts`
+keeps the default-mode fallbacks.
+## Hard-lock refusal read
+
+`resolveCodexAuthContext` (`src/codex/auth-context.ts`) catches a `CodexMainAccountHardLockError` and asks
+`refreshMainHardLockBeforeRefusal` (`src/codex/auth-api/main-hard-lock-refusal-read.ts`) for one fresh
+usage read before refusing (#8113). The read runs only when the blocking usage was last measured more
+than 60 s ago (`getMainPolicyUsageObservedAt` in `src/codex/quota.ts`: the oldest per-window measurement time among the
+windows the reading retains; only a measured percentage renews its own window, never credits, reset metadata or
+another window, and a reading restored from disk has none, so it counts as stale); concurrent refusals share one in-flight read, and each main identity gets at most one read per
+minute, remembered per identity so switching logins cannot reset it. Usage-query backoff, a paused or reauthentication-required main and native-main maintenance skip
+it, and the read is passive: it never sets or clears the reauthentication quarantine. If the fresh reading
+no longer blocks, the request is resolved once more; otherwise the original refusal stands.
+A refusal on the proxy-owned main credential reads through the recovery probe under the native-main claim,
+always with paced usage scheduling so a failure or `Retry-After` defers the next read in Direct mode too.
+A caller-owned main request (caller-owned Direct, or a request-scoped main bearer in Pool) never reads the
+physical credential: it reads with its own bearer and publishes only while that bearer still HMAC-matches the
+observed main credential and its `MainQuotaDispatch` proof is still live, which also fences credential commits
+that advance the mutation epoch before the observed credential changes, and it takes a quota dispatch sequence so a response
+older than a published dispatch never overwrites it. An explicit stored-account selection is proxy-owned whatever bearer
+arrived. Coverage:
+`tests/codex-integration/main-account-hard-lock-refusal-read.test.ts` and the startup restore cases in
+`tests/codex-integration/main-account-hard-lock-auth.test.ts`.

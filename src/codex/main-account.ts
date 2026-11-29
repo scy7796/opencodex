@@ -1,8 +1,12 @@
+import { publishCredentialSync } from "../local-credentials/generation";
+import { captureMainAccountIdentityGeneration, getMainQuotaCredentialGeneration, isMainAccountIdentityGenerationLive, isMainQuotaWriterLive, matchesMainQuotaCredential, observeMainDecisionCredentialUsable, type MainQuotaWriter } from "./main-account-cache";
+import { observeMainCodexAccountIdentity } from "./account-lifecycle";
 import { classifyChatgptRefreshFailure, noteChatgptRefreshFailure } from "./chatgpt-refresh-failure";
 import { readBoundedResponseBody } from "../lib/bounded-body";
 import { createHash } from "node:crypto";
-import { readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { lstatSync, statSync } from "node:fs";
+import { sameFileIdentity, type FileIdentity } from "../lib/file-identity";
+import { dirname, join, resolve } from "node:path";
 import { readCodexTokens } from "./auth-collision";
 import {
   CHATGPT_CLIENT_ID,
@@ -18,8 +22,18 @@ import {
   refreshGrantFingerprintForToken,
   withCodexRefreshFileLock,
 } from "./account-store";
-import { atomicWriteFile, resolveWriteTarget } from "../config/atomic-write";
+import { resolveWriteTarget } from "../config/atomic-write";
 import { resolveCodexHomeDir } from "./home";
+import { writeNativeMainAuthFile } from "./native-main-auth-file";
+import {
+  beginNativeMainObservation,
+  invalidateRetainedNativeMainLogin,
+  invalidationForObservation,
+  observeNativeMainAuthFile,
+  retainedNativeMainLogin,
+  retainNativeMainLogin,
+  type NativeMainObservationTicket,
+} from "./native-main-credentials";
 import { assertNotRealCodexHomeUnderTest } from "../lib/test-home-guard";
 import {
   clearAccountNeedsReauth,
@@ -30,10 +44,12 @@ import {
 import { advanceCodexCredentialMutationEpoch } from "./credential-mutation-epoch";
 import { withNativeMainExclusiveClaim } from "./native-main-claim";
 import { resolveNativeProfileContext } from "./native-profile-store";
+import { NativeProfileError } from "./native-profile-types";
 import { isNativeMainTrafficBlocked } from "./native-profile-startup";
 import { loadConfig } from "../config";
 import {
   requestCodexAuthStatus,
+  configuredNativeMainRefreshMode,
   resolveNativeMainRefreshMode,
   type CodexAuthStatus,
 } from "./native-main-refresh-mode";
@@ -49,6 +65,29 @@ let mainAccountPlan: string | null = null;
 let jwtPlanAttempted = false;
 const MAIN_TOKEN_REFRESH_SKEW_MS = 60_000;
 let beforeMainAuthJsonRenameForTests: (() => void) | null = null;
+let codexOwnedMainCredential: { home: string; expiresAt: number } | null = null;
+export type MainAccountToken = Readonly<{ accessToken: string; chatgptAccountId: string }>;
+const codexOwnedQuotaWriters = new WeakMap<MainAccountToken, { writer: MainQuotaWriter; home: string; credentialGeneration: number }>();
+
+/** Exact RPC result provenance; copied/request-created tokens cannot recapture native quota ownership. */
+export function mainAccountTokenQuotaWriter(token: MainAccountToken): MainQuotaWriter | undefined {
+  return codexOwnedQuotaWriters.get(token)?.writer;
+}
+
+/** A metadata probe may use only the exact owned observation while its home and credential remain current. */
+export function mainAccountTokenIsCurrent(token: MainAccountToken): boolean {
+  const proof = codexOwnedQuotaWriters.get(token);
+  return proof !== undefined && proof.home === resolveCodexHomeDir()
+    && codexOwnedMainCredential?.home === proof.home
+    && codexOwnedMainCredential.expiresAt > Date.now()
+    && proof.credentialGeneration === getMainQuotaCredentialGeneration()
+    && isMainQuotaWriterLive(proof.writer)
+    && matchesMainQuotaCredential(token.accessToken, token.chatgptAccountId);
+}
+
+function forgetCodexOwnedMainUsability(home: string): void {
+  if (codexOwnedMainCredential?.home === home) codexOwnedMainCredential = null;
+}
 
 type MainAuthJsonCredential = {
   path: string;
@@ -60,12 +99,14 @@ type MainAuthJsonCredential = {
    * the content hash notices those, and only once the new bytes are visible (#2999).
    * `null` when the target could not be stat'ed, which fails closed.
    */
-  identity: { dev: number; ino: number } | null;
+  identity: FileIdentity | null;
   root: Record<string, unknown>;
   tokens: Record<string, unknown>;
   accessToken?: string;
   refreshToken?: string;
   chatgptAccountId: string;
+  /** Served from retention while the file is mid-rewrite (#7345); never a write-guard snapshot. */
+  retained?: true;
 };
 
 export interface NativeMainRefreshDependencies {
@@ -85,11 +126,13 @@ export class MainAuthJsonChangedDuringRefreshError extends Error {
 }
 
 export class MainAccountTokenRefreshError extends Error {
-  constructor(readonly reason: "reauth" | "transient", options?: ErrorOptions) {
+  readonly credentialObservedAbsent: boolean;
+  constructor(readonly reason: "reauth" | "transient", options?: ErrorOptions & { credentialObservedAbsent?: boolean }) {
     super(reason === "reauth"
       ? "Codex main account needs reauthentication"
       : "Codex main token refresh did not complete", options);
     this.name = "MainAccountTokenRefreshError";
+    this.credentialObservedAbsent = options?.credentialObservedAbsent === true;
   }
 }
 
@@ -112,12 +155,15 @@ async function refreshNativeMainGrant(
 ): Promise<OAuthCredentials> {
   const resp = await fetch(CHATGPT_TOKEN_URL, {
     method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      grant_type: "refresh_token",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    },
+    body: JSON.stringify({
       client_id: CHATGPT_CLIENT_ID,
+      grant_type: "refresh_token",
       refresh_token: refreshToken,
-    }).toString(),
+    }),
     signal: options.signal,
   });
   if (!resp.ok) {
@@ -170,50 +216,87 @@ function sha256(value: string): string {
  * fail closed, because the whole point here is refusing to overwrite a file we can no
  * longer vouch for.
  */
-function statIdentity(path: string): { dev: number; ino: number } | null {
+function statIdentity(path: string): FileIdentity | null {
   try {
-    const stat = statSync(path);
-    return { dev: Number(stat.dev), ino: Number(stat.ino) };
+    const stat = statSync(path, { bigint: true });
+    return { dev: stat.dev, ino: stat.ino };
   } catch {
     return null;
   }
 }
 
-function readMainAuthJsonCredential(): MainAuthJsonCredential | null {
-  const path = resolveWriteTarget(join(resolveCodexHomeDir(), "auth.json"));
-  let raw: string;
-  try {
-    raw = readFileSync(path, "utf8");
-  } catch {
-    return null;
-  }
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-    const root = parsed as Record<string, unknown>;
-    const tokenValue = root.tokens;
-    if (!tokenValue || typeof tokenValue !== "object" || Array.isArray(tokenValue)) return null;
-    const tokens = tokenValue as Record<string, unknown>;
+interface MainAuthJsonReadOptions {
+  /** Answer an empty or partially written file from the last complete same-owner login. */
+  serveRetained?: boolean;
+  /**
+   * Ticket a complete observation retains under; `false` for write guards, which observe
+   * without retaining. A ticket captured before an async exchange refuses a stale completion.
+   */
+  retainWith?: NativeMainObservationTicket | false;
+}
+
+/**
+ * The native-main login, through {@link observeNativeMainAuthFile} (#7345). Missing, no-login and
+ * unreadable observations end retention; only an incomplete one may be answered from it, and only
+ * when the caller asks and the owner, file identity and credential epoch are unchanged.
+ */
+function readMainAuthJsonCredential(options: MainAuthJsonReadOptions = {}): MainAuthJsonCredential | null {
+  const codexHome = resolveCodexHomeDir();
+  const path = resolveWriteTarget(join(codexHome, "auth.json"));
+  const owner = { codexHome, path };
+  const observation = observeNativeMainAuthFile(path);
+  if (observation.kind === "complete") {
+    const { raw, root, tokens } = observation;
     const accessToken = nonEmptyString(tokens.access_token);
     const refreshToken = nonEmptyString(tokens.refresh_token);
-    if (!accessToken && !refreshToken) return null;
     const idToken = nonEmptyString(tokens.id_token);
-    const chatgptAccountId = extractAccountId(idToken, accessToken)
-      ?? nonEmptyString(tokens.account_id)
-      ?? "";
-    return {
+    const credential: MainAuthJsonCredential = {
       path,
       rawSha256: sha256(raw),
-      identity: statIdentity(path),
+      // The identity the bytes were read from; null (fail closed) when it changed mid-read.
+      identity: observation.identity,
       root,
       tokens,
       ...(accessToken ? { accessToken } : {}),
       ...(refreshToken ? { refreshToken } : {}),
-      chatgptAccountId,
+      chatgptAccountId: extractAccountId(idToken, accessToken) ?? nonEmptyString(tokens.account_id) ?? "",
     };
-  } catch {
+    // Finish the owned identity transition, including prior-account cleanup, before capturing
+    // retention. Write guards and explicit pre-exchange tickets keep their existing authority.
+    if (options.serveRetained && credential.identity && !isNativeMainTrafficBlocked()) {
+      observeMainCodexAccountIdentity(credential.chatgptAccountId);
+    }
+    const ticket = options.retainWith === undefined ? beginNativeMainObservation() : options.retainWith;
+    if (ticket) {
+      retainNativeMainLogin(ticket, owner, credential.identity, credential, {
+        fingerprint: credential.rawSha256,
+        configuredRefreshMode: configuredRefreshOwner,
+      });
+    }
+    return credential;
+  }
+  const invalidation = invalidationForObservation(observation);
+  if (invalidation) {
+    invalidateRetainedNativeMainLogin(invalidation);
     return null;
   }
+  if (observation.kind !== "incomplete" || !options.serveRetained) return null;
+  if (isNativeMainTrafficBlocked()) {
+    invalidateRetainedNativeMainLogin("ownership-loss");
+    return null;
+  }
+  const retained = retainedNativeMainLogin<MainAuthJsonCredential>(owner, observation.identity, configuredRefreshOwner);
+  if (!retained) return null;
+  if (credentialRefreshGrantRejected(retained)) {
+    invalidateRetainedNativeMainLogin("revocation");
+    return null;
+  }
+  return { ...retained, retained: true };
+}
+
+/** Read only when a new login is retained or a retained one is about to be served. */
+function configuredRefreshOwner(): string {
+  return configuredNativeMainRefreshMode(loadConfig());
 }
 
 function mainAccessTokenFresh(accessToken: string | undefined, now: number, skewMs: number): boolean {
@@ -242,13 +325,21 @@ export interface MainAccountCredentialStatus {
 
 /** One owned physical observation; no credential material escapes this view. */
 export function getMainAccountCredentialStatus(now = Date.now()): MainAccountCredentialStatus {
-  const current = readMainAuthJsonCredential();
+  let current = readMainAuthJsonCredential({ serveRetained: true });
+  // A retained login is usable only while its bearer is fresh: an expired one goes to the refresh
+  // owner, which cannot refresh a file mid-rewrite, so it must not be selected (#7345).
+  if (current?.retained && !mainAccessTokenFresh(current.accessToken, now, MAIN_TOKEN_REFRESH_SKEW_MS)) current = null;
+  const owned = !current && codexOwnedMainCredential?.home === resolveCodexHomeDir() ? codexOwnedMainCredential : null;
   const refreshGrantRejected = credentialRefreshGrantRejected(current);
   const hasRefreshGrant = !!current?.refreshToken && !refreshGrantRejected;
+  const ownedUsable = !!owned && owned.expiresAt > now;
+  const usable = !refreshGrantRejected
+    && (hasRefreshGrant || mainAccessTokenFresh(current?.accessToken, now, 0) || ownedUsable);
+  observeMainDecisionCredentialUsable(usable);
   return {
     refreshGrantRejected,
     hasRefreshGrant,
-    usable: !refreshGrantRejected && (hasRefreshGrant || mainAccessTokenFresh(current?.accessToken, now, 0)),
+    usable,
   };
 }
 
@@ -266,7 +357,7 @@ export function hasMainAccountRefreshGrant(): boolean {
 }
 
 function assertMainAuthJsonSnapshotUnchanged(expected: MainAuthJsonCredential): void {
-  const current = readMainAuthJsonCredential();
+  const current = readMainAuthJsonCredential({ retainWith: false });
   if (!current || current.path !== expected.path || current.rawSha256 !== expected.rawSha256) {
     throw new MainAuthJsonChangedDuringRefreshError();
   }
@@ -280,10 +371,24 @@ function assertMainAuthJsonIdentityUnchanged(expected: MainAuthJsonCredential): 
   const identity = statIdentity(expected.path);
   if (!identity
     || !expected.identity
-    || identity.dev !== expected.identity.dev
-    || identity.ino !== expected.identity.ino) {
+    || !sameFileIdentity(identity, expected.identity)) {
     throw new MainAuthJsonChangedDuringRefreshError();
   }
+}
+
+function publishMainAuthJson(expected: MainAuthJsonCredential, content: string): void {
+  writeNativeMainAuthFile(expected.path, content, {
+    beforeRename: () => {
+      assertMainAuthJsonSnapshotUnchanged(expected);
+      const hook = beforeMainAuthJsonRenameForTests;
+      beforeMainAuthJsonRenameForTests = null;
+      hook?.();
+    },
+    // Runs immediately before rename(2), after the test hook has had its chance to
+    // simulate an external writer. Full snapshot check (content AND identity): this is
+    // the last look we get, so it asks everything it can rather than the cheap question.
+    validateBeforeRename: () => assertMainAuthJsonSnapshotUnchanged(expected),
+  });
 }
 
 function persistRefreshedMainAuthJson(
@@ -300,23 +405,10 @@ function persistRefreshedMainAuthJson(
     refresh_token: refreshToken,
     account_id: chatgptAccountId,
   };
-  atomicWriteFile(
-    expected.path,
+  publishCredentialSync(() => publishMainAuthJson(
+    expected,
     JSON.stringify({ ...expected.root, tokens }, null, 2) + "\n",
-    undefined,
-    {
-      beforeRename: () => {
-        assertMainAuthJsonSnapshotUnchanged(expected);
-        const hook = beforeMainAuthJsonRenameForTests;
-        beforeMainAuthJsonRenameForTests = null;
-        hook?.();
-      },
-      // Runs immediately before rename(2), after the test hook has had its chance to
-      // simulate an external writer. Full snapshot check (content AND identity): this is
-      // the last look we get, so it asks everything it can rather than the cheap question.
-      validateBeforeRename: () => assertMainAuthJsonSnapshotUnchanged(expected),
-    },
-  );
+  ));
   advanceCodexCredentialMutationEpoch();
   return { accessToken, chatgptAccountId };
 }
@@ -367,19 +459,9 @@ function persistNativeMainReauthTokens(
     id_token: tokens.idToken,
     account_id: tokens.chatgptAccountId,
   };
-  atomicWriteFile(
-    expected.path,
+  publishMainAuthJson(
+    expected,
     JSON.stringify({ ...expected.root, tokens: nextTokens }, null, 2) + "\n",
-    undefined,
-    {
-      beforeRename: () => {
-        assertMainAuthJsonSnapshotUnchanged(expected);
-        const hook = beforeMainAuthJsonRenameForTests;
-        beforeMainAuthJsonRenameForTests = null;
-        hook?.();
-      },
-      validateBeforeRename: () => assertMainAuthJsonSnapshotUnchanged(expected),
-    },
   );
   advanceCodexCredentialMutationEpoch();
 }
@@ -407,7 +489,7 @@ export function beginNativeMainReauth(): {
     options?: { signal?: AbortSignal },
   ) => Promise<{ chatgptAccountId: string }>;
 } {
-  const expected = readMainAuthJsonCredential();
+  const expected = readMainAuthJsonCredential({ retainWith: false });
   if (!expected || !expected.chatgptAccountId) {
     throw new NativeMainReauthUnavailableError(
       "No native main credential exists to reauthenticate; enrollment is the native profile workflow",
@@ -444,16 +526,92 @@ export function beginNativeMainReauth(): {
   };
 }
 
+/**
+ * True only when CODEX_HOME provably does not exist: the resolved path itself
+ * has no directory entry and the nearest existing ancestor resolves to a real
+ * directory. resolve() normalizes the string without dereferencing links, so
+ * lstat sees each component itself -- an existing entry still counts as
+ * existing, and a link in the chain must stat to a directory before the absence
+ * below it counts as genuine. EACCES, a file where a directory belongs, and a
+ * dangling link all stay unproven, which keeps the caller fail closed.
+ */
+function codexHomeProvenMissing(codexHome: string): boolean {
+  const target = resolve(codexHome);
+  let cursor = target;
+  for (;;) {
+    try {
+      lstatSync(cursor);
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
+      const parent = dirname(cursor);
+      if (parent === cursor) return false;
+      cursor = parent;
+    }
+  }
+  if (cursor === target) return false;
+  try {
+    return statSync(cursor).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/** Resolve the main account access token from the owned auth.json read, refreshing through the token endpoint when needed, or return null when no usable credential exists. */
 async function resolveMainAccountToken(
   dependencies: NativeMainRefreshDependencies = {},
   rejectedAccessToken?: string,
 ): Promise<{ accessToken: string; chatgptAccountId: string } | null> {
   if (dependencies.signal?.aborted) throw dependencies.signal.reason;
-  const initial = readMainAuthJsonCredential();
+  const codexHome = resolveCodexHomeDir();
+  let initial = readMainAuthJsonCredential({ serveRetained: true });
+  // Retention covers a rewrite, not a refresh: an expired or rejected retained bearer goes to the
+  // selected refresh owner exactly as an unavailable file would (#7345). Upstream rejecting the
+  // retained bearer is revocation evidence, so that copy is dropped for good.
+  if (initial?.retained && initial.accessToken === rejectedAccessToken) {
+    invalidateRetainedNativeMainLogin("revocation");
+    initial = null;
+  } else if (initial?.retained && !mainAccessTokenFresh(initial.accessToken, Date.now(), MAIN_TOKEN_REFRESH_SKEW_MS)) {
+    initial = null;
+  }
   // Every skip below ends a forced refresh WITHOUT asking the token endpoint anything, which from
   // the outside is indistinguishable from a refusal: same failed request, no write, no verdict.
   // A forced refresh is the only caller that passes `rejectedAccessToken`, so only it reports.
   if (!initial) {
+    const refreshMode = await resolveNativeMainRefreshMode(loadConfig());
+    if (refreshMode.mode === "codex") {
+      const refreshTimeout = AbortSignal.timeout(30_000);
+      const signal = dependencies.signal
+        ? AbortSignal.any([dependencies.signal, refreshTimeout])
+        : refreshTimeout;
+      try {
+        return await withNativeMainExclusiveClaim(resolveNativeProfileContext({ codexHome }), () => refreshThroughCodex(
+          null, rejectedAccessToken, dependencies, refreshTimeout,
+          dependencies.codexAuthStatus ?? (options => requestCodexAuthStatus(refreshMode.command!, { ...options, codexHome })),
+          codexHome, rejectedAccessToken !== undefined,
+        ), { waitMs: 30_000, signal });
+      } catch (cause) {
+        forgetCodexOwnedMainUsability(codexHome);
+        // A proven-absent home is the same observed absence as a missing
+        // auth.json: no credential exists to claim or to refresh. Every other
+        // CODEX_HOME_UNAVAILABLE cause -- an entry that exists but cannot be
+        // verified, a dangling link, an untraversable parent -- stays fail
+        // closed; a blanket existsSync check would misclassify them as absence.
+        if (cause instanceof NativeProfileError && cause.code === "CODEX_HOME_UNAVAILABLE"
+          && codexHomeProvenMissing(codexHome)) {
+          // Mode discovery awaited: absence must still belong to this caller and home.
+          dependencies.signal?.throwIfAborted();
+          if (resolveCodexHomeDir() !== codexHome) throw new MainAuthJsonChangedDuringRefreshError();
+          if (rejectedAccessToken !== undefined) noteNativeMainRefresh("skipped-no-credential");
+          return null;
+        }
+        if (refreshTimeout.aborted && !dependencies.signal?.aborted) {
+          throw new MainAccountTokenRefreshError("transient", { cause });
+        }
+        throw cause;
+      }
+    }
+    forgetCodexOwnedMainUsability(codexHome);
     if (rejectedAccessToken !== undefined) noteNativeMainRefresh("skipped-no-credential");
     return null;
   }
@@ -500,9 +658,12 @@ async function resolveMainAccountToken(
   // locks and then reaching for the same claim would deadlock.
   try {
     return await withNativeMainExclusiveClaim(
-      resolveNativeProfileContext(),
+      resolveNativeProfileContext({ codexHome }),
       () => withCodexRefreshFileLock(lockKey, signal, async () => {
-        const locked = readMainAuthJsonCredential();
+        if (resolveCodexHomeDir() !== codexHome) throw new MainAuthJsonChangedDuringRefreshError();
+        // Captured before the exchange: an invalidation while it runs makes its completion stale.
+        const ticket = beginNativeMainObservation();
+        const locked = readMainAuthJsonCredential({ retainWith: ticket });
         if (!locked) throw new MainAuthJsonChangedDuringRefreshError();
         if (credentialRefreshGrantRejected(locked)) throw new MainAccountTokenRefreshError("reauth");
         if (!locked.refreshToken
@@ -520,7 +681,7 @@ async function resolveMainAccountToken(
         if (refreshMode?.mode === "codex") {
           const command = refreshMode.command!;
           return refreshThroughCodex(locked, rejectedAccessToken, dependencies, refreshTimeout,
-            dependencies.codexAuthStatus ?? (options => requestCodexAuthStatus(command, options)));
+            dependencies.codexAuthStatus ?? (options => requestCodexAuthStatus(command, { ...options, codexHome })), codexHome);
         }
         const refresh = dependencies.refreshToken ?? refreshNativeMainGrant;
         let refreshed: OAuthCredentials;
@@ -546,7 +707,7 @@ async function resolveMainAccountToken(
           if (signal.aborted) throw signal.reason;
           if (reason === "reauth") {
             assertMainAuthJsonSnapshotUnchanged(locked);
-            markMainRefreshGrantRejected(mainRefreshGrantKey(locked)!);
+            markMainRefreshGrantRejected(mainRefreshGrantKey(locked)!); observeMainDecisionCredentialUsable(false);
           }
           throw new MainAccountTokenRefreshError(reason, { cause });
         }
@@ -569,6 +730,7 @@ async function resolveMainAccountToken(
         // A permitted in-flight success speaks only for its own profile and grant.
         clearMainRefreshGrantRejection(mainRefreshGrantKey(locked)!);
         if (dependencies.preserveReauth !== true) clearAccountNeedsReauth(MAIN_CODEX_ACCOUNT_ID);
+        readMainAuthJsonCredential({ retainWith: ticket });
         if (dependencies.signal?.aborted) throw dependencies.signal.reason;
         return result;
       }),
@@ -602,32 +764,61 @@ function inFlightMainAccountToken(
  * keyring save succeeds, so the RPC answer is the only place the new token exists for us.
  * The call runs on the refresh timeout alone: killing app-server mid-exchange could retire
  * the grant before Codex saves its successor.
+ *
+ * Returns null when an ordinary read (no locked file credential, nothing upstream rejected)
+ * observes that Codex has no ChatGPT login at all -- an observed absence, not a refresh failure.
  */
 async function refreshThroughCodex(
-  locked: MainAuthJsonCredential,
+  locked: MainAuthJsonCredential | null,
   rejectedAccessToken: string | undefined,
   dependencies: NativeMainRefreshDependencies,
   refreshTimeout: AbortSignal,
   authStatus: NonNullable<NativeMainRefreshDependencies["codexAuthStatus"]>,
-): Promise<{ accessToken: string; chatgptAccountId: string }> {
+  codexHome: string,
+  refresh = true,
+): Promise<{ accessToken: string; chatgptAccountId: string } | null> {
+  const { observeCodexOwnedMainAccountCredential } = await import("./account-lifecycle");
+  if (resolveCodexHomeDir() !== codexHome) throw new MainAuthJsonChangedDuringRefreshError();
+  const identityGeneration = captureMainAccountIdentityGeneration();
+  // This observation is only selection evidence. A later request must ask Codex again:
+  // JWT expiry cannot detect logout or an external keyring account switch.
+  forgetCodexOwnedMainUsability(codexHome);
   let status: CodexAuthStatus;
+  let didRefresh = refresh;
   try {
-    status = await authStatus({ refresh: true, signal: refreshTimeout });
+    const readSignal = dependencies.signal ? AbortSignal.any([dependencies.signal, refreshTimeout]) : refreshTimeout;
+    status = await authStatus({ refresh, signal: refresh ? refreshTimeout : readSignal });
+    if (!refresh && status.authMethod === "chatgpt" && status.authToken
+      && !mainAccessTokenFresh(status.authToken, Date.now(), MAIN_TOKEN_REFRESH_SKEW_MS)) {
+      dependencies.signal?.throwIfAborted();
+      didRefresh = true;
+      status = await authStatus({ refresh: true, signal: refreshTimeout });
+    }
   } catch (cause) {
+    if (!refresh && dependencies.signal?.aborted) throw dependencies.signal.reason;
     noteNativeMainRefresh("codex-unavailable");
     throw new MainAccountTokenRefreshError("transient", { cause });
   }
+  if (resolveCodexHomeDir() !== codexHome || !isMainAccountIdentityGenerationLive(identityGeneration)) {
+    throw new MainAuthJsonChangedDuringRefreshError();
+  }
   if (status.authMethod === "chatgpt" && !status.authToken) {
-    // The only permanent-failure signal the response carries: Codex withholds the token once
-    // its refresh was refused for good. The specific OAuth code is not on the wire.
+    // A keyring answer is authoritative for this lookup only. Keep the existing file-backed
+    // grant rejection, but retain no keyring refusal that could override a later RPC answer.
     noteNativeMainRefresh("codex-reauth");
-    markMainRefreshGrantRejected(mainRefreshGrantKey(locked)!);
-    throw new MainAccountTokenRefreshError("reauth");
+    const grantKey = locked && mainRefreshGrantKey(locked);
+    if (grantKey) markMainRefreshGrantRejected(grantKey);
+    throw new MainAccountTokenRefreshError("reauth", { credentialObservedAbsent: true });
   }
   const token = status.authToken;
   if (status.authMethod !== "chatgpt" || !token) {
     noteNativeMainRefresh("codex-no-chatgpt-login");
-    throw new MainAccountTokenRefreshError("transient");
+    // An ordinary read with no locked credential and nothing rejected observed a real
+    // absence, not a refresh failure: report no credential instead of a retryable error.
+    // Once the expiring-bearer answer above promoted this lookup into a real refresh, the
+    // same no-login outcome is a refresh failure again.
+    if (locked === null && rejectedAccessToken === undefined && !didRefresh) return null;
+    throw new MainAccountTokenRefreshError("transient", { credentialObservedAbsent: true });
   }
   // A transient Codex refresh failure still answers with its cached bearer.
   if (token === rejectedAccessToken || !mainAccessTokenFresh(token, Date.now(), 0)) {
@@ -635,9 +826,17 @@ async function refreshThroughCodex(
     throw new MainAccountTokenRefreshError("transient");
   }
   noteNativeMainRefresh("codex-ok");
-  if (dependencies.preserveReauth !== true) clearAccountNeedsReauth(MAIN_CODEX_ACCOUNT_ID);
   if (dependencies.signal?.aborted) throw dependencies.signal.reason;
-  return { accessToken: token, chatgptAccountId: extractAccountId(undefined, token) ?? locked.chatgptAccountId };
+  const result = Object.freeze({
+    accessToken: token,
+    chatgptAccountId: extractAccountId(undefined, token) ?? locked?.chatgptAccountId ?? "",
+  });
+  const writer = observeCodexOwnedMainAccountCredential(token);
+  if (writer) codexOwnedQuotaWriters.set(result, { writer, home: codexHome, credentialGeneration: getMainQuotaCredentialGeneration() });
+  if (writer && dependencies.preserveReauth !== true) clearAccountNeedsReauth(MAIN_CODEX_ACCOUNT_ID);
+  const exp = decodeJwtPayload(token)?.exp;
+  codexOwnedMainCredential = { home: codexHome, expiresAt: typeof exp === "number" ? exp * 1000 : Infinity };
+  return result;
 }
 
 /** Refresh the CLI-owned native credential before upstream I/O and publish it atomically. */

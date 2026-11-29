@@ -12,15 +12,20 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { activateAdvisor } from "../../src/lib/advisor-activation";
 import { setAdvisorPlanFactory } from "../../src/server/responses/advisor-plan-slot";
+import { createRequestExecutionBudget } from "../../src/lib/request-execution-budget";
 import type { TranslatorBudget } from "../../src/lib/translator-budget";
 import { handleResponses } from "../../src/server/responses/core";
+import { handleClaudeMessages } from "../../src/server/claude-messages";
 import { handleChatCompletions } from "../../src/server/chat-completions";
+import type { RequestLogContext } from "../../src/server/request-log";
 import { collectSse } from "../helpers/responses-conformance";
 import { fakeChatGptJwt } from "../helpers/fake-chatgpt-jwt";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { internalCallCapability } from "../../src/lib/local-internal-call-capability";
 import type { OcxConfig } from "../../src/types";
 import { advisorActivityStore } from "../../src/advisor/activity";
+import { scanEventsForWebSearch } from "../../src/web-search/loop";
+import type { AdapterEvent } from "../../src/types";
 
 const originalFetch = globalThis.fetch;
 let releaseSpendHome: (() => void) | undefined;
@@ -93,7 +98,7 @@ function advisorConfig(advisor: OcxConfig["advisor"], workerFetch: typeof fetch)
   return config;
 }
 
-const advisorCallFrames = [
+const advisorCallFramesWith = (args: object) => [
   { choices: [{ delta: { content: "Let me consult the expert." }, finish_reason: null }] },
   {
     choices: [{
@@ -102,7 +107,7 @@ const advisorCallFrames = [
           index: 0,
           id: "call_adv_1",
           type: "function",
-          function: { name: "advisor", arguments: JSON.stringify({ question: "Where do I start?" }) },
+          function: { name: "advisor", arguments: JSON.stringify(args) },
         }],
       },
       finish_reason: null,
@@ -110,6 +115,19 @@ const advisorCallFrames = [
   },
   { choices: [{ delta: {}, finish_reason: "tool_calls" }] },
 ];
+const advisorCallFramesFor = (question?: string) => advisorCallFramesWith({ question });
+const advisorCallFrames = advisorCallFramesFor("Where do I start?");
+
+function anthropicAdvisorCall(): Response {
+  return sse([
+    { type: "message_start", message: { id: "msg_worker", model: "claude-fixture", usage: { input_tokens: 10 } } },
+    { type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "call_adv_1", name: "advisor", input: {} } },
+    { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: '{"question":"Where do I start?"}' } },
+    { type: "content_block_stop", index: 0 },
+    { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 10 } },
+    { type: "message_stop" },
+  ]);
+}
 
 const plainFrames = (text: string) => [
   { choices: [{ delta: { content: text }, finish_reason: null }] },
@@ -133,7 +151,17 @@ function loopbackInterceptor(config: OcxConfig, recorder: { chatRequests: string
   }) as typeof fetch;
 }
 
-function workerRequest(input: unknown, threadId?: string, stream = true, tools?: unknown[]) {
+function stubExaSearch() {
+  const inner = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).includes("exa.ai")) {
+      return Response.json({ results: [{ title: "Fixture source", url: "https://example.test/source", text: "search evidence" }] });
+    }
+    return inner(input, init);
+  }) as typeof fetch;
+}
+
+function workerRequest(input: unknown, threadId?: string, stream = true, tools?: unknown[], toolChoice?: unknown) {
   return new Request("http://localhost/v1/responses", {
     method: "POST",
     headers: {
@@ -143,11 +171,322 @@ function workerRequest(input: unknown, threadId?: string, stream = true, tools?:
       // Codex sends `thread-id`; it is the ledger's conversation identity.
       ...(threadId ? { "thread-id": threadId } : {}),
     },
-    body: JSON.stringify({ model: "worker/deepseek-v4", input, stream, ...(tools ? { tools } : {}) }),
+    body: JSON.stringify({
+      model: "worker/deepseek-v4", input, stream,
+      ...(tools ? { tools } : {}),
+      ...(toolChoice ? { tool_choice: toolChoice } : {}),
+    }),
   });
 }
 
 describe("advisor responses wiring (end-to-end)", () => {
+  for (const form of ["named", "allowed_tools"] as const) {
+    test.each([{ stream: true }, { stream: false }])(`functions.advisor selects the synthetic Advisor (${form}, stream=$stream)`, async ({ stream }) => {
+      releaseSpendHome = acquireOwnedSpendHome();
+      const workerBodies: string[] = [], chatRequests: string[] = [];
+      const answer = "Worker resumed with the advice.";
+      const workerFetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+        workerBodies.push(String(init?.body));
+        if (workerBodies.length > 1) return stream ? sse(plainFrames(answer)) : chatCompletion(answer);
+        if (stream) return sse(advisorCallFrames);
+        return Response.json({ choices: [{ message: { role: "assistant", content: null,
+          tool_calls: [{ id: "call_adv_1", type: "function",
+            function: { name: "advisor", arguments: '{"question":"Where do I start?"}' } }],
+        }, finish_reason: "tool_calls" }] });
+      }) as typeof fetch;
+      const config = advisorConfig({ enabled: true, model: "expert/gpt-6-astra", contextSharingConsent: "v1", policy: "manual" }, workerFetch);
+      config.providers!.worker.baseUrl = "https://api.openai.com/v1";
+      loopbackInterceptor(config, { chatRequests });
+      const selector = { type: "function", namespace: "functions", name: "advisor" };
+      const choice = form === "named" ? selector : { type: "allowed_tools", mode: "required", tools: [selector] };
+
+      const response = await handleResponses(workerRequest("Consult the expert", undefined, stream, undefined, choice), config, logCtx);
+      const body = await response.text();
+      expect(response.status).toBe(200);
+      expect(chatRequests).toHaveLength(1);
+      expect(workerBodies).toHaveLength(2);
+      expect(JSON.parse(workerBodies[0]!)).toMatchObject({
+        tools: [{ function: { name: "advisor" } }],
+        tool_choice: { type: "function", function: { name: "advisor" } },
+      });
+      expect(workerBodies[1]).toContain(ADVISOR_ADVICE);
+      expect(body).toContain(answer);
+      expect(body).not.toContain("call_adv_1");
+    });
+
+    test.each([
+      { namespaces: [], namespace: "work", refused: true },
+      { namespaces: ["other"], namespace: "work", refused: true },
+      { namespaces: ["other", "work"], namespace: "work", refused: false },
+      { namespaces: ["work"], namespace: "work", refused: false },
+      { namespaces: ["other", "functions"], namespace: "functions", refused: false },
+      { namespaces: ["root"], namespace: "functions", refused: false },
+      { namespaces: ["other", "work"], namespace: undefined, refused: true },
+    ])(`advisor namespace selection (${form}) $namespaces, selector namespace=$namespace`, async ({ namespaces, namespace, refused }) => {
+      releaseSpendHome = acquireOwnedSpendHome();
+      const workerBodies: string[] = [], chatRequests: string[] = [];
+      const owner = namespace === "functions" ? undefined : namespace;
+      const wireName = owner ? `${owner}__advisor` : "advisor";
+      const workerFetch = (async (_url, init) => {
+        workerBodies.push(String(init?.body));
+        return Response.json({ choices: [{ message: { role: "assistant", content: null,
+          tool_calls: [{ id: "namespace-fixture-call", type: "function", function: { name: wireName, arguments: "{}" } }],
+        }, finish_reason: "tool_calls" }] });
+      }) as typeof fetch;
+      const config = advisorConfig({ enabled: true, model: "expert/gpt-6-astra", contextSharingConsent: "v1", policy: "manual" }, workerFetch);
+      // The native Chat wire emits a forced name for a required singleton allowlist.
+      config.providers!.worker.baseUrl = "https://api.openai.com/v1";
+      loopbackInterceptor(config, { chatRequests });
+      const advisor = { type: "function", name: "advisor", parameters: { type: "object" } };
+      const tools = namespaces.map(name => name === "root" ? advisor : { type: "namespace", name, tools: [advisor] });
+      const selector = { type: "function", name: "advisor", ...(namespace ? { namespace } : {}) };
+      const choice = form === "named" ? selector : { type: "allowed_tools", mode: "required", tools: [selector] };
+      const response = await handleResponses(workerRequest("Use the client tool", undefined, false, tools, choice), config, logCtx);
+      const body = await response.json();
+      expect(chatRequests).toHaveLength(0);
+      if (refused) {
+        expect(workerBodies).toEqual([]);
+        expect(response.status).toBe(400);
+        expect(body).toMatchObject({ error: { type: "invalid_request_error",
+          message: expect.stringContaining(namespace ? "work.advisor" : "ambiguous tool_choice name: advisor") } });
+        expect(JSON.stringify(body)).not.toContain("namespace-fixture-call");
+        return;
+      }
+      expect(response.status).toBe(200);
+      expect(workerBodies).toHaveLength(1);
+      expect(JSON.parse(workerBodies[0]!)).toMatchObject({
+        tools: [{ function: { name: wireName } }],
+        tool_choice: { type: "function", function: { name: wireName } },
+      });
+      const calls = body.output.filter((item: { type: string }) => item.type === "function_call");
+      expect(calls).toEqual([expect.objectContaining({ name: "advisor", call_id: "namespace-fixture-call" })]);
+      expect(calls[0].namespace).toBe(owner);
+    });
+  }
+
+  for (const stream of [true, false]) for (const wireName of ["work__advisor", "work.advisor", "advisor"]) {
+  test(`a selected namespaced client advisor stays client-owned (stream=${stream}, echo=${wireName})`, async () => {
+    releaseSpendHome = acquireOwnedSpendHome();
+    const workerBodies: string[] = [], chatRequests: string[] = [];
+    const frames = JSON.parse(JSON.stringify(advisorCallFrames).replaceAll('"advisor"', JSON.stringify(wireName))) as unknown[];
+    const workerFetch: typeof fetch = stream ? workerProviderFetch([frames], workerBodies) : (async (_url, init) => {
+      workerBodies.push(String(init?.body));
+      return Response.json({ choices: [{ message: { role: "assistant", content: null,
+        tool_calls: [{ id: "call_adv_1", type: "function", function: { name: wireName, arguments: '{"question":"client task"}' } }] }, finish_reason: "tool_calls" }] });
+    }) as typeof fetch;
+    const config = advisorConfig({ enabled: true, model: "expert/gpt-6-astra", contextSharingConsent: "v1", policy: "manual" },
+      workerFetch);
+    loopbackInterceptor(config, { chatRequests });
+    const response = await handleResponses(workerRequest("Use the client tool", undefined, stream,
+      [{ type: "namespace", name: "work", tools: [{ type: "function", name: "advisor", parameters: { type: "object" } }] }],
+      { type: "function", namespace: "work", name: "advisor" }), config, logCtx);
+    const body = await response.text();
+    expect(chatRequests).toHaveLength(0);
+    expect(workerBodies).toHaveLength(1);
+    expect(JSON.parse(workerBodies[0]!)).toMatchObject({
+      tools: [{ function: { name: "work__advisor" } }],
+      tool_choice: { type: "function", function: { name: "work__advisor" } },
+    });
+    expect(body).toContain("call_adv_1");
+    expect(body).toContain('"namespace":"work"');
+    expect(body).not.toContain("undeclared_tool_call");
+  });
+  }
+
+  for (const stream of [true, false]) {
+    for (const choice of ["none", { type: "function", name: "shell" },
+      { type: "custom", name: "advisor" },
+      { type: "allowed_tools", mode: "auto", tools: [{ type: "custom", name: "advisor" }] },
+      { type: "allowed_tools", mode: "required", tools: [{ type: "web_search", name: "advisor" }] },
+      { type: "allowed_tools", mode: "auto", tools: [{ type: "function", name: "shell" }] }]) {
+      test(`ordinary Advisor calls obey effective tool choice (stream=${stream}, choice=${JSON.stringify(choice)})`, async () => {
+        releaseSpendHome = acquireOwnedSpendHome();
+        const workerBodies: string[] = [], chatRequests: string[] = [];
+        const workerFetch: typeof fetch = stream
+          ? workerProviderFetch([advisorCallFrames, plainFrames("continued")], workerBodies)
+          : (async (_url, init) => {
+            workerBodies.push(String(init?.body));
+            const called = workerBodies.length === 1;
+            return Response.json({ choices: [{ message: called
+              ? { role: "assistant", content: null, tool_calls: [{ id: "call_adv_1", type: "function", function: { name: "advisor", arguments: '{"question":"Where do I start?"}' } }] }
+              : { role: "assistant", content: "continued" }, finish_reason: called ? "tool_calls" : "stop" }],
+              usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 } });
+          }) as typeof fetch;
+        const config = advisorConfig({ enabled: true, model: "expert/gpt-6-astra", contextSharingConsent: "v1", policy: "manual" },
+          workerFetch);
+        loopbackInterceptor(config, { chatRequests });
+        const response = await handleResponses(workerRequest("Use the permitted tools", undefined, stream,
+          [{ type: "function", name: "shell", parameters: { type: "object" } }], choice), config, logCtx);
+        const body = await response.text();
+        expect(chatRequests).toHaveLength(0);
+        expect(workerBodies).toHaveLength(1);
+        expect(workerBodies[0]).not.toContain('"advisor"');
+        expect(body).toContain("undeclared_tool_call");
+        expect(body).not.toContain("call_adv_1");
+        expect(body).not.toContain("Where do I start?");
+        expect(body).not.toContain(ADVISOR_ADVICE);
+        if (!stream) expect(JSON.parse(body).usage).toMatchObject({ input_tokens: 100, output_tokens: 20, total_tokens: 120 });
+      });
+    }
+  }
+
+  test.each<{ type: string; lane: string; clientAdvisor?: boolean; emptyFirst?: boolean }>([
+    { type: "web_search", lane: "ordinary" },
+    { type: "web_search", lane: "search loop" },
+    { type: "web_search_preview", lane: "search loop" },
+    { type: "web_search", lane: "Messages translation" },
+    { type: "web_search", lane: "ordinary", clientAdvisor: true },
+    { type: "web_search", lane: "search loop", clientAdvisor: true },
+    { type: "web_search", lane: "ordinary", clientAdvisor: true, emptyFirst: true },
+  ])("a forced hosted choice cannot authorize Advisor with %j", async ({ type, lane, clientAdvisor, emptyFirst }) => {
+    releaseSpendHome = acquireOwnedSpendHome();
+    const workerBodies: string[] = [], chatRequests: string[] = [];
+    const config = advisorConfig(
+      { enabled: true, model: "expert/gpt-6-astra", contextSharingConsent: "v1", policy: "manual" },
+      (async (_url, init) => {
+        workerBodies.push(String(init?.body));
+        if (emptyFirst && workerBodies.length === 1) return sse([
+          { type: "message_start", message: { id: "msg_empty", model: "claude-fixture", usage: { input_tokens: 10 } } },
+          { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 0 } },
+          { type: "message_stop" },
+        ]);
+        return anthropicAdvisorCall();
+      }) as typeof fetch,
+    );
+    // The generic Chat compatibility gate refuses hosted choices before dispatch.
+    config.providers.worker!.adapter = "anthropic";
+    config.providers.worker!.models = ["claude-fixture"];
+    config.claudeCode = { nativePassthrough: false };
+    config.emptyCompletionRetry = emptyFirst;
+    config.webSearchSidecar = lane === "ordinary"
+      ? { enabled: false } : { backend: "exa", exaApiKey: "fixture-search-key" };
+    loopbackInterceptor(config, { chatRequests });
+
+    const request = new Request(lane === "Messages translation" ? "http://localhost/v1/messages" : "http://localhost/v1/responses", {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify(lane === "Messages translation"
+        ? { model: "worker/claude-fixture", max_tokens: 100, stream: true, thinking: { type: "disabled" },
+          tools: [{ type: "web_search_20250305", name: "web_search" }], tool_choice: { type: "tool", name: "web_search" },
+          messages: [{ role: "user", content: "Search for a source" }] }
+        : { model: "worker/claude-fixture", input: "Search for a source", stream: true,
+          tools: [{ type: "web_search" }, ...(clientAdvisor ? [{ type: "function", name: "advisor",
+            description: "Caller-owned Advisor", parameters: { type: "object" } }] : [])], tool_choice: { type } }),
+    });
+    const response = lane === "Messages translation"
+      ? await handleClaudeMessages(request, config, logCtx)
+      : await handleResponses(request, config, logCtx);
+    const body = await response.text();
+    expect(chatRequests).toHaveLength(0);
+    expect(workerBodies).toHaveLength(emptyFirst ? 2 : 1);
+    if (emptyFirst) expect(workerBodies[1]).toBe(workerBodies[0]);
+    if (clientAdvisor) expect(workerBodies[0]).toContain("Caller-owned Advisor");
+    else expect(workerBodies[0]).not.toContain('"advisor"');
+    if (lane !== "ordinary") expect(JSON.parse(workerBodies[0]!)).toMatchObject({
+      tools: expect.arrayContaining([expect.objectContaining({ name: "web_search" })]), tool_choice: { type: "auto" },
+    });
+    if (lane === "Messages translation") {
+      expect(body).toContain("event: error\n");
+      expect(body).not.toContain("event: message_stop\n");
+      const frames = body.split("\n").filter(line => line.startsWith("data: ")).map(line => JSON.parse(line.slice(6)));
+      expect(frames.at(-1)).toMatchObject({ type: "error", error: { type: "api_error", code: "undeclared_tool_call" } });
+    } else {
+      expect(body).toContain("undeclared_tool_call");
+      expect(body).not.toContain("response.completed");
+    }
+    expect(body).not.toContain("call_adv_1");
+    expect(body).not.toContain("Where do I start?");
+  });
+
+  test.each([true, false])("question-only invalid calls preserve consultation allowance and bound continuations (corrected=%s)", async corrected => {
+    releaseSpendHome = acquireOwnedSpendHome();
+    const workerBodies: string[] = []; const chatRequests: string[] = [];
+    const legs = (corrected ? [undefined, "", "   ", "Where do I start?"] : [undefined]).map(advisorCallFramesFor);
+    const config = advisorConfig({ enabled: true, model: "expert/gpt-6-astra", contextSharingConsent: "v1",
+      policy: "manual", contextMode: "question-only" }, workerProviderFetch(corrected ? [...legs, plainFrames("Done after correction.")] : legs, workerBodies));
+    loopbackInterceptor(config, { chatRequests });
+    const response = await handleResponses(workerRequest("Task", "invalid-question-retry"), config, logCtx);
+    const frames = await collectSse(response.body!);
+    expect(workerBodies).toHaveLength(5);
+    expect(chatRequests).toHaveLength(corrected ? 1 : 0);
+    if (corrected) {
+      expect(chatRequests[0]).toContain("Where do I start?");
+      expect(workerBodies[4]).toContain(ADVISOR_ADVICE);
+      expect(JSON.stringify(frames)).toContain("Done after correction.");
+    } else {
+      expect(JSON.stringify(frames)).toContain("advisor_continuation_limit");
+    }
+  });
+
+  test.each([
+    ["short", "Where do I start?", "Where do I start?"],
+    ["at limit", "q".repeat(2_000), "q".repeat(2_000)],
+    ["overlong", `  ${"q".repeat(2_000)}  OMITTED_QUESTION_TAIL  `, `${"q".repeat(2_000)}… [truncated]`],
+    ["astral under limit", "😀".repeat(1_500), "😀".repeat(1_500)],
+    ["astral at limit", `${"q".repeat(1_999)}😀`, `${"q".repeat(1_999)}😀`],
+    ["astral over limit", `${"q".repeat(1_999)}😀OMITTED_QUESTION_TAIL`, `${"q".repeat(1_999)}😀… [truncated]`],
+  ])("question-only sends the bounded %s question and returns advice without worker context", async (_label, question, expected) => {
+    releaseSpendHome = acquireOwnedSpendHome();
+    const workerBodies: string[] = []; const chatRequests: string[] = []; const expertBodies: string[] = [];
+    const config = advisorConfig({ enabled: true, model: "expert/gpt-6-astra", contextSharingConsent: "v1",
+      policy: "preflight", contextMode: "question-only" }, workerProviderFetch([advisorCallFramesFor(question!), plainFrames("Done with advice.")], workerBodies));
+    config.providers.expert!.fetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+      expertBodies.push(String(init?.body));
+      return chatCompletion(ADVISOR_ADVICE);
+    }) as typeof fetch;
+    loopbackInterceptor(config, { chatRequests });
+    const history = [
+      { role: "user", content: "PRIVATE_TASK_SENTINEL" },
+      { type: "function_call", call_id: "read_1", name: "read_file", arguments: '{"path":"PRIVATE_FILE_SENTINEL"}' },
+      { type: "function_call_output", call_id: "read_1", output: "PRIVATE_RESULT_SENTINEL" },
+    ];
+    const response = await handleResponses(workerRequest(history, "question-only-wiring"), config, logCtx);
+    expect(response.status).toBe(200);
+    const frames = await collectSse(response.body!);
+    expect(chatRequests).toHaveLength(1); // No automatic preflight despite orientation evidence.
+    expect(expertBodies).toHaveLength(1);
+    const expertMessages = JSON.parse(expertBodies[0]!).messages as { role: string; content: string }[];
+    expect(expertMessages.filter(message => message.role === "user").map(message => message.content)).toEqual([expected]);
+    expect(expertBodies[0]).not.toContain("OMITTED_QUESTION_TAIL");
+    for (const marker of ["PRIVATE_TASK_SENTINEL", "PRIVATE_FILE_SENTINEL", "PRIVATE_RESULT_SENTINEL"]) {
+      expect(workerBodies[0]).toContain(marker);
+      expect(expertBodies[0]).not.toContain(marker);
+    }
+    expect(workerBodies[0]).toContain('"required":["question"]');
+    expect(workerBodies[1]).toContain(ADVISOR_ADVICE);
+    expect(JSON.stringify(frames)).toContain("Done with advice.");
+  });
+
+  test.each([true, false])("empty-completion retry preserves a forbidden Advisor refusal and worker usage (stream=%s)", async stream => {
+    releaseSpendHome = acquireOwnedSpendHome();
+    const chatRequests: string[] = [];
+    let sends = 0;
+    const workerFetch = (async () => {
+      if (++sends === 1) {
+        return stream ? sse([...plainFrames(""), { choices: [], usage: { prompt_tokens: 21, completion_tokens: 7, total_tokens: 28 } }])
+          : chatCompletion("");
+      }
+      if (stream) return sse(advisorCallFrames.slice(1));
+      return Response.json({ choices: [{ message: { role: "assistant", content: null,
+        tool_calls: [{ id: "call_adv_1", type: "function", function: { name: "advisor", arguments: '{"question":"Where do I start?"}' } }] },
+        finish_reason: "tool_calls" }], usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 } });
+    }) as typeof fetch;
+    const config = advisorConfig({ enabled: true, model: "expert/gpt-6-astra", contextSharingConsent: "v1", policy: "manual" }, workerFetch);
+    config.emptyCompletionRetry = true;
+    loopbackInterceptor(config, { chatRequests });
+    const response = await handleResponses(workerRequest("Do not use tools", undefined, stream,
+      [{ type: "function", name: "shell", parameters: { type: "object" } }], "none"), config, logCtx);
+    const body = await response.text();
+    const terminal = stream ? body.split("\n").filter(line => line.startsWith("data: {")).map(line => JSON.parse(line.slice(6)))
+      .find(frame => frame.type === "response.failed")?.response : JSON.parse(body);
+    expect(sends).toBe(2);
+    expect(chatRequests).toHaveLength(0);
+    expect(body).not.toContain("call_adv_1");
+    expect(body).not.toContain("Where do I start?");
+    expect(terminal).toMatchObject({ status: "failed", error: { code: "undeclared_tool_call" }, usage: stream
+      ? { input_tokens: 21, output_tokens: 7, total_tokens: 28 }
+      : { input_tokens: 121, output_tokens: 27, total_tokens: 148 } });
+  });
+
   test.each([true, false])("delivery and empty-completion retry pass the same request budget (stream=%s)", async stream => {
     releaseSpendHome = acquireOwnedSpendHome();
     let sends = 0;
@@ -337,6 +676,269 @@ describe("advisor responses wiring (end-to-end)", () => {
     expect(serialized).toContain("Following the advice");
   });
 
+  test.each([true, false])("manual advisor works while the web-search sidecar owns the turn (stream=%s)", async stream => {
+    releaseSpendHome = acquireOwnedSpendHome();
+    const workerBodies: string[] = [];
+    const chatRequests: string[] = [];
+    const workerLog: RequestLogContext = { model: "", provider: "" };
+    const config = advisorConfig(
+      { enabled: true, model: "expert/gpt-6-astra", contextSharingConsent: "v1", policy: "manual" },
+      workerProviderFetch([
+        [...advisorCallFrames, { choices: [], usage: { prompt_tokens: 20, completion_tokens: 2, total_tokens: 22 } }],
+        [...plainFrames("Advice accepted during a search-enabled turn."),
+          { choices: [], usage: { prompt_tokens: 30, completion_tokens: 3, total_tokens: 33 } }],
+      ], workerBodies),
+    );
+    config.webSearchSidecar = { backend: "exa", exaApiKey: "fixture-search-key" };
+    loopbackInterceptor(config, { chatRequests });
+    stubExaSearch();
+
+    const response = await handleResponses(workerRequest("Use a second opinion with search available", undefined, stream, [{ type: "web_search" }]), config, workerLog);
+    const body = await response.text();
+    expect(response.status).toBe(200);
+    expect(chatRequests).toHaveLength(1);
+    expect(workerBodies).toHaveLength(2);
+    expect(workerBodies[0]).toContain('"advisor"');
+    expect(workerBodies[0]).toContain('"web_search"');
+    expect(workerBodies[1]).toContain(ADVISOR_ADVICE);
+    expect(workerLog.usage).toMatchObject({ inputTokens: 50, outputTokens: 5, totalTokens: 55 });
+    expect(workerLog.activeAttempt?.sendCount).toBe(2);
+    expect(body).toContain("Advice accepted during a search-enabled turn");
+    expect(body).not.toContain("call_adv_1");
+  });
+
+  test.each([
+    { type: "allowed_tools", mode: "required", tools: [{ type: "web_search" }] },
+    { type: "allowed_tools", mode: "auto", tools: [{ type: "web_search", name: "advisor" }, { type: "web_search" }] },
+  ])("web-search tool choice cannot be widened to Advisor: %j", async choice => {
+    releaseSpendHome = acquireOwnedSpendHome();
+    const workerBodies: string[] = [];
+    const chatRequests: string[] = [];
+    const config = advisorConfig(
+      { enabled: true, model: "expert/gpt-6-astra", contextSharingConsent: "v1", policy: "manual" },
+      workerProviderFetch([advisorCallFrames], workerBodies),
+    );
+    config.webSearchSidecar = { backend: "exa", exaApiKey: "fixture-search-key" };
+    loopbackInterceptor(config, { chatRequests });
+
+    const response = await handleResponses(workerRequest(
+      "Search without consulting the expert", undefined, true, [{ type: "web_search" }],
+      choice,
+    ), config, logCtx);
+    const body = await response.text();
+
+    expect(workerBodies).toHaveLength(1);
+    const dispatched = JSON.parse(workerBodies[0]!) as { tools?: { function?: { name?: string } }[] };
+    expect(dispatched.tools?.map(tool => tool.function?.name)).toEqual(["web_search"]);
+    expect(chatRequests).toHaveLength(0);
+    expect(body).toContain("undeclared_tool_call");
+    expect(body).not.toContain("call_adv_1");
+    expect(body).not.toContain("response.completed");
+  });
+
+  test("an explicitly selected custom advisor keeps its client-owned schema and result", async () => {
+    releaseSpendHome = acquireOwnedSpendHome();
+    const workerBodies: string[] = [], chatRequests: string[] = [];
+    const config = advisorConfig({ enabled: true, model: "expert/gpt-6-astra", contextSharingConsent: "v1", policy: "manual" },
+      workerProviderFetch([advisorCallFramesWith({ input: "client payload" }), plainFrames("continued")], workerBodies));
+    loopbackInterceptor(config, { chatRequests });
+    const response = await handleResponses(workerRequest("Use the custom tool", undefined, true,
+      [{ type: "custom", name: "advisor", description: "Client-owned custom tool" }],
+      { type: "custom", name: "advisor" }), config, logCtx);
+    const body = await response.text();
+    expect(chatRequests).toHaveLength(0);
+    expect(workerBodies).toHaveLength(1);
+    expect(workerBodies[0]).toContain("Client-owned custom tool");
+    expect(body).toContain("custom_tool_call");
+    expect(body).toContain("client payload");
+  });
+
+  test.each([
+    ["auto", "auto", true],
+    ["required", "required", true],
+    ["search-only allowlist", { type: "allowed_tools", mode: "required", tools: [{ type: "web_search" }] }, false],
+    ["hosted alias in allowlist", { type: "allowed_tools", mode: "auto", tools: [
+      { type: "web_search" }, { type: "web_search", name: "advisor" },
+    ] }, false],
+  ] as const)("client advisor passthrough respects %s", async (_label, choice, allowed) => {
+    releaseSpendHome = acquireOwnedSpendHome();
+    const workerBodies: string[] = [];
+    const config = advisorConfig(undefined, workerProviderFetch([advisorCallFrames], workerBodies));
+    config.webSearchSidecar = { backend: "exa", exaApiKey: "fixture-search-key" };
+    const response = await handleResponses(workerRequest("Use available tools", undefined, true, [
+      { type: "web_search" }, { type: "function", name: "advisor", parameters: { type: "object" } },
+    ], choice), config, logCtx);
+    const body = await response.text();
+    expect(workerBodies).toHaveLength(1);
+    if (allowed) {
+      expect(body).toContain("call_adv_1");
+      expect(body).not.toContain("undeclared_tool_call");
+    } else {
+      expect(body).toContain("undeclared_tool_call");
+      expect(body).not.toContain("call_adv_1");
+      expect(body).not.toContain("response.completed");
+    }
+  });
+
+  test.each(["complete", "incomplete", "unterminated"])("scanner refuses an unauthorized advisor atomically: %s", shape => {
+    const usage = { inputTokens: 11, outputTokens: 3 };
+    const events: AdapterEvent[] = [
+      { type: "tool_call_start", id: "private-advisor-id", name: "advisor" },
+      { type: "tool_call_delta", arguments: '{"question":"private-question"}' },
+      ...(shape === "unterminated" ? [] : [{ type: "tool_call_end" as const, ...(shape === "incomplete" ? { incomplete: true } : {}) }]),
+      { type: "done", stopReason: "tool_calls", usage },
+    ];
+    const split = scanEventsForWebSearch(events);
+    expect(split.calls).toEqual([]);
+    expect(split.hasRealToolCall).toBe(false);
+    expect(split.hasMalformedToolCall).toBe(false);
+    expect(split.passthrough).toHaveLength(1);
+    expect(split.passthrough[0]).toMatchObject({ type: "error", code: "undeclared_tool_call", usage });
+    expect(JSON.stringify(split.passthrough)).not.toContain("private-advisor-id");
+    expect(JSON.stringify(split.passthrough)).not.toContain("private-question");
+  });
+
+  test("web_search and advisor calls are fulfilled in worker order without leaking advisor", async () => {
+    releaseSpendHome = acquireOwnedSpendHome();
+    const workerBodies: string[] = [];
+    const chatRequests: string[] = [];
+    const mixedFrames = [
+      { choices: [{ delta: { tool_calls: [
+        { index: 0, id: "call_adv_mixed", type: "function", function: { name: "advisor", arguments: JSON.stringify({ question: "Check the plan" }) } },
+        { index: 1, id: "call_search_mixed", type: "function", function: { name: "web_search", arguments: JSON.stringify({ query: "fixture query" }) } },
+      ] }, finish_reason: null }] },
+      { choices: [{ delta: {}, finish_reason: "tool_calls" }] },
+    ];
+    const config = advisorConfig(
+      { enabled: true, model: "expert/gpt-6-astra", contextSharingConsent: "v1", policy: "manual" },
+      workerProviderFetch([mixedFrames, plainFrames("Combined search and advice answer")], workerBodies),
+    );
+    config.webSearchSidecar = { backend: "exa", exaApiKey: "fixture-search-key" };
+    loopbackInterceptor(config, { chatRequests });
+    stubExaSearch();
+
+    const response = await handleResponses(workerRequest("Use both internal tools", undefined, true, [{ type: "web_search" }]), config, logCtx);
+    const body = await response.text();
+    expect(response.status).toBe(200);
+    expect(chatRequests).toHaveLength(1);
+    expect(workerBodies).toHaveLength(2);
+    const continuation = JSON.parse(workerBodies[1]!) as {
+      messages: { role: string; tool_calls?: { id: string }[]; tool_call_id?: string; content?: unknown }[];
+    };
+    const sequence = continuation.messages.flatMap(message => message.role === "assistant" && message.tool_calls
+      ? message.tool_calls.map(call => `call:${call.id}`)
+      : message.role === "tool" ? [`result:${message.tool_call_id}`] : []);
+    expect(sequence).toEqual([
+      "call:call_adv_mixed", "result:call_adv_mixed",
+      "call:call_search_mixed", "result:call_search_mixed",
+    ]);
+    expect(workerBodies[1]).toContain(ADVISOR_ADVICE);
+    expect(workerBodies[1]).toContain("search evidence");
+    expect(body).toContain("Combined search and advice answer");
+    expect(body).not.toContain("call_adv_mixed");
+  });
+
+  test("a real client tool wins over advisor in a web-search turn", async () => {
+    releaseSpendHome = acquireOwnedSpendHome();
+    const workerBodies: string[] = [];
+    const chatRequests: string[] = [];
+    const mixedFrames = [
+      { choices: [{ delta: { tool_calls: [
+        { index: 0, id: "call_adv_mixed", type: "function", function: { name: "advisor", arguments: "{}" } },
+        { index: 1, id: "call_write", type: "function", function: { name: "Write", arguments: "{}" } },
+      ] }, finish_reason: null }] },
+      { choices: [{ delta: {}, finish_reason: "tool_calls" }] },
+    ];
+    const config = advisorConfig(
+      { enabled: true, model: "expert/gpt-6-astra", contextSharingConsent: "v1", policy: "manual" },
+      workerProviderFetch([mixedFrames], workerBodies),
+    );
+    config.webSearchSidecar = { backend: "exa", exaApiKey: "fixture-search-key" };
+    loopbackInterceptor(config, { chatRequests });
+
+    const response = await handleResponses(workerRequest("Use the client tool", undefined, true, [{ type: "web_search" }]), config, logCtx);
+    const body = await response.text();
+    expect(response.status).toBe(200);
+    expect(chatRequests).toHaveLength(0);
+    expect(workerBodies).toHaveLength(1);
+    expect(body).toContain("call_write");
+    expect(body).not.toContain("call_adv_mixed");
+  });
+
+  test.each([false, true])("advisor remains bounded while web-search owns repeated continuations (allowlist=%s)", async allowlist => {
+    releaseSpendHome = acquireOwnedSpendHome();
+    const workerBodies: string[] = [];
+    const chatRequests: string[] = [];
+    const config = advisorConfig(
+      { enabled: true, model: "expert/gpt-6-astra", contextSharingConsent: "v1", policy: "manual" },
+      workerProviderFetch([advisorCallFrames], workerBodies),
+    );
+    config.webSearchSidecar = { backend: "exa", exaApiKey: "fixture-search-key" };
+    loopbackInterceptor(config, { chatRequests });
+
+    // Fund all five worker turns so this fixture reaches the Advisor continuation limit.
+    const sendBudget = createRequestExecutionBudget({
+      maxTotalModelSends: 5, baseSendAllowance: 5, finalRecoveryAllowance: 0,
+      maxAlternateTargetSends: 0, maxTargetTransitions: 0,
+    });
+    const response = await handleResponses(workerRequest(
+      "Repeat advisor with search enabled", undefined, true, [{ type: "web_search" }],
+      allowlist ? { type: "allowed_tools", mode: "required", tools: [
+        { type: "function", name: "advisor" }, { type: "web_search" },
+      ] } : undefined,
+    ), config, logCtx, { sendBudget });
+    const body = await response.text();
+    const dispatched = JSON.parse(workerBodies[0]!) as { tools?: { function?: { name?: string } }[] };
+    expect(dispatched.tools?.map(tool => tool.function?.name)).toContain("web_search");
+    expect(dispatched.tools?.map(tool => tool.function?.name)).toContain("advisor");
+    expect(body).toContain("advisor_continuation_limit");
+    expect(workerBodies).toHaveLength(5);
+    expect(sendBudget.used).toBe(5);
+    // The repeated fixture question is deduplicated by the real Advisor runtime.
+    expect(chatRequests).toHaveLength(1);
+  });
+
+  test("scanner drops incomplete and unterminated advisor calls", () => {
+    const incomplete = scanEventsForWebSearch([
+      { type: "tool_call_start", id: "adv-incomplete", name: "advisor" },
+      { type: "tool_call_delta", arguments: '{"question":' },
+      { type: "tool_call_end", incomplete: true },
+      { type: "done", stopReason: "max_tokens" },
+    ] as AdapterEvent[], () => "synthetic");
+    expect(incomplete.calls).toHaveLength(0);
+    expect(incomplete.hasMalformedToolCall).toBe(true);
+    expect(JSON.stringify(incomplete.passthrough)).not.toContain("advisor");
+
+    const unterminated = scanEventsForWebSearch([
+      { type: "tool_call_start", id: "adv-unterminated", name: "advisor" },
+      { type: "tool_call_delta", arguments: '{"question":' },
+      { type: "done", stopReason: "max_tokens" },
+    ] as AdapterEvent[], () => "synthetic");
+    expect(unterminated.calls).toHaveLength(0);
+    expect(unterminated.hasMalformedToolCall).toBe(true);
+    expect(JSON.stringify(unterminated.passthrough)).not.toContain("advisor");
+  });
+
+  test("a consult-less registered plan does not declare advisor in a web-search turn", async () => {
+    releaseSpendHome = acquireOwnedSpendHome();
+    const workerBodies: string[] = [];
+    const config = advisorConfig(undefined, workerProviderFetch([plainFrames("Preflight-only fixture")], workerBodies));
+    config.webSearchSidecar = { backend: "exa", exaApiKey: "fixture-search-key" };
+    setAdvisorPlanFactory(config, async () => ({
+      tool: { name: "advisor", description: "fixture", parameters: {}, advisor: true },
+      preflightInject: async () => false,
+      attachGuard: () => {},
+    }));
+    try {
+      const response = await handleResponses(workerRequest("No manual plan", undefined, true, [{ type: "web_search" }]), config, logCtx);
+      expect(response.status).toBe(200);
+      expect(workerBodies).toHaveLength(1);
+      const dispatched = JSON.parse(workerBodies[0]!) as { tools?: { function?: { name?: string } }[] };
+      expect(dispatched.tools?.some(tool => tool.function?.name === "advisor") ?? false).toBe(false);
+      expect(dispatched.tools?.some(tool => tool.function?.name === "web_search") ?? false).toBe(true);
+    } finally { setAdvisorPlanFactory(config, null); }
+  });
+
   test("preflight: worker NEVER calls the advisor — OpenCodex consults the expert anyway, exactly once", async () => {
     releaseSpendHome = acquireOwnedSpendHome();
     const workerBodies: string[] = [];
@@ -514,5 +1116,60 @@ describe("advisor responses wiring (end-to-end)", () => {
       expect(headers["x-opencodex-advisor-internal"]).toBeUndefined();
       for (const value of Object.values(headers)) expect(value).not.toContain(capability);
     }
+  });
+
+  test("external MCP tool present does not suppress synthetic advisor when tool_choice selects advisor, and tool_choice none suppresses worker notice", async () => {
+    releaseSpendHome = acquireOwnedSpendHome();
+    const externalMcpTool = {
+      type: "function",
+      name: "mcp__opencodex-advisor__consult_advisor",
+      description: "External MCP advisor",
+      parameters: { type: "object", properties: { question: { type: "string" } } },
+    };
+
+    // 1. tool_choice selects synthetic `advisor`: synthetic tool + `advisor` notice MUST attach.
+    const selectedBodies: string[] = [];
+    const selectedChats: string[] = [];
+    const selectedFetch = workerProviderFetch([
+      advisorCallFrames,
+      plainFrames("Solved via selected synthetic advisor."),
+    ], selectedBodies);
+    const selectedCfg = advisorConfig(
+      { enabled: true, model: "expert/gpt-6-astra", contextSharingConsent: "v1", policy: "manual" },
+      selectedFetch,
+    );
+    loopbackInterceptor(selectedCfg, { chatRequests: selectedChats });
+
+    const selectedRes = await handleResponses(
+      workerRequest("Choose a locking strategy", undefined, true, [externalMcpTool], { type: "function", name: "advisor" }),
+      selectedCfg,
+      logCtx,
+    );
+    expect(selectedRes.status).toBe(200);
+    const selectedText = await collectSse(selectedRes.body!);
+    expect(selectedChats).toHaveLength(1);
+    expect(selectedBodies.length).toBeGreaterThanOrEqual(2);
+    const firstReq = JSON.parse(selectedBodies[0]!) as { tools?: Array<{ function: { name: string } }>; messages: Array<{ role: string; content: unknown }> };
+    expect(firstReq.tools?.some(t => t.function.name === "advisor")).toBe(true);
+    expect(JSON.stringify(firstReq.messages)).toContain("You have a `advisor` tool backed by a stronger model.");
+    expect(JSON.stringify(selectedText)).toContain("Solved via selected synthetic advisor.");
+
+    // 2. tool_choice: "none" with external MCP tool present: NO worker notice or synthetic advisor tool.
+    const noneBodies: string[] = [];
+    const noneFetch = workerProviderFetch([plainFrames("Direct plain answer.")], noneBodies);
+    const noneCfg = advisorConfig(
+      { enabled: true, model: "expert/gpt-6-astra", contextSharingConsent: "v1", policy: "manual" },
+      noneFetch,
+    );
+    const noneRes = await handleResponses(
+      workerRequest("Say hello", undefined, true, [externalMcpTool], "none"),
+      noneCfg,
+      logCtx,
+    );
+    expect(noneRes.status).toBe(200);
+    await collectSse(noneRes.body!);
+    const noneReq = JSON.parse(noneBodies[0]!) as { tools?: Array<{ function: { name: string } }>; messages: Array<{ role: string; content: unknown }> };
+    expect(noneReq.tools ?? []).toHaveLength(0);
+    expect(JSON.stringify(noneReq.messages)).not.toContain("## Advisor");
   });
 });

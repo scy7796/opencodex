@@ -1,17 +1,21 @@
+import { inheritAccountAutoPauseResponse } from "../lib/account-auto-pause-response";
 import type { AdapterFetchContext, AdapterRequest } from "./base";
 import { createAdapterPhysicalSend } from "./physical-send";
 import type { SendClass } from "../lib/request-execution-budget";
 import type { AttemptRecoveryKind } from "../usage/log";
 import { debugProviderDiagnosticLazy } from "../lib/debug";
-import { isQuotaExhaustedBody, retryableGoogleStatus, safeGoogleHttpErrorMessage } from "./google-errors";
+import { extractGoogleRetryAfterSeconds, hasGoogle429BodyRetryEvidence, isQuotaExhaustedBody, retryableGoogleStatus, safeGoogleHttpErrorMessage } from "./google-errors";
 import { repairGoogleInvalidRequestBodyWithReport } from "./google-wire-compiler";
 import type { GoogleToolSchemaPolicy, GoogleToolSchemaProfile } from "./google-tool-schema";
 import { normalizeUpstreamHttpErrorResponse, readDisplaySafeErrorPayloadText } from "./upstream-http-error";
 import { readBoundedResponseBody } from "../lib/bounded-body";
+import { parseHttpDate } from "../lib/http-date";
+import { markAntigravityModelNotFound } from "./antigravity-refusal";
 import {
   abortError,
   cancelResponseBodyBestEffort,
   fetchWithAttemptDeadline,
+  RETRY_AFTER_CEILING_MS,
   retryBackoffDelayMs,
   sleepWithAbort,
   SendBudgetExhaustedError,
@@ -22,6 +26,16 @@ import {
 const GOOGLE_RETRY_BASE_MS = 250;
 const GOOGLE_RETRY_MAX_MS = 2_000;
 
+// Google retries use RFC 9110 delta-seconds or HTTP-date from Fetch-normalized headers.
+function googleRetryAfterDelayMs(headers: Headers): number | undefined {
+  const raw = headers.get("retry-after");
+  if (!raw) return undefined;
+  if (!/\D/.test(raw)) return Math.min(Number(raw) * 1000, Number.MAX_SAFE_INTEGER);
+  const now = Date.now();
+  const dateMs = parseHttpDate(raw, now);
+  return dateMs === undefined ? undefined : Math.max(0, dateMs - now);
+}
+
 export interface GoogleRetryOptions {
   /** Repair-and-replay structurally invalid 400 bodies (Vertex/Antigravity behavior). */
   repairInvalid400?: boolean;
@@ -29,19 +43,27 @@ export interface GoogleRetryOptions {
   toolSchemaPolicy?: GoogleToolSchemaPolicy;
 }
 
-async function normalizeFinalGoogleError(label: string, res: Response, signal?: AbortSignal): Promise<Response> {
-  if (label === "Antigravity" && res.status === 403) {
-    const body = await readBoundedResponseBody(res, {
-      maxBytes: 4096, totalTimeoutMs: 2000, firstByteTimeoutMs: 2000,
-      inactivityTimeoutMs: 2000, signal,
-    });
+async function normalizeFinalGoogleError(label: string, res: Response, request: AdapterRequest, signal?: AbortSignal): Promise<Response> {
+  if (label === "Antigravity" && (res.status === 403 || res.status === 404)) {
+    let payloadText = "";
+    try {
+      const body = await readBoundedResponseBody(res, {
+        maxBytes: 4096, totalTimeoutMs: 2000, firstByteTimeoutMs: 2000,
+        inactivityTimeoutMs: 2000, signal,
+      });
+      if (body.displaySafe && !body.truncated && !body.timedOut && !body.oversized) payloadText = body.text;
+    } catch (error) {
+      if (signal?.aborted) throw error;
+    }
     const headers = new Headers(res.headers);
     headers.delete("content-encoding");
     headers.delete("content-length");
-    return new Response(safeGoogleHttpErrorMessage(label, res.status,
-      body.displaySafe && !body.truncated ? body.text : ""), {
+    const normalized = inheritAccountAutoPauseResponse(res, new Response(safeGoogleHttpErrorMessage(label, res.status,
+      payloadText), {
       status: res.status, statusText: res.statusText, headers,
-    });
+    }));
+    if (!signal?.aborted) markAntigravityModelNotFound(normalized, request.body, payloadText);
+    return normalized;
   }
   return normalizeUpstreamHttpErrorResponse(res, {
     signal,
@@ -74,14 +96,21 @@ export async function fetchGoogleWithRetry(
   let retryDelayMs = 0;
   let sendClass: SendClass = "transient";
   let recovery: AttemptRecoveryKind | undefined;
+  try {
   for (let attempt = 0; attempt < TRANSIENT_RETRY_MAX_ATTEMPTS; attempt++) {
     if (ctx.abortSignal?.aborted) throw abortError(ctx.abortSignal);
+    // A credential rebuild mutates the original request while a repaired replay owns its body.
+    // Refresh its destination and headers without discarding the already-repaired payload.
+    if (activeRequest !== request) activeRequest = { ...activeRequest, url: request.url, method: request.method, headers: request.headers };
     try {
-      const res = await send({ url: activeRequest.url, sendClass, recovery,
-        beforeDispatch: async () => {
-          if (retryDelayMs > 0) await sleepWithAbort(retryDelayMs, ctx.abortSignal);
-          if (pendingResponse) cancelResponseBodyBestEffort(pendingResponse);
+      let res = await send({ url: activeRequest.url, sendClass, recovery,
+        beforePacing: async () => {
+          // Admission already reserved the retry budget. Drop our old response lease
+          // before waiting for capacity; never hold the next slot during backoff.
+          const previous = pendingResponse;
           pendingResponse = undefined;
+          if (previous) cancelResponseBodyBestEffort(previous);
+          if (retryDelayMs > 0) await sleepWithAbort(retryDelayMs, ctx.abortSignal);
         },
         dispatch: executor => fetchWithAttemptDeadline(activeRequest.url, {
           method: activeRequest.method, headers: activeRequest.headers, body: activeRequest.body,
@@ -108,7 +137,7 @@ export async function fetchGoogleWithRetry(
               changedSendAllowed,
             }));
             if (!changedSendAllowed) {
-              return ctx.returnRawErrors ? res : normalizeFinalGoogleError(label, res, ctx.abortSignal);
+              return ctx.returnRawErrors ? res : normalizeFinalGoogleError(label, res, activeRequest, ctx.abortSignal);
             }
           }
           compatibilityReplayUsed = true;
@@ -119,28 +148,50 @@ export async function fetchGoogleWithRetry(
           continue;
         }
       }
-      if (!retryableGoogleStatus(res.status) || attempt === TRANSIENT_RETRY_MAX_ATTEMPTS - 1) {
-        return ctx.returnRawErrors ? res : normalizeFinalGoogleError(label, res, ctx.abortSignal);
-      }
-      // A 429 may be a transient rate limit (retry) or hard quota exhaustion (do NOT retry —
-      // it won't recover for hours and burns retries). Peek the body to tell them apart.
+      if (!retryableGoogleStatus(res.status)) return finalGoogleAnswer(label, res, activeRequest, ctx);
+      const lastAttempt = attempt === TRANSIENT_RETRY_MAX_ATTEMPTS - 1;
+      let retryAfterMs = googleRetryAfterDelayMs(res.headers);
       if (res.status === 429) {
-        const peekTarget = res.clone();
-        const peek = await readDisplaySafeErrorPayloadText(peekTarget, ctx.abortSignal);
-        if (isQuotaExhaustedBody(peek)) {
-          return ctx.returnRawErrors ? res : normalizeUpstreamHttpErrorResponse(res, {
+        // On the final attempt, read the body for retry advice only if the header cannot supply it.
+        const peek = !lastAttempt || retryAfterMs === undefined
+          ? await readDisplaySafeErrorPayloadText(res.clone(), ctx.abortSignal)
+          : "";
+        if (retryAfterMs === undefined) {
+          const seconds = extractGoogleRetryAfterSeconds(peek);
+          if (seconds !== undefined) retryAfterMs = Number(seconds) * 1000;
+          res = replaceGoogleRetryAfter(res, seconds);
+        }
+        if (!lastAttempt && isQuotaExhaustedBody(peek, label)) {
+          if (ctx.returnRawErrors) return res;
+          return normalizeUpstreamHttpErrorResponse(res, {
             signal: ctx.abortSignal,
             formatMessage: payloadText => safeGoogleHttpErrorMessage(label, res.status, payloadText || peek),
           });
         }
+        // #8897: replaying the same bytes requires evidence that the next send could succeed.
+        if (!lastAttempt && retryAfterMs === undefined && !hasGoogle429BodyRetryEvidence(peek)) {
+          return finalGoogleAnswer(label, res, activeRequest, ctx);
+        }
+      } else if (retryAfterMs === undefined) {
+        res = replaceGoogleRetryAfter(res);
+      }
+      if (lastAttempt) return finalGoogleAnswer(label, res, activeRequest, ctx);
+      // Retry-After names the earliest send Google will serve (#7802). The local maximum bounds
+      // only our own backoff; it must not shorten the provider's instruction into a send it
+      // already said it would refuse. An instruction past the shared wait deadline ends with
+      // this upstream answer, Retry-After intact, exactly as fetchWithTransientRetry does.
+      const delayMs = retryBackoffDelayMs(attempt, {
+        baseDelayMs: GOOGLE_RETRY_BASE_MS,
+        maxDelayMs: GOOGLE_RETRY_MAX_MS,
+        retryAfterMs,
+        retryAfterIsLowerBound: true,
+      });
+      if (delayMs > RETRY_AFTER_CEILING_MS) {
+        return finalGoogleAnswer(label, res, activeRequest, ctx);
       }
       pendingResponse = res;
       recovery = res.status === 429 ? "rate-limit-429" : "transient-5xx";
-      retryDelayMs = retryBackoffDelayMs(attempt, {
-        baseDelayMs: GOOGLE_RETRY_BASE_MS,
-        maxDelayMs: GOOGLE_RETRY_MAX_MS,
-        headers: res.headers,
-      });
+      retryDelayMs = delayMs;
     } catch (err) {
       if (ctx.abortSignal?.aborted) throw err;
       if (err instanceof SendBudgetExhaustedError) {
@@ -150,7 +201,9 @@ export async function fetchGoogleWithRetry(
           // upstream answer — but it used to leave the log indistinguishable from a request
           // where no retry was ever eligible (#5044).
           ctx.onRecoveryWithheld?.({ reason: "retry-send-budget" });
-          return ctx.returnRawErrors ? pendingResponse : normalizeFinalGoogleError(label, pendingResponse, ctx.abortSignal);
+          const retained = pendingResponse;
+          pendingResponse = undefined; // Transfer ownership to the caller/normalizer.
+          return finalGoogleAnswer(label, retained, activeRequest, ctx);
         }
         throw err;
       }
@@ -165,6 +218,23 @@ export async function fetchGoogleWithRetry(
     }
   }
   throw lastError ?? new Error(`${label} fetch failed`);
+  } finally {
+    // A cancellation before the next retry's preparation must not strand its lease.
+    if (pendingResponse) cancelResponseBodyBestEffort(pendingResponse);
+  }
+}
+
+function finalGoogleAnswer(label: string, res: Response, request: AdapterRequest, ctx: AdapterFetchContext): Response | Promise<Response> {
+  return ctx.returnRawErrors ? res : normalizeFinalGoogleError(label, res, request, ctx.abortSignal);
+}
+
+/** Replace an invalid header with body advice, or remove it when no delay survives. */
+function replaceGoogleRetryAfter(res: Response, seconds?: string): Response {
+  if (seconds === undefined && !res.headers.has("retry-after")) return res;
+  const headers = new Headers(res.headers);
+  if (seconds === undefined) headers.delete("retry-after");
+  else headers.set("retry-after", seconds);
+  return inheritAccountAutoPauseResponse(res, new Response(res.body, { status: res.status, statusText: res.statusText, headers }));
 }
 
 /**
@@ -187,6 +257,9 @@ export function fetchDirectGeminiWithRetry(
     repairInvalid400: false,
   });
 }
+
+/** Transient ladder plus one compatibility repair. */
+export const GOOGLE_HOSTED_ITERATION_SEND_LIMIT = TRANSIENT_RETRY_MAX_ATTEMPTS + 1;
 
 /** Vertex AI retry wrapper. */
 export function fetchVertexWithRetry(

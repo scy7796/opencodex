@@ -2,35 +2,36 @@
 
 Shared parsing and streaming follow the [request-copy](../transports/byte-accounting.md#request-copy-accounting) and [stream-buffer accounting](../transports/byte-accounting.md#stream-buffer-accounting) contracts.
 
-The client-integration subsystem writes one generated OpenCodex provider contribution into a third-party client's existing config without taking ownership of the rest of that file. Its core promise is reversibility: apply snapshots first, writes atomically, records exactly what it owns, and refuses refresh, disable, or restore when the current file cannot be classified safely. Qoder specifics live in [`clients/qoder.md`](qoder.md). Managed client targets are inspected without following a final symbolic link, and their atomic replacement addresses the named directory entry rather than resolving that link again at commit. Uninstall runs the same coordinated disable path for every strict ownership record before removing OpenCodex state, including the legacy Aside owner and every child profile store under `integrations/aside-profiles/<profileId>/`. `src/cli/uninstall-integrations.ts` validates all stores and registered Aside paths before mutation; `src/integrations/aside-profile-context.ts` supplies the guarded child stores. An unreadable record, conflict, or failed compensation aborts config removal and retains remaining recovery state. Earlier successful disables are not rolled back; failed compensation can leave an intermediate client file. Inspect the reported client files and retained snapshots before retrying; preserved recovery state does not prove restoration completed.
+The client-integration subsystem writes one generated OpenCodex provider contribution into a third-party client's existing config without taking ownership of the rest of that file. Its core promise is reversibility: apply snapshots first, writes atomically, records exactly what it owns, and refuses refresh, disable, or restore when the current file cannot be classified safely. Qoder specifics live in [`clients/qoder.md`](qoder.md); T3 Code specifics live in [`clients/t3code.md`](t3code.md). Managed client targets are inspected without following a final symbolic link, and their atomic replacement addresses the named directory entry rather than resolving that link again at commit. Uninstall runs the same coordinated disable path for every strict ownership record before removing OpenCodex state, including the legacy Aside owner and every child profile store under `integrations/aside-profiles/<profileId>/`. `src/cli/uninstall-integrations.ts` validates all stores and registered Aside paths before mutation; `src/integrations/aside-profile-context.ts` supplies the guarded child stores. An unreadable record, conflict, or failed compensation aborts config removal and retains remaining recovery state. The same uninstall flow retires recorded [Antigravity and agy gateway connections](antigravity-gateway.md#stash-and-restore). Earlier successful disables are not rolled back; failed compensation can leave an intermediate client file. Inspect the reported client files and retained snapshots before retrying; preserved recovery state does not prove restoration completed.
 
 > Decision record: [ADR-0107](../decisions/ADR-0107-uninstall-integration-recovery.md)
 
 Shared response support has a separate [bounded ingestion contract](../transports/inventory.md#bounded-response-ingestion-and-orcarouter-login):
-raw-byte callers own their byte and deadline budgets and inherit best-effort cancellation.
-The OrcaRouter login ceiling applies to its key exchange; client configuration files retain the
+raw-byte callers own their byte and deadline budgets and inherit best-effort cancellation. The OrcaRouter login ceiling applies to its key exchange; client configuration files retain the
 parsing and ownership rules below.
 
 ## Module Responsibilities
 
 | Module | Responsibility |
 | --- | --- |
-| `src/clients/config-export.ts` | Pure per-client config builders and the exact managed fragments each client receives. It never writes files. |
+| `src/clients/config-export.ts` | [OpenCode timeout export](../transports/timeouts.md#opencode-timeout-export). Pure per-client config builders and exact managed fragments; never writes files. Opt-in alias naming for Hermes and Command Code is owned by [export-model-names](export-model-names.md). The dependency-free `src/clients/client-ids.ts` roster defines the exhaustive `ExportClientId` union and `EXPORT_CLIENT_IDS`; CLI usage and its client count derive from it. `src/clients/client-path.ts` validates absolute selectors: Windows requires a drive letter or UNC share, refusing current-drive rooted paths. Qoder/Qoder CN/WorkBuddy share its tilde-aware resolver; DSH preserves raw whitespace and Gentle Shell refuses tilde while sharing its qualification predicate, as do ZCode bootstrap roots and Command Code's Windows home. `tests/clients/client-path.test.ts` exercises Windows/POSIX semantics on every host. |
+| `src/clients/reasoning-controls.ts` | Ingress compatibility for effort-enum clients: `resolveThinkingEnabled(provider, modelId, options)` decodes toggle aliases into `thinkingEnabled` before strength policy runs, preserving an explicit thinking choice and canonical provider defaults/maps. `normalizeThinkingOptions` removes the alias when real effort is unsupported. |
 | `src/integrations/registry.ts` | Canonical config/detection paths, current-provider-store declarations, source-preserving YAML declarations, writer-lock behavior, and client IDs. |
 | `src/integrations/target.ts` | Which file one operation reads, writes and records, and whether a write there reaches the client. |
 | `src/integrations/config-io.ts` | Bounded regular-file loading and parsing; production reads reject symlinks and stop after 4 MiB, and writes past the same bound are refused so a mutation cannot strand a file it cannot read back. `src/lib/bounded-file-read.ts` starts its buffer from the opened size and grows only as needed, retaining the limit-plus-one overflow probe when a file grows concurrently and returning only bytes actually read. Values that cannot round-trip through the target serializer are rejected before mutation. |
 | `src/integrations/kilo-candidates.ts` | Inspects all Kilo global config candidates for unsafe files and a competing `provider.opencodex` block before status or any operation that adds or replaces a block. |
-| `src/integrations/state.ts` | The single `absent` / `current` / `stale` / `conflict` / `unsafe` classifier used by status and every writer operation. |
-| `src/integrations/ownership.ts` | Durable ownership records: file, generated contribution, protected contribution, exact fragment paths, and operation identity. |
+| `src/integrations/state.ts` | The single `absent` / `current` / `stale` / `conflict` / `unsafe` classifier used by status and every writer operation. `src/integrations/route-intent.ts` uses the coordinated writer for each local Home/Child client, preserving ownership and per-client failure outcomes. `src/client/route-intent-apply.ts` binds native adapters and lifecycle/runtime fences; connected sync reads the exact served model IDs, preserves native IDs, and requires the published port to agree. Aside selects userIds from a manifest snapshot verified against the enumerated profile roster and rechecked before commit. Initial provisioning choices persist locally per link until the corresponding Home client revision changes; local opt-outs remain off-only. Disconnect clears a recorded initial selection atomically and leaves an absent selection unmaterialized. Receipts withdraw old success before mutation and attach each attempted intent digest. Off intents reconcile before model discovery; an unavailable served roster leaves enabled clients stale. Combo identity comes from the authenticated exact-GET route-catalog projection of public selectors and canonical keys, separate from intent, and an expanded `--fast` or `--<effort>` selector takes its listed base's key; discovery-bearing management reads remain denied. For a local-only opt-out, the final receipt includes `catalogPending` and its publication clears the Home proof. Disconnect drains Link-owned file routes before credential removal, refuses malformed or missing ownership evidence, and retains pending evidence on conflict; only a link-bound proof that no route apply began for the current connection exempts standalone ownership records from the missing-receipt refusal. Explicit recovery snapshots an owned conflict through the existing private overwrite journal before disabling its keys; unowned blocks and unsafe paths are never adopted. |
+| `src/integrations/ownership.ts` | Durable ownership records: file, contribution fingerprints, exact paths, operation identity and [export naming policy](export-model-names.md). |
 | `src/integrations/ownership-policy.ts` | Client-scoped declarations for fields a client is documented to derive after apply. It must never contain a broad format-wide exemption. |
 | `src/integrations/writer.ts` | Apply, refresh, disable, and restore transactions, including snapshot-first ordering, compare-before-commit, and compensation. Freezing an input copies the proxy configuration and the model roster as plain data before the first await, so the plan a revalidation approves and the document that follows it read one input; an input that cannot be copied is refused rather than read twice. Aside captures the same configuration copy when its context is created, because its preference write edits the live configuration between the check and the profile writes. |
 | `src/integrations/mutation-plan.ts` | The shared observation both a preview and a mutation read, and the value-free plan an operator confirms. It owns no IO of its own, takes no lock, and must never import `writer.ts`. |
 | `src/integrations/store.ts` / `journal.ts` | One-root persistence for ownership records, operation history, snapshots, and retention maintenance. |
 
+Native route materialization resolves Codex and Desktop paths from the device process environment. Under an effective first-party mode, Desktop enabled intent is current without a write and disabled intent is a conflict naming the mode switch; Home gateway file and marker writes share picker/lifecycle/config exclusion with mode switches. Offline first-party CLI apply retains one cross-process lifecycle lease through settings, gateway removal, mode save and rollback; nested writers validate and reuse it. Connected off uses remote-store ownership. Explicit takeover of an edited, selected, settled remote-owned projection snapshots its current JSON privately before the ordinary pending transaction, retaining owner, token, path and selection checks. Approved external Codex providers retain the existing injector's URL routing contract. Aside off with no strict ownership record requires no account manifest. Owned legacy/profile records must still match a registered profile; missing registration or unreadable ownership remains an incomplete apply. The shared read-only cleanup inspection in `src/integrations/route-intent-disconnect.ts` proves no-op absence before stop requires a file-write credential; actual writers retain their lifecycle, token and ownership guards. Missing common receipts allow Link disconnect only when ownership and selected file-config absence prove no materialization occurred; Droid rows are inspected independently of the current model roster, refusing OpenCodex labels and local-listener endpoints. Local opt-outs validate and invalidate the common receipt before publication.
+
 Factory Droid's explicit integration writes only documented `customModels` rows in
 `~/.factory/settings.json` (`%USERPROFILE%\\.factory\\settings.json` on Windows). Each
-row is addressed by its `model` and `OpenCodex:` prefixed `displayName`; `baseUrl`
-remains in the protected row value. Duplicate matches refuse. Rows whose model ID
+row is addressed by its `model` and `OpenCodex:` prefixed `displayName`; `baseUrl` remains in the protected row value. Duplicate matches refuse. Rows whose model ID
 or display name cannot be represented by that selector are omitted from both the
 export document and managed fragments. A nonempty catalog that yields no rows refuses.
 Direct and management exports use the live listener policy and refuse when Droid
@@ -79,7 +80,8 @@ defaults as one owned value.
 The request preference is interpreted after initial Chat route selection and before
 concrete dispatch under the [inbound effort contract](../data-planes/inbound-compat.md#droid-request-defaults).
 It never authenticates a client or changes admission policy.
-
+## WorkBuddy editions
+`src/clients/config-export/agent-clients.ts` manages independent `workbuddy` and `workbuddy-ai` roots (`~/.workbuddy/models.json`, `~/.workbuddy-ai/models.json`). Both honor `WORKBUDDY_CONFIG_DIR`, then `CODEBUDDY_CONFIG_DIR`; relative overrides refuse. Rows retain proxy IDs, a full Chat Completions URL, a loopback placeholder and declared metadata. Ownership selects each `id` in object-form `models` or legacy root arrays. Foreign settings stay untouched; `validateApply` refuses hiding `availableModels` restrictions during apply/refresh; status, disable and Undo remain available. An unrepresentable model ID also refuses apply/refresh; its empty desired contribution lets status/disable verify and remove only recorded ownership, preserving foreign-edit checks. Project overrides may shadow user settings. Shared snapshots, drift checks and owned-catalog refresh apply. No client IO runs on inference paths. Doubao Desktop and Devin have no verified arbitrary-provider configuration contract and no managed integration.
 ## Cursor installed capability reads
 
 `src/integrations/cursor-effort-table.ts` reads the installed agent bundle through one regular-file
@@ -125,13 +127,15 @@ client registry + export context
   -> ownership record + operation journal
 ```
 
+A generated contribution that raises `UnrepresentableSelectorError` produces an `unsafe` / `unresolvable-path` status for that client. The shared reader and mutation observer catch only that typed refusal: preview returns an unsafe plan with `canApply: false`, and mutations return the existing unsafe refusal (HTTP 409). Other clients in the status collection remain visible, and unexpected construction errors still propagate.
+
 Status and mutation must use the same classifier. A special case added only to a status endpoint
 would be misleading because refresh or disable could still reject the same file; a special case
 added only to a writer would let a mutation bypass the state users saw.
 
 ## Read-only mutation plans
 
-The CLI owner `src/cli/integration-preview.ts` exposes the same preview and optional flat operation/planFingerprint binding. `src/cli/integration-plan-dto.ts` validates structural plans at the wire boundary; `src/cli/integration-input.ts` preserves exact profile/default-map intent. Droid map omission inherits, explicit entries replace, and clear sends an empty map. `src/cli/integration-journal.ts` retires confirmed history entries through existing owners and reports snapshot cleanup separately; `src/cli/integration-aside-sync.ts` uses the established attested sync helper unchanged. Neither command creates new management authority.
+The CLI owner `src/cli/integration-preview.ts` exposes the same preview and optional flat operation/planFingerprint binding. `src/cli/integration-plan-dto.ts` validates structural plans at the wire boundary; `src/cli/integration-input.ts` preserves exact profile/default-map intent. Droid map omission inherits, explicit entries replace, and clear sends an empty map. `src/cli/integration-journal.ts` retires confirmed history entries through existing owners and reports snapshot cleanup separately; `src/cli/integration-aside-sync.ts` uses the established attested sync helper unchanged. Neither command creates new management authority. Each fingerprint-bound file toggle or restore obtains its own passive roster before joining a mutation; the flight key includes its roster identity, and the owner revalidates the frozen plan under the writer lock. A retired roster refuses without discovery; requests holding the same current roster can share a flight. `tests/server/management-export-model-names.test.ts` covers retirement and joining.
 
 An operator confirming apply, overwrite, disable or undo is agreeing to consequences they were never shown. A plan is what shows them, and it is only trustworthy if it describes the operation that will actually run.
 
@@ -190,7 +194,7 @@ provider block in `models.yml`; default presets and proxy routing in `config.yml
 
 TOML temporal scalars cannot survive the JSON-cloned merge representation with their types
 intact. The common parser refuses documents containing them before either status or mutation
-proceeds, including nested arrays and inline tables. Quoted date strings remain supported.
+proceeds, including nested arrays and inline tables. Quoted date strings remain supported. YAML serializers quote leading-dot numeric strings, including exponent forms, in keys and values to preserve their string types. Kimi Code's `config.toml` is patched in place by `src/integrations/toml-source.ts` (#9152): only the owned `[providers.opencodex]` and `[models."opencodex/…"]` tables are replaced, so comments, `[[array]]` tables and sibling edits survive, and a layout that cannot be patched that way is refused rather than re-rendered.
 
 ## Catalog visibility
 
@@ -202,11 +206,11 @@ their existing visibility rules.
 ## Owned catalog convergence
 
 Visibility, selected-model and preset writes refresh already-owned catalog contributions (including OpenCode, Kilo and
-Command Code) after persisting the selection. Explicit sync also refreshes owned OpenCode, Kilo and Command Code blocks. The shared catalog-refresh
+Command Code) after persisting the selection. The shared catalog-refresh list includes DeepSeek Harness (`dsh`) for catalog changes, explicit sync and unattended refresh. Mode exclusions preserve server ownership of Pi and Aside and omit Cline from unattended refresh. Explicit sync also refreshes owned OpenCode, Kilo, Command Code and default-profile Hermes blocks. The shared catalog-refresh
 fan-out loads the filtered roster lazily once, leaves unowned clients alone, and reports each
-refusal independently. Existing coordinated writers retain all no-clobber and ownership checks. A background catalog auto-refresh that changes the served set calls `syncEnabledClientIntegrations` unattended from `src/server/background-lifecycle.ts`: it refreshes only an existing Grok fence, a Desktop gateway profile that is still selected and byte-identical to the last applied write (keeping its static, hybrid or discovery mode), and owned file and Aside blocks without a first apply; it skips Cline, honours the hub and sibling gate, and the coordinated writer's synchronous `guard` refuses any write once the scheduler generation has stopped or the owner captured for that delivery has revoked fan-out admission or released its lease; a later delivery may select a surviving owner. Each write also requires the projection's configuration snapshot to remain current, ignoring only Desktop's applied fingerprint and timestamp; Grok rechecks its complete fence and refuses symlinked config or backup paths inside the synchronous injector, then revalidates admission and unchanged regular-file bytes in the no-follow writer's pre-rename hook without copying a backup.
-Implicit refresh operations use distinct flight keys: overlapping desired catalogs return busy
-rather than joining a write of a different catalog and reporting false success.
+refusal independently. Existing coordinated writers retain all no-clobber and ownership checks. A background catalog auto-refresh that changes the served set calls `syncEnabledClientIntegrations` unattended from `src/server/background-lifecycle.ts`: it refreshes only an existing Grok fence, a Desktop gateway profile that is still selected and byte-identical to the last applied write (keeping its static, hybrid or discovery mode), and owned file and Aside blocks without a first apply; it skips Cline, includes Hermes (its managed `providers.opencodex` range is patched byte-wise and a hand-edited or never-connected block is never claimed), honours the hub and sibling gate, and the coordinated writer's synchronous `guard` refuses any write once the scheduler generation has stopped or the owner captured for that delivery has revoked fan-out admission or released its lease; a later delivery may select a surviving owner. Each write also requires the projection's configuration snapshot to remain current, ignoring only Desktop's applied fingerprint and timestamp; Grok rechecks its complete fence and refuses symlinked config or backup paths inside the synchronous injector, then revalidates admission and unchanged regular-file bytes in the no-follow writer's pre-rename hook without copying a backup.
+Implicit refresh operations use distinct flight keys: overlapping desired catalogs return busy rather than joining a write of a different catalog and reporting false success. An implicit refresh of an owned file client whose home was removed afterwards is left alone: `refreshOwnedIntegration` in `src/integrations/owned-refresh.ts` returns `null` for the writer's `not_installed` refusal, exactly as for a never-connected client, so a model toggle or sync no longer reports "<client> is not installed" for a client the user uninstalled. The ownership record is kept, so a reinstall resumes refreshing, and explicit enable still refuses with `not_installed`. Aside keeps its per-profile report. `tests/clients/sync-client-integrations.test.ts` covers the left-alone and Aside-report cases; `tests/clients/integrations-writer.test.ts` covers the explicit-enable refusal.
+Hermes refresh is limited to the [default profile](hermes.md); named profiles expose stale status and require explicit Apply. A current contribution returns unchanged before `src/integrations/hermes-refresh.ts` checks actual preflight bytes against the ownership fingerprint. When a catalog update is pending, that check refuses even edits outside managed fragments until the change is explicitly applied. An unchanged refresh or Apply does not adopt a new baseline.
 On a sibling instance ([Codex home](../codex-home.md#codex-home)), including one identified from another home's managed client destination, `src/integrations/catalog-refresh.ts`
 and `syncEnabledClientIntegrations` in `src/server/management/config-routes.ts` refresh nothing: the
 client files name the live owner's port, and a refresh from the sibling would re-point them at its own.
@@ -239,15 +243,14 @@ than reviving a cleared capability. Exporters do not invent a medium default for
 
 `src/server/management/model-row-export-metadata.ts` resolves custom-row inheritance without
 backfilling the stored override fields the editor reads. Management rows attach `exportMetadata`;
-its presence makes even an absent default authoritative, so export/launcher projections cannot
-fall back to the picker's synthesized medium/low preference. Declared empty ladders survive.
+its presence makes even an absent default authoritative; the shared `resolveExportReasoningAxes` helper in `src/clients/config-export/reasoning-metadata.ts` keeps management and CLI exports aligned, so export/launcher projections cannot fall back to the picker's synthesized medium/low preference. Declared empty ladders survive. Management and CLI export projections preserve independent `supportsReasoning`, `supportsThinkingToggle`, `supportsReasoningEffort` and `defaultThinkingEnabled` fields, including explicit false; absent axes remain unknown. An empty effort declaration does not disable a declared thinking toggle. `supportsReasoningEffort: false` prevents legacy ladders from advertising strengths. Metadata projections carry capability truth without synthesizing effort choices. At the Codex, OpenCode and Kilo effort-enum boundaries only, toggle-only models encode off/on as `none`/`high`, with their default taken from `defaultThinkingEnabled`; fixed reasoning creates no picker, while effort-only and combined controls retain real strengths without synthetic top tiers. Legacy unknown capabilities keep their prior behavior: positive effort support alone, which can be inferred from an existing ladder, does not opt a Codex row out of its previous max/ultra synthesis. Explicit toggle-axis declarations and negative reasoning/effort capabilities still constrain that projection exactly. Legacy variant maps disable client-generated choices that the model does not support; client-owned labels may still display “High”. `tests/clients/client-export-reasoning-controls.test.ts` covers generic capability combinations and Codex projection, `tests/clients/client-export-effective-metadata.test.ts` covers routed/custom projection parity, and `tests/server/api-catalog-route.test.ts` checks independent public API flags without a fake effort list and client exports with upstream fetches stubbed.
 OpenCode V1 and Kilo use model `options` defaults and variant maps; OpenCode V2 uses model
-`settings` defaults and native variant arrays with `@opencode/ai/providers/openai-compatible`.
+`settings` defaults and native variant arrays. OpenCode's provider default is Responses (V1 `@ai-sdk/openai`, V2 `@opencode/ai/providers/openai-compatible-responses`); a concrete `provider/id` row switches to Chat through `provider.npm` (V1) and `package` (V2) only when its explicit route resolves to an `openai-chat` upstream with key or local auth for both inbound wires. Native, combo, policy and unresolvable rows stay on Responses; Kilo stays on Chat.
 Declared variants, including `none`, override those defaults. V2 always writes an array, empty
 when no choices are declared; legacy OpenCode and Kilo reasoners without adjustable efforts disable
 every synthesized rung. An unrelated disabled sentinel cannot remove generated IDs from their
-merged variant maps. Neither adds selectable choices. Known reasoning uses the proxy's
-`reasoning_content` compatibility field for streaming and replay. Upstream effort pinning remains
+merged variant maps. Neither adds selectable choices. Known reasoning on Chat entries uses the proxy's
+`reasoning_content` compatibility field for streaming and replay; Responses entries omit it. Upstream effort pinning remains
 proxy-owned and is not bypassed by client variants.
 V2 emits native capabilities only with a known tools boolean (required by its schema); unknown
 tools leave capabilities absent and known image input survives through legacy modality migration.
@@ -268,7 +271,7 @@ All registered integrations consume the shared catalog, including [Anthropic see
 | Cline | `modalities.input`, `supportsVision` |
 | Hermes | `supports_vision` (see below) |
 | OpenClaw | `input`, filtered to declared text/image/video/audio; omitted when none remain |
-| Kimi Code | `capabilities: ["image_in"]` only for declared image input; omitted for unknown/text-only models |
+| Kimi Code | `capabilities` gets `image_in` for declared image input and `thinking` when an effort ladder is exported; omitted when neither applies. A declared ladder becomes `support_efforts` limited to Kimi Code's `low`/`medium`/`high`/`xhigh`/`max` in that order (`ultra` and other values dropped), and a declared default in it becomes `default_effort`; an empty or unsupported ladder, or an explicit `supportsReasoning`/`supportsReasoningEffort: false`, emits no effort fields (#8095) |
 | MiniMax Code | No per-model image capability field emitted |
 | Raycast | `abilities.vision.supported` |
 
@@ -283,7 +286,7 @@ non-empty list without `image` becomes `false`; an absent or empty modality list
 model object so Hermes receives no guessed capability. OpenCodex does not emit `supports_video`
 because its authoritative input-modality vocabulary currently has no video value.
 
-> Decision record: [ADR-0090](../decisions/ADR-0090-hermes-model-capabilities.md)
+> Decision record: [ADR-0090](../decisions/ADR-0090-hermes-model-capabilities.md). Profile selection and per-profile ownership: [Hermes Profiles](hermes.md).
 
 ## Hermes session affinity
 
@@ -291,6 +294,8 @@ Hermes exports include `session_affinity_header: session-id` on the entire OpenC
 independent of the model roster. This is a header name: Hermes generates the conversation-scoped
 value. No static session identifier or protocol switch is emitted, and upstream header-forwarding
 rules remain unchanged. Hermes must support the documented per-provider affinity option to use it.
+Changing `session_affinity_header` to `x-hermes-conversation-id` configures a log-only correlation
+fallback, removing native session affinity and lane scoping; `session-id` remains the generated default.
 
 `src/integrations/ownership-policy.ts` recognizes exactly one predecessor: an owned Hermes block
 without this setting. The block may remain unchanged or have gained only the supported value; after
@@ -314,7 +319,7 @@ New records pair the exact contribution fingerprints with semantic fingerprints 
 sort JSON object keys while preserving array order. Existing records without the semantic companion
 fall back to comparing the recorded generated contribution when the catalog has not moved. This
 keeps old records readable while preventing a client's formatting-only key reorder from
-masquerading as a protected edit.
+masquerading as a protected edit. On the shared JSON files for Qoder, Qoder CN and OpenCode, a clean Advisor MCP companion write advances `fileFingerprint` but not the journal `resultFingerprint`, so Undo sees drift and requires confirmation.
 
 > Decision record: [ADR-0091](../decisions/ADR-0091-ownership-axes.md)
 
@@ -425,7 +430,7 @@ fingerprint-only tests are supplementary; they cannot prove the status and write
 
 ## Remote connection lifecycle
 
-Remote clients journal and restore native integrations locally while model traffic travels directly to the hub. Catalog writes occur only after protocol negotiation and full remote schema validation. The management relay is launcher-scoped and fixed to the connection's management origin. Claude/Codex launch behavior remains integration-scoped. Key rotation and recovery align both the local connection credential and the connection-owned Desktop profile before reporting completion. Disconnect restores owned Desktop settings and native integrations locally without automatic hub-key revocation or usage mirroring. Interrupted cleanup remains recoverable for the same connection; conflicts prevent a full-cleanup claim.
+`src/client/lifecycle-lock.ts` keeps the stable per-user lifecycle database across release. On Windows it freshly verifies an already-private runtime directory before repeating inheritable ACL changes over its descendants; wrong or unverified ACLs still require hardening. Database-file hardening and exclusion are unchanged. See the [ACL contract](../ops/service-and-sidecars.md) and `tests/windows/windows-lifecycle-root-acl.test.ts`. Remote clients journal and restore native integrations locally while model traffic travels directly to the hub. Catalog writes occur only after protocol negotiation and full remote schema validation. The management relay is launcher-scoped and fixed to the connection's management origin. Claude/Codex launch behavior remains integration-scoped. Key rotation and recovery align both the local connection credential and the connection-owned Desktop profile before reporting completion. Disconnect restores owned Desktop settings and native integrations locally without automatic hub-key revocation or usage mirroring. Interrupted cleanup remains recoverable for the same connection; conflicts prevent a full-cleanup claim. `cleanupConnectedFileRouteIntent` in `src/integrations/route-intent-disconnect.ts` also serves orderly Link shutdown through `src/client/stop-file-routing.ts`: the same ownership receipt, pre-link originals and local opt-outs decide each file removal, while the stop caller supplies its served-connection/runtime fence and keeps the saved connection. Explicit disconnect keeps its separate pending-disconnect guard and native cleanup. See the [Link shutdown contract](../remote-link.md).
 
 ## Local destinations on a hub
 
@@ -485,7 +490,7 @@ Link mode and destinations aliasing Pi's default, configured or preserved origin
 | Variant | Its own evidence | opencodex surface |
 | --- | --- | --- |
 | Pi-based omo (senpi engine) | `~/.omo/agent`, or `OMO_CODING_AGENT_DIR` / `SENPI_CODING_AGENT_DIR` / `PI_CODING_AGENT_DIR` (`omoAgentDir()`) | the `omo` file integration and tab, `providers.opencodex` in `models.json` |
-| Codex-based omo (LazyCodex) | `[plugins."omo@sisyphuslabs"] enabled = true` in `$CODEX_HOME/config.toml` plus `lazycodex-install.json` in an installed copy under `$CODEX_HOME/plugins/cache/sisyphuslabs/omo/<version>/` (`detectLazyCodex()` in `src/clients/lazycodex.ts`) | role model pins and the omo.jsonc mirror below, in their own section of the omo tab |
+| Codex-based omo (LazyCodex) | `[plugins."omo@sisyphuslabs"] enabled = true` in `$CODEX_HOME/config.toml` plus `.codex-plugin/plugin.json` or `lazycodex-install.json` in an installed copy under `$CODEX_HOME/plugins/cache/sisyphuslabs/omo/<version>/` (`detectLazyCodex()` in `src/clients/lazycodex.ts`) | role model pins and the omo.jsonc mirror below, in their own section of the omo tab |
 | OpenCode-based omo (oh-my-opencode) | its config under OpenCode | none; nothing here reads or writes it |
 
 `~/.omo` alone identifies none of them: Pi-based omo and LazyCodex both use it.
@@ -502,7 +507,7 @@ was, re-serialized with the file's indentation, line endings, and BOM.
 
 It never creates the file and never writes one it would damage: a missing file reports
 `absent`, a document that is not an object or whose `[codex]`, `[codex].agents`, or role entry is
-not an object reports `invalid`, and a file containing any `//` or block comment reports
+not an object or a comment-free document with more than one leading BOM reports `invalid`; a file containing any `//` or block comment reports
 `skipped_comments`, because re-serializing JSONC would drop those comments. The management
 response carries that status and the dashboard shows it; the role TOML write described in
 [subagents](../subagents.md#per-role-model-pins) is not rolled back by a skipped mirror.
@@ -523,10 +528,10 @@ and without opening omo.jsonc, and `PUT` answers 409 `lazycodex_not_detected` be
 Kilo owns only `provider.opencodex` in the first existing global file among `kilo.jsonc`,
 `kilo.json`, `opencode.jsonc`, `opencode.json`, and `config.json` under `~/.config/kilo`
 (`XDG_CONFIG_HOME` relocates that directory); when none exists, the destination is
-`kilo.jsonc`. Parse accepts JSONC comments and trailing
-commas; serialize rewrites the whole file as pretty JSON, so comments in other keys are
+`kilo.jsonc`. Parse accepts one leading UTF-8 BOM, JSONC comments (including CR, LF and CRLF line endings) and trailing
+commas after actual members, but refuses a comma in an otherwise empty container; serialize rewrites the whole file as pretty JSON, so comments in other keys are
 not preserved. Kilo and OpenCode participate in the implicit owned-catalog fan-out; unowned, removed or hand-edited blocks are never claimed or overwritten. Remote admission uses
-the same `{env:OPENCODEX_KILO_API_KEY}` / `x-opencodex-api-key` rule as OpenCode.
+the same `{env:OPENCODEX_KILO_API_KEY}` / `x-opencodex-api-key` rule as OpenCode. OpenCode's managed integration additionally writes the non-secret `opencodex-loopback` placeholder as `apiKey` in both generations when it targets the enabled unauthenticated loopback listener, because OpenCode refuses an unset `{env:…}` reference before sending (#9069); only `exportContextOf` and `/api/client-config`, which select that listener from the serving config, assert the destination (`keylessInference`), never a loopback URL alone (an SSH forward to an authenticated listener has one too), so the CLI-built `ocx export --client opencode` and the launcher keep the reference.
 All candidate files are inspected through the no-follow, bounded parser before status or
 any operation that adds or replaces a block. If another candidate defines
 `provider.opencodex`, status reports a conflict with every competing path in
@@ -563,7 +568,7 @@ resolves `env.HOME ?? env.USERPROFILE` plus that path with no relocation variabl
 `commandCodeHomeDir` takes no override. On Windows, `commandCodeUserHome` resolves the default home as `HOME ?? USERPROFILE` (non-blank and Windows-absolute) to match the client, preserving an injected home (tests or writer `input.home`). Reader `e.provider ?? e.providers` prefers singular:
 `commandCodeProviderRoot` mirrors that against the target and writes under the existing root
 (singular for fresh files); both roots are in `CLIENT_MANAGED_PATHS` so Disable removes either.
-Uses keyless `apiKey: false`; no service-token is read. Contract: `tests/clients/command-code-client-contract.test.ts`.
+Uses keyless `apiKey: false`; no service-token is read. The vendor credential store, `commandCodeAuthPath` (`~/.commandcode/auth.json`), is NEVER written: it is shared with real logins and other providers' tokens, so apply/overwrite/refresh/disable leave it untouched and the desktop user signs in themselves. The export names the path only so callers and tests can assert it is left alone. Contract: `tests/clients/command-code-client-contract.test.ts`.
 `src/cli/integrations.ts` pins Command Code restore requests to `/api/client-integrations/commandcode/restore` and its `/preview` path, including fingerprint-bound calls through `src/cli/integration-preview.ts`. The path supplies the fixed client; a conflicting body identity is refused. Old servers reject these paths, and scoped CLI calls neither follow redirects nor retry a generic endpoint. The management restore and restore-preview endpoints validate this optional identity against the journal before profile delegation or mutation; invalid identities return 400, absent root operations 404, and different clients 409. Generic calls without the field retain their existing restore semantics. Client-specific restore rejects client/profile selector overrides. `tests/server/management-integration-routes.test.ts` and `tests/cli/cli-integration-preview.test.ts` cover the binding and unchanged state on refusal.
 
 ## Cline paired files

@@ -6,8 +6,10 @@ import {
   emptyCompletionNotice,
   guardEmptyCompletionEventStream,
   isContentEvent,
+  mergeUsage,
   observeEmptyCompletion,
 } from "../../src/server/responses/empty-completion-guard";
+import { bridgeToResponsesSSE } from "../../src/bridge/sse";
 import type { AdapterEvent } from "../../src/types";
 
 function collect(source: AsyncIterable<AdapterEvent>): Promise<AdapterEvent[]> {
@@ -115,10 +117,39 @@ describe("empty-completion guard retry", () => {
     expect(withoutHeartbeats(events)).toEqual([
       { type: "thinking_delta", thinking: "first attempt" },
       { type: "reasoning_raw_delta", text: "raw" },
+      { type: "assistant_boundary" },
       { type: "thinking_delta", thinking: "second attempt" },
       { type: "text_delta", text: "finally an answer" },
       { type: "done", usage: { inputTokens: 30, outputTokens: 5, totalTokens: 35 } },
     ]);
+  });
+
+  test("the discarded attempt's reasoning stays out of the retry's reasoning item", async () => {
+    const guarded = guardEmptyCompletionEventStream({
+      firstEvents: eventsOf({ type: "thinking_delta", thinking: "discarded" }, { type: "done" }),
+      continuation: () => eventsOf(
+        { type: "thinking_delta", thinking: "retry" },
+        { type: "text_delta", text: "answer" },
+        { type: "done" },
+      ),
+    });
+    const sse = await new Response(bridgeToResponsesSSE(guarded, "fixture-model")).text();
+    const reasoning = sse.split("\n")
+      .filter(line => line.startsWith("data: {"))
+      .map(line => JSON.parse(line.slice(6)) as { type: string; item?: { type: string; summary?: { text: string }[] } })
+      .filter(event => event.type === "response.output_item.done" && event.item?.type === "reasoning")
+      .map(event => event.item!.summary!.map(part => part.text).join(""));
+    expect(reasoning).toEqual(["discarded", "retry"]);
+  });
+
+  test.each([[2, undefined], [undefined, 2]])("missing retry credit reading stays incomplete: %s %s", async (first, second) => {
+    const usage = (credits: number | undefined) => ({ inputTokens: 1, outputTokens: 1, ...(credits === undefined ? {} : { providerCredits: credits }) });
+    const events = await collect(guardEmptyCompletionEventStream({
+      firstEvents: eventsOf({ type: "done", usage: usage(first) }),
+      continuation: () => eventsOf({ type: "text_delta", text: "answer" }, { type: "done", usage: usage(second) }),
+    }));
+    const done = events.at(-1) as Extract<AdapterEvent, { type: "done" }>;
+    expect(done.usage?.providerCredits).toBe(-1);
   });
 
   test("usage is merged across attempts", async () => {
@@ -321,7 +352,7 @@ describe("empty-completion guard retry", () => {
 
     expect(continuations).toBe(1);
     expect(events.map(event => event.type)).toEqual([
-      "heartbeat", "heartbeat", "thinking_delta", "text_delta", "done",
+      "heartbeat", "heartbeat", "thinking_delta", "assistant_boundary", "text_delta", "done",
     ]);
   });
 
@@ -341,6 +372,7 @@ describe("empty-completion guard retry", () => {
     expect(continuations).toBe(1);
     expect(withoutHeartbeats(events)).toEqual([
       { type: "thinking_delta", thinking: "..." },
+      { type: "assistant_boundary" },
       { type: "text_delta", text: "recovered" },
       { type: "done" },
     ]);
@@ -468,5 +500,70 @@ describe("#2472 an empty turn is observable even when the retry guard is off", (
     expect(emptyCompletionNotice("fixture", "gpt-5.4")).toContain("fixture/gpt-5.4");
     // An unusable label must not silently vanish into an empty slot in the sentence.
     expect(emptyCompletionNotice(undefined, "")).toContain("unknown/unknown");
+  });
+});
+
+
+test.each([[undefined, 3], [2, undefined]])("missing whole attempt usage marks credits incomplete: %s %s", async (first, second) => {
+  const usage = (credits: number | undefined) => credits === undefined ? undefined : { inputTokens: 1, outputTokens: 1, providerCredits: credits };
+  const events = await collect(guardEmptyCompletionEventStream({
+    firstEvents: eventsOf({ type: "done", usage: usage(first) }),
+    continuation: () => eventsOf({ type: "text_delta", text: "answer" }, { type: "done", usage: usage(second) }),
+  }));
+  expect((events.at(-1) as Extract<AdapterEvent, { type: "done" }>).usage?.providerCredits).toBe(-1);
+});
+
+test("single attempt retains its credit reading", async () => {
+  let retries = 0;
+  const events = await collect(guardEmptyCompletionEventStream({
+    firstEvents: eventsOf({ type: "text_delta", text: "answer" }, { type: "done", usage: { inputTokens: 1, outputTokens: 1, providerCredits: 3 } }),
+    continuation: () => { retries++; throw new Error("unexpected retry"); },
+  }));
+  expect(events.at(-1)).toMatchObject({ type: "done", usage: { providerCredits: 3 } });
+  expect(retries).toBe(0);
+});
+
+test("a dispatched retry ending at EOF makes the first credit reading incomplete", async () => {
+  const events = await collect(guardEmptyCompletionEventStream({
+    firstEvents: eventsOf({ type: "done", usage: { inputTokens: 1, outputTokens: 0, providerCredits: 2 } }),
+    continuation: () => eventsOf(),
+  }));
+  expect(events.at(-1)).toMatchObject({
+    type: "error", code: "empty_completion_retry_failed",
+    usage: { inputTokens: 1, outputTokens: 0, providerCredits: -1 },
+  });
+});
+
+test("an initial EOF makes a successful retry's credit reading incomplete", async () => {
+  const events = await collect(guardEmptyCompletionEventStream({
+    firstEvents: eventsOf(),
+    continuation: () => eventsOf({ type: "text_delta", text: "answer" },
+      { type: "done", usage: { inputTokens: 1, outputTokens: 1, providerCredits: 3 } }),
+  }));
+  expect(events.at(-1)).toMatchObject({ type: "done", usage: { providerCredits: -1 } });
+});
+
+test("a continuation rejected before dispatch leaves the first credit reading intact", async () => {
+  const events = await collect(guardEmptyCompletionEventStream({
+    firstEvents: eventsOf({ type: "done", usage: { inputTokens: 1, outputTokens: 0, providerCredits: 2 } }),
+    continuation: () => { throw new Error("pacing refused"); },
+  }));
+  expect(events.at(-1)).toMatchObject({
+    type: "error", code: "empty_completion_retry_failed", usage: { providerCredits: 2 },
+  });
+});
+
+test("an empty accumulator retains the first attempt credit reading", () => {
+  expect(mergeUsage(undefined, { inputTokens: 1, outputTokens: 1, providerCredits: 3 })?.providerCredits).toBe(3);
+});
+
+test("post-output EOF on a dispatched retry delivers incomplete credit usage", async () => {
+  const events = await collect(guardEmptyCompletionEventStream({
+    firstEvents: eventsOf({ type: "done", usage: { inputTokens: 1, outputTokens: 0, providerCredits: 2 } }),
+    continuation: async () => eventsOf({ type: "text_delta", text: "partial" }),
+  }));
+  expect(events.filter(event => event.type === "text_delta")).toEqual([{ type: "text_delta", text: "partial" }]);
+  expect(events.at(-1)).toMatchObject({
+    type: "incomplete", reason: "adapter_eof", usage: { providerCredits: -1 },
   });
 });

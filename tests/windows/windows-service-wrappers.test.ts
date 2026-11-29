@@ -81,6 +81,10 @@ describe("which command lines the wrapper killer stops", () => {
     expect(killsCommandLine('findstr /c:"opencodex-service-launcher.vbs" log.txt', patterns)).toBe(false);
   });
 
+  test("a native WinSW command line is not treated as a scheduler wrapper", () => {
+    expect(killsCommandLine('"C:\\pkg\\bun.exe" "C:\\pkg\\src\\cli\\index.ts" start --port 10100', patterns)).toBe(false);
+  });
+
   test("matching is case-insensitive, as Windows paths are", () => {
     expect(killsCommandLine(`cmd.exe /c "${script(HOME_A).toUpperCase()}"`, patterns)).toBe(true);
   });
@@ -125,14 +129,18 @@ describe("the generated script still implements that rule", () => {
   });
 });
 
-describe("both teardown paths use the shared killer", () => {
-  test("neither file keeps a private matcher", () => {
-    for (const rel of ["src/service/windows-ops.ts", "src/update/job.ts"]) {
+describe("every teardown path ends wrappers through the checked stop (#7771)", () => {
+  test("no stop path keeps a private matcher or the best-effort sweep", () => {
+    for (const rel of ["src/service/windows-ops.ts", "src/service/orchestration.ts", "src/update/job-windows-restart.ts", "src/update/guarded-runtime-ops.ts"]) {
       const src = read(rel);
-      expect(src).toContain("killWindowsSchedulerWrappers");
+      expect(src).not.toContain("killWindowsSchedulerWrappers");
+      expect(src).not.toContain("killWindowsServiceWrapperProcesses");
       expect(src).not.toContain("-like ('*' + $p + '*')");
       expect(src).not.toContain("$pats = @('opencodex-service.cmd'");
     }
+    // The one matcher is the binding rule; the service stop and the updater reach it through Part A.
+    expect(read("src/service/orchestration.ts")).toContain("runWindowsServiceStopPartA(request)");
+    expect(read("src/update/guarded-runtime-ops.ts")).toContain("runWindowsServiceStopPartA({ authorize: mutationGate(authorize, \"service\"), allowUnderOwnWrapper: true })");
   });
 });
 

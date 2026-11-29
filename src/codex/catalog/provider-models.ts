@@ -1,3 +1,4 @@
+import { isXaiGrokOAuth, readXaiLegacyPrivacyError, XAI_LEGACY_PRIVACY_MESSAGE } from "../../providers/xai-privacy-mode";
 import { fetchCopilotAutoModels, copilotPickerModels, copilotRequiresAuto } from "../../providers/github-copilot-auto";
 import { resolveGithubCopilotTransport } from "../../providers/github-copilot-transport";
 import { resolveCopilotApiBaseUrl } from "../../oauth/github-copilot";
@@ -9,26 +10,34 @@ import { createHash, createHmac, randomBytes } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { atomicWriteFile, expandUserPath, getConfigDir, websocketsEnabled } from "../../config";
+import { isProviderApiKeyPaused } from "../../providers/api-key-pause";
 import { resolveProviderApiKey } from "../../providers/key-store";
 import { captureOAuthAccountSelection, credentialGeneration, getAccountCredentialWithStatus, getAccountSet } from "../../oauth/store";
 import { readKiroAccountModels, kiroObservedContextWindow } from "../../providers/kiro-model-catalog";
 import { CODEX_CONFIG_PATH, CODEX_MODELS_CACHE_PATH, DEFAULT_CATALOG_PATH, readRootTomlString, resolveCodexConfigPath } from "../paths";
 import {
+  canPublishModelDiscovery,
+  callerLocalModelDiscoveryRevision,
+  claimModelDiscoveryPublication,
+  captureModelDiscoveryGeneration,
   clearModelCache,
   clearProviderDiscoveryStatus,
   captureModelCacheGeneration,
+  captureProviderDiscoveryObservation,
   observeModelCacheRevision,
   DEFAULT_MODEL_CACHE_TTL_MS,
   getFreshCached,
   getStaleCached,
   isModelsFetchCoolingDown,
   isModelCacheGenerationCurrent,
+  isProviderDiscoveryObservationCurrent,
   markModelsFetchFailure,
   markProviderDiscoveryFailed,
   markProviderDiscoveryOk,
   shouldLogDiscoveryFailure,
   setCached,
   type ProviderModelDiscoveryFailure,
+  type ProviderModelDiscoveryWarningCondition,
 } from "../model-cache";
 import {
   buildModelsRequest,
@@ -52,8 +61,9 @@ import {
 } from "../../providers/service-tier";
 import type { FastPolicyAuthority } from "../../providers/fastwire";
 import { effectiveGoogleMode, getProviderRegistryEntry, providerMatchesRegistryTransport, registryEntryForProviderDestination } from "../../providers/registry";
-import { parseAntigravityAvailableModels, registerAntigravityDiscoveredWireModels } from "../../providers/antigravity-models";
-import { recordAntigravityAccountRoster } from "../../providers/antigravity-account-roster";
+import { discoveredAntigravityDefaultEffort, parseAntigravityAvailableModels, registerAntigravityDiscoveredWireModels } from "../../providers/antigravity-models";
+import { captureAntigravityModelObservation, recordAntigravityAccountRoster } from "../../providers/antigravity-account-roster";
+import { antigravityActiveAccountCurrent, discoverAntigravitySiblings } from "./antigravity-discovery";
 import { applyProviderContextCap, providerContextCap, resolveUnknownRoutedContextWindow } from "../../providers/context-cap";
 import { clampAutoCompactTokenLimit } from "../../providers/auto-compact-budget";
 import { effectiveModelAliases } from "../../providers/default-aliases";
@@ -62,7 +72,7 @@ import { CODEX_GPT5_IDENTITY_LINE } from "../../adapters/identity";
 import { filterCursorConfiguredModelsByLiveDiscovery } from "../../adapters/cursor/discovery";
 import { fetchCursorUsableModels } from "../../adapters/cursor/live-models";
 import { cursorLiveRosterScope, recordLiveCursorClaudeModels, recordLiveCursorMaxModeModels } from "../../adapters/cursor/catalog";
-import { fetchQoderModels } from "../../adapters/qoder/live-models";
+import { discoverQoderModels, markQoderDiscoveryCommitted, qoderDiscoveryJoinable, uncommittedQoderDiscovery } from "../../adapters/qoder/live-models";
 import { resolveQoderProfile } from "../../adapters/qoder/profiles";
 import { CODEBUDDY_PROFILES, type CodeBuddyProfile } from "../../adapters/codebuddy/profiles";
 import { fetchCodeBuddyModels } from "../../adapters/codebuddy/live-models";
@@ -88,6 +98,7 @@ import {
   providerRedirectError,
 } from "../../lib/provider-outbound";
 import { redactSecretString } from "../../lib/redact";
+import { invalidModelDiscoveryHint, shouldWarnSkippedModelRows } from "../../providers/model-discovery-diagnostic";
 import {
   extractProviderModelItems,
   isRegistryModelDiscoveryUrl,
@@ -97,7 +108,16 @@ import {
   type ProviderModelsApiItem,
   type ResolvedProviderModelDiscovery,
 } from "../../providers/model-discovery";
-import { extractGoogleAiStudioModelItems } from "../../providers/google-ai-studio-model-discovery";
+import {
+  collectVertexPublisherModelPages,
+  countDiscoveryResponseBytes,
+  extractGoogleNativeModelItems,
+  resolveObservedVertexDiscoveryAuth,
+  resolveVertexDiscoveryAuth,
+  vertexDiscoveryAuthIsCurrent,
+  vertexDiscoveryDeadline,
+  type VertexDiscoveryAuth,
+} from "../../providers/google-vertex-model-discovery";
 import { applyConfiguredHeadersLast, fetchOllamaShowEnrichment, ollamaShowEnrichable } from "../../providers/ollama-show";
 import upstreamModelsSnapshot from "../data/upstream-models.json";
 import { createAdmissionGate, ResourceAdmissionError, type AdmissionMetrics } from "../../lib/admission";
@@ -117,6 +137,8 @@ import type {
   CatalogTrustedOpenAiApiPolicySnapshot,
 } from "../convergence-types";
 import type { CapturedProviderGather, CatalogGatherProviderAuthOutcome, CatalogGatherProviderModelOutcome, ModelsAuthResolution, ModelsAuthResolver } from "./gather-capture";
+import { workBuddyCatalogIdentity } from "../../providers/workbuddy";
+import { fetchM365CopilotCatalog } from "./m365-copilot-models";
 import { QUIET_AUTHORITATIVE_CATALOG_PROVIDERS, applyConfigHintsToCachedModels, applyProviderConfigHints, boundedOwnedBy, catalogHintsFromModelsApiItem, catalogHintsFromProviderConfig, withVisionSidecarInput } from "./model-hints";
 import { mergeConfiguredModelsIntoLiveCatalog, shouldExposeProviderModel, warnDroppedConfiguredIdsOnce } from "./model-visibility";
 import { captureModelsRequest, captureProviderGather, materializeCapturedHeaders } from "./gather-capture";
@@ -140,6 +162,7 @@ export interface ProviderModelsResult {
 }
 export const refreshingModelsAuthResolver: ModelsAuthResolver = { kind: "refreshing" };
 
+/** Build a synchronous non-refreshing credential resolver from a captured auth-store buffer. */
 export function observedModelsAuthResolver(
   authStoreBuffer: Uint8Array | null,
   outcomes: CatalogGatherProviderAuthOutcome[],
@@ -149,7 +172,9 @@ export function observedModelsAuthResolver(
     resolve(name, provider) {
       if (provider.authMode === "forward") return { apiKey: undefined, observed: true };
       if (provider.authMode !== "oauth") {
-        return { apiKey: resolveProviderApiKey(provider.apiKey), observed: true };
+        if (effectiveGoogleMode(name, provider) !== "vertex") return { apiKey: resolveProviderApiKey(provider.apiKey), observed: true };
+        const vertexAuth = resolveObservedVertexDiscoveryAuth(provider);
+        return { apiKey: vertexAuth?.token, observed: true, ...(vertexAuth ? { vertexAuth } : {}) };
       }
 
       const observation: OAuthActiveTokenObservation = mayResolveModelsOAuth(name, provider)
@@ -161,6 +186,8 @@ export function observedModelsAuthResolver(
         observed: true,
         oauthAccountId: observation.snapshot.accountId,
         oauthGeneration: observation.snapshot.generation,
+        ...(observation.snapshot.workbuddy ? { workbuddy: observation.snapshot.workbuddy } : {}),
+        ...(observation.snapshot.m365 ? { m365: observation.snapshot.m365 } : {}),
         ...(observation.snapshot.providerUserId ? { oauthProviderUserId: observation.snapshot.providerUserId } : {}),
         ...(observation.snapshot.apiBaseUrl ? { oauthApiBaseUrl: observation.snapshot.apiBaseUrl } : {}),
         ...(observation.snapshot.projectId ? { oauthProjectId: observation.snapshot.projectId } : {}),
@@ -168,8 +195,37 @@ export function observedModelsAuthResolver(
     },
   };
 }
+const activeProviderDiscoveries = new Map<string, number>();
+
+export function isProviderDiscoveryInFlight(name: string): boolean {
+  return activeProviderDiscoveries.has(name);
+}
+
+/** Track occupancy only. Every admitted caller keeps its own result and authority. */
+export async function withProviderDiscoveryInFlight<T>(name: string, run: () => Promise<T>): Promise<T> {
+  activeProviderDiscoveries.set(name, (activeProviderDiscoveries.get(name) ?? 0) + 1);
+  try {
+    return await run();
+  } finally {
+    const remaining = activeProviderDiscoveries.get(name)! - 1;
+    if (remaining === 0) activeProviderDiscoveries.delete(name);
+    else activeProviderDiscoveries.set(name, remaining);
+  }
+}
+
 /** Project provider evidence without synthetic sidecar image input, which belongs to each gather. */
-export async function fetchProviderModelsWithAuth(
+export function fetchProviderModelsWithAuth(
+  captured: CapturedProviderGather,
+  ttlMs: number,
+  contextCap: number | undefined,
+  resolveAuth: ModelsAuthResolver,
+): Promise<ProviderModelsResult> {
+  const run = () => fetchProviderModelsUncached(captured, ttlMs, contextCap, resolveAuth);
+  if (captured.provider.authMode === "forward" || captured.provider.liveModels === false) return run();
+  return withProviderDiscoveryInFlight(captured.name, run);
+}
+
+async function fetchProviderModelsUncached(
   captured: CapturedProviderGather,
   ttlMs: number,
   contextCap: number | undefined,
@@ -177,20 +233,30 @@ export async function fetchProviderModelsWithAuth(
 ): Promise<ProviderModelsResult> {
   const { name, provider: prov, discovery, metadataModelIdCaseFold, metadataConfigDir } = captured;
   const azureMetadata = isAzureModelMetadataDestination(prov.baseUrl);
+  // Capture before credential refresh. Newer accepted discoveries fence both result kinds.
+  const cacheGeneration = captureModelCacheGeneration(name);
+  const discoveryGeneration = captureModelDiscoveryGeneration();
+  const anthropicSelection = isAnthropicOAuthInstance(name) && prov.authMode === "oauth" && mayResolveModelsOAuth(name, prov)
+    ? captureOAuthAccountSelection(name) : null;
+  const isCurrentCacheGeneration = () => isModelCacheGenerationCurrent(name, cacheGeneration);
+  const canPublish = () => isCurrentCacheGeneration() && canPublishModelDiscovery(name, discoveryGeneration);
+  const claimPublication = () => isCurrentCacheGeneration() && claimModelDiscoveryPublication(name, discoveryGeneration);
+  let vertexResponseRevoked = false;
   const observed = (
     models: CatalogModel[],
     state: CatalogGatherProviderModelOutcome["state"],
+    current = !vertexResponseRevoked && canPublish(),
   ): ProviderModelsResult => ({
     models,
-    outcome: { provider: name, state },
-    contentRevision: observeModelCacheRevision(name),
+    outcome: { provider: name, state: current ? state : "degraded" },
+    contentRevision: current ? observeModelCacheRevision(name) : "superseded",
   });
-  // Capture before any credential refresh or outbound await. OAuth account changes clear this
-  // generation, so a request started with the former account cannot later publish its result.
-  const cacheGeneration = captureModelCacheGeneration(name);
-  const isCurrentCacheGeneration = () => isModelCacheGenerationCurrent(name, cacheGeneration);
-  const anthropicSelection = isAnthropicOAuthInstance(name) && prov.authMode === "oauth" && mayResolveModelsOAuth(name, prov)
-    ? captureOAuthAccountSelection(name) : null;
+  const publishCache = (models: CatalogModel[], authority?: string) =>
+    setCached(name, models, Date.now(), cacheGeneration, authority, discoveryGeneration);
+  const supersededSuccess = (models: CatalogModel[]): ProviderModelsResult => ({
+    ...observed(models, "degraded", false),
+    contentRevision: callerLocalModelDiscoveryRevision(cacheGeneration),
+  });
   if (prov.authMode === "forward") return observed([], "authoritative"); // ChatGPT backend has no /models
   if (azureMetadata) await refreshAzureModelMetadata(prov.baseUrl, metadataConfigDir);
   const seedVertexDefault = prov.adapter === "google"
@@ -208,11 +274,10 @@ export async function fetchProviderModelsWithAuth(
     ...(prov.models ?? []),
     ...(prov.retainModels ?? []),
   ])];
-  const configured: CatalogModel[] = configuredIds.map(id => ({
-    id,
-    provider: name,
-    ...catalogHintsFromProviderConfig(name, prov, id, contextCap, metadataModelIdCaseFold, captured.effectiveAlias, metadataConfigDir, false),
-  }));
+  const configured: CatalogModel[] = configuredIds.map(id => applyProviderConfigHints(
+    name, prov, { id, provider: name }, contextCap, metadataModelIdCaseFold,
+    captured.effectiveAlias, metadataConfigDir, false,
+  ));
   const withConfiguredRetention = (
     models: CatalogModel[],
     options?: { retainComboTargets?: boolean; warnDrops?: boolean },
@@ -270,6 +335,9 @@ export async function fetchProviderModelsWithAuth(
     }
     return observed(configured, "authoritative");
   }
+  // One Vertex deadline covers ADC, the first request and every follow-up page.
+  const vertexDeadline = effectiveGoogleMode(name, prov) === "vertex" ? vertexDiscoveryDeadline() : undefined;
+  let vertexAuth: VertexDiscoveryAuth | undefined;
   const auth: ModelsAuthResolution = prov.authMode === "oauth" && !mayResolveModelsOAuth(name, prov)
     ? { apiKey: undefined, observed: resolveAuth.kind === "observed" }
     : captured.observedAuth ?? (resolveAuth.kind === "refreshing"
@@ -280,14 +348,31 @@ export async function fetchProviderModelsWithAuth(
           observed: false,
           oauthAccountId: snapshot.accountId,
           oauthGeneration: snapshot.generation,
+          ...(snapshot.workbuddy ? { workbuddy: snapshot.workbuddy } : {}),
+          ...(snapshot.m365 ? { m365: snapshot.m365 } : {}),
           ...(snapshot.providerUserId ? { oauthProviderUserId: snapshot.providerUserId } : {}),
           ...(snapshot.apiBaseUrl ? { oauthApiBaseUrl: snapshot.apiBaseUrl } : {}),
           ...(snapshot.projectId ? { oauthProjectId: snapshot.projectId } : {}),
         }))
         .catch(() => ({ apiKey: undefined, observed: false }))
-      : { apiKey: await resolveModelsAuthToken(name, prov), observed: false }
+      : {
+        apiKey: effectiveGoogleMode(name, prov) === "vertex"
+          ? (vertexAuth = await resolveVertexDiscoveryAuth(prov, vertexDeadline))?.token
+          : await resolveModelsAuthToken(name, prov),
+        observed: false,
+      }
     : resolveAuth.resolve(name, prov));
   const apiKey = auth.apiKey;
+  if (prov.adapter === "m365-copilot") {
+    const result = await fetchM365CopilotCatalog(captured, auth, ttlMs, contextCap, isCurrentCacheGeneration);
+    return observed(result.models, result.state);
+  }
+  // A passive gather's Vertex credential (always an API key) arrives already bound to its authority.
+  vertexAuth ??= auth.vertexAuth;
+  const vertexSendGuard = vertexDeadline !== undefined && prov.authMode !== "oauth";
+  if ((prov.authMode === "oauth" && !apiKey) || isProviderApiKeyPaused(prov)) {
+    return observed(configured, "degraded");
+  }
   if (name === "github-copilot" && apiKey) {
     const transport = resolveGithubCopilotTransport({ ...prov, apiKey }, prov.authMode === "oauth"
       ? resolveCopilotApiBaseUrl(auth.oauthApiBaseUrl) : undefined);
@@ -299,13 +384,15 @@ export async function fetchProviderModelsWithAuth(
         ...catalogHintsFromModelsApiItem(name, model as ProviderModelsApiItem),
       }, contextCap, metadataModelIdCaseFold, captured.effectiveAlias, undefined, false));
       if (!isCurrentCacheGeneration()) return observed(configured, "degraded");
-      markProviderDiscoveryOk(name, picker.length);
       // Retain callable manual/combo selectors, but do not advertise named selection
       // for an Auto-only account even when its saved configuration still contains it.
-      return observed(copilotRequiresAuto(prov, models)
-        ? picker : withConfiguredRetention(picker, { warnDrops: true }), "authoritative");
+      const returned = copilotRequiresAuto(prov, models)
+        ? picker : withConfiguredRetention(picker, { warnDrops: true });
+      if (!claimPublication()) return supersededSuccess(returned);
+      markProviderDiscoveryOk(name, picker.length);
+      return observed(returned, "authoritative");
     } catch {
-      if (isCurrentCacheGeneration()) markProviderDiscoveryFailed(name, { reason: "provider" });
+      if (claimPublication()) markProviderDiscoveryFailed(name, { reason: "provider" });
       return observed(configured, "degraded");
     }
   }
@@ -366,13 +453,12 @@ export async function fetchProviderModelsWithAuth(
         ...catalogHintsFromProviderConfig(name, prov, id, contextCap, metadataModelIdCaseFold, captured.effectiveAlias, metadataConfigDir, false),
       }));
       const forCache = withConfiguredRetention(discovered, { retainComboTargets: false });
-      if (!setCached(name, forCache, Date.now(), cacheGeneration, authorityIdentity)) {
-        return observed(withConfiguredRetention(configured), "degraded");
-      }
+      if (!isCurrentCacheGeneration()) return observed(withConfiguredRetention(configured), "degraded", false);
+      if (!publishCache(forCache, authorityIdentity)) return supersededSuccess(withConfiguredRetention(forCache));
       markProviderDiscoveryOk(name, live.models.length);
       return observed(withConfiguredRetention(forCache, { warnDrops: true }), "authoritative");
     }
-    if (isCurrentCacheGeneration()) {
+    if (claimPublication()) {
       markModelsFetchFailure(name, undefined, authorityIdentity);
       markProviderDiscoveryFailed(name, { reason: "provider" });
       console.warn(`[opencodex] CodeBuddy model discovery failed [${live.error}]${live.status === undefined ? "" : ` status=${live.status}`}; using stale/static catalog degradation.`);
@@ -423,13 +509,12 @@ export async function fetchProviderModelsWithAuth(
         } as CatalogModel;
       });
       const forCache = withConfiguredRetention(discovered, { retainComboTargets: false });
-      if (!setCached(name, forCache, Date.now(), cacheGeneration, authorityIdentity)) {
-        return observed(withConfiguredRetention(configured), "degraded");
-      }
+      if (!isCurrentCacheGeneration()) return observed(withConfiguredRetention(configured), "degraded", false);
+      if (!publishCache(forCache, authorityIdentity)) return supersededSuccess(withConfiguredRetention(forCache));
       markProviderDiscoveryOk(name, live.models.length);
       return observed(withConfiguredRetention(forCache, { warnDrops: true }), "authoritative");
     } catch {
-      if (isCurrentCacheGeneration()) {
+      if (claimPublication()) {
         markModelsFetchFailure(name, undefined, authorityIdentity);
         markProviderDiscoveryFailed(name, { reason: "provider" });
       }
@@ -447,19 +532,26 @@ export async function fetchProviderModelsWithAuth(
     // fingerprint so an account switch cannot observe another account's roster, even if a caller
     // bypasses the normal config mutation path that clears provider caches.
     const authorityIdentity = createHash("sha256").update(apiKey).digest("hex");
-    const fresh = getFreshCached(name, ttlMs, Date.now(), authorityIdentity);
+    const discoveryScope = `${name}\0${cacheGeneration}`;
+    // A finished run no gather has stored yet (the dashboard test stopped waiting for it) outranks
+    // a fresh cached roster; the cached roster stays as the fallback until this one is stored (#8115).
+    const unstored = uncommittedQoderDiscovery(profile, apiKey, discoveryScope);
+    const fresh = unstored ? null : getFreshCached(name, ttlMs, Date.now(), authorityIdentity);
     if (fresh) {
       return observed(withConfiguredRetention(
         applyConfigHintsToCachedModels(name, prov, fresh, contextCap, metadataModelIdCaseFold, captured.effectiveAlias, metadataConfigDir, false),
       ), "authoritative");
     }
     const scopedStale = getStaleCached(name, authorityIdentity);
-    if (isModelsFetchCoolingDown(name) && scopedStale) {
+    // A run another caller started (the dashboard test) is joined even inside the failure
+    // cooldown: its late success is what the catalog re-sync after it is waiting for.
+    if (!unstored && isModelsFetchCoolingDown(name) && scopedStale && !qoderDiscoveryJoinable(profile, apiKey, discoveryScope)) {
       return observed(withConfiguredRetention(
         applyConfigHintsToCachedModels(name, prov, scopedStale, contextCap, metadataModelIdCaseFold, captured.effectiveAlias, metadataConfigDir, false),
       ), "degraded");
     }
-    const live = await fetchQoderModels(profile, apiKey);
+    // Background discovery: waits for the full CLI bound, shared with any concurrent caller.
+    const live = unstored ?? await discoverQoderModels(profile, apiKey, discoveryScope);
     if (live.ok) {
       const discovered = live.models.map(id => ({
         id,
@@ -467,13 +559,13 @@ export async function fetchProviderModelsWithAuth(
         ...catalogHintsFromProviderConfig(name, prov, id, contextCap, metadataModelIdCaseFold, captured.effectiveAlias, metadataConfigDir, false),
       }));
       const forCache = withConfiguredRetention(discovered, { retainComboTargets: false });
-      if (!setCached(name, forCache, Date.now(), cacheGeneration, authorityIdentity)) {
-        return observed(withConfiguredRetention(configured), "degraded");
-      }
+      if (!isCurrentCacheGeneration()) return observed(withConfiguredRetention(configured), "degraded", false);
+      if (!publishCache(forCache, authorityIdentity)) return supersededSuccess(withConfiguredRetention(forCache));
+      markQoderDiscoveryCommitted(profile, apiKey, discoveryScope);
       markProviderDiscoveryOk(name, live.models.length);
       return observed(withConfiguredRetention(forCache, { warnDrops: true }), "authoritative");
     }
-    if (isCurrentCacheGeneration()) {
+    if (claimPublication()) {
       markModelsFetchFailure(name);
       markProviderDiscoveryFailed(name, { reason: "provider" });
       console.warn(`[opencodex] Qoder model discovery for "${name}" failed [${live.error}]${live.detail ? `: ${live.detail}` : ""}; using stale/static catalog degradation.`);
@@ -549,13 +641,12 @@ export async function fetchProviderModelsWithAuth(
         } as CatalogModel;
       });
       const forCache = withConfiguredRetention(result, { retainComboTargets: false });
-      if (!setCached(name, forCache, Date.now(), cacheGeneration, authorityIdentity)) {
-        return observed(withConfiguredRetention(configured), "degraded");
-      }
+      if (!isCurrentCacheGeneration()) return observed(withConfiguredRetention(configured), "degraded", false);
+      if (!publishCache(forCache, authorityIdentity)) return supersededSuccess(withConfiguredRetention(forCache));
       markProviderDiscoveryOk(name, liveResult.models.length);
       return observed(withConfiguredRetention(forCache), "authoritative");
     }
-    if (isCurrentCacheGeneration()) {
+    if (claimPublication()) {
       markModelsFetchFailure(name, undefined, authorityIdentity);
       markProviderDiscoveryFailed(name, { reason: liveResult.error === "auth" ? "provider" : "invalid_response" });
     }
@@ -608,9 +699,8 @@ export async function fetchProviderModelsWithAuth(
       // Cache the discovery-filtered roster without combo retention so a later
       // gather can re-apply the current capture's retain set on read.
       const forCache = withConfiguredRetention(result, { retainComboTargets: false });
-      if (!setCached(name, forCache, Date.now(), cacheGeneration, authorityIdentity)) {
-        return observed(withConfiguredRetention(configured), "degraded");
-      }
+      if (!isCurrentCacheGeneration()) return observed(withConfiguredRetention(configured), "degraded", false);
+      if (!publishCache(forCache, authorityIdentity)) return supersededSuccess(withConfiguredRetention(forCache));
       // Publish roster-derived state only for a discovery the cache accepted: a stale
       // in-flight capture (generation revoked by a credential/config change) must not
       // overwrite the spelling or Max-Mode evidence of the newer one.
@@ -622,7 +712,7 @@ export async function fetchProviderModelsWithAuth(
       markProviderDiscoveryOk(name, liveResult.models.length);
       return observed(withConfiguredRetention(forCache, { warnDrops: true }), "authoritative");
     }
-    if (isCurrentCacheGeneration()) {
+    if (claimPublication()) {
       markModelsFetchFailure(name, undefined, authorityIdentity);
       markProviderDiscoveryFailed(name, { reason: "provider" });
       console.warn(
@@ -637,16 +727,13 @@ export async function fetchProviderModelsWithAuth(
       "degraded",
     );
   }
-  if (prov.authMode === "oauth" && !apiKey) {
-    // No usable token (logged out, or account marked needsReauth). Still surface the
-    // configured static catalog so the GUI Models tab / rail counts are not empty —
-    // matching Cursor's !apiKey → configured degradation and fetch-failure fallback.
-    return observed(configured, "degraded");
-  }
   const cloudCodeAssist = effectiveGoogleMode(name, prov) === "cloud-code-assist";
   const project = prov.project ?? auth.oauthProjectId;
   if (cloudCodeAssist && !project) return observed(configured, "degraded");
-  const fresh = getFreshCached(name, ttlMs);
+  // WorkBuddy model entitlements belong to the captured account and tenant.
+  const catalogAuthority = name === "workbuddy-ai"
+    ? workBuddyCatalogIdentity(apiKey!, auth.workbuddy) : undefined;
+  const fresh = getFreshCached(name, ttlMs, Date.now(), catalogAuthority);
   if (fresh) {
     return observed(
       withConfiguredRetention(
@@ -655,10 +742,10 @@ export async function fetchProviderModelsWithAuth(
       "authoritative",
     ); // dedups Codex's frequent /v1/models polling within the TTL
   }
-  if (isModelsFetchCoolingDown(name)) {
+  if (isModelsFetchCoolingDown(name, undefined, undefined, catalogAuthority)) {
     // A recently-failed provider (unreachable API, missing proxy, bad key) must not re-pay the
     // fetch timeout on every catalog poll — the dashboard polls this path per page load.
-    const stale = getStaleCached(name);
+    const stale = getStaleCached(name, catalogAuthority);
     return observed(
       withConfiguredRetention(
         stale
@@ -668,10 +755,13 @@ export async function fetchProviderModelsWithAuth(
       "degraded",
     );
   }
+  if (effectiveGoogleMode(name, prov) === "vertex" && !apiKey) {
+    return observed(withConfiguredRetention(withVertexDefaultSeed(configured)), "degraded");
+  }
   // The captured request predates any refresh, so a refreshing gather rebuilds it
   // from the auth it resolved: the token and its origin, together.
   const request = resolveAuth.kind === "refreshing" && name !== "anthropic2"
-    ? captureModelsRequest(name, prov, auth.oauthApiBaseUrl)
+    ? captureModelsRequest(name, prov, auth.oauthApiBaseUrl, auth.workbuddy)
     : captured.request;
   const url = request.url;
   let headers = materializeCapturedHeaders(request, apiKey);
@@ -687,10 +777,28 @@ export async function fetchProviderModelsWithAuth(
   const urlClass = new URL(url).hostname.endsWith("aiplatform.googleapis.com")
     ? "vertex-aiplatform"
     : "provider-models";
+  const xaiOAuth = isXaiGrokOAuth(name, prov);
+  let discoveryObservation: number | undefined;
+  const canPublishDiscovery = () => isProviderDiscoveryObservationCurrent(name, discoveryObservation);
+  const vertexResponseCurrent = () => !vertexSendGuard || (vertexAuth !== undefined
+    && vertexDiscoveryAuthIsCurrent(prov, vertexAuth, headers, url));
+  const discoveryFallbackRows = (): { models: CatalogModel[]; fallback: "stale" | "configured" } => {
+    const stale = getStaleCached(name, catalogAuthority);
+    return {
+      models: withConfiguredRetention(
+        stale
+          ? withVertexDefaultSeed(applyConfigHintsToCachedModels(name, prov, stale, contextCap, metadataModelIdCaseFold, captured.effectiveAlias, metadataConfigDir, false))
+          : failedDiscoveryConfigured,
+      ),
+      fallback: stale ? "stale" : "configured",
+    };
+  };
   const failedDiscoveryFallback = (
     failure: ProviderModelDiscoveryFailure,
+    warningCondition?: ProviderModelDiscoveryWarningCondition,
   ): { models: CatalogModel[]; fallback: "stale" | "configured"; shouldLog: boolean } => {
-    if (!isCurrentCacheGeneration() || !maySendAnthropicDiscovery()) {
+    vertexResponseRevoked = !vertexResponseCurrent();
+    if (!isCurrentCacheGeneration() || !maySendAnthropicDiscovery() || vertexResponseRevoked) {
       return {
         models: withConfiguredRetention(failedDiscoveryConfigured),
         fallback: "configured",
@@ -700,19 +808,11 @@ export async function fetchProviderModelsWithAuth(
     // Decide logging BEFORE recording the new status, so we can compare against the prior one and
     // suppress an identical repeated failure (#395 log flood). The failure stays observable via the
     // discovery-status API regardless.
-    const shouldLog = shouldLogDiscoveryFailure(name, failure);
-    markModelsFetchFailure(name);
-    markProviderDiscoveryFailed(name, failure);
-    const stale = getStaleCached(name);
-    return {
-      models: withConfiguredRetention(
-        stale
-          ? withVertexDefaultSeed(applyConfigHintsToCachedModels(name, prov, stale, contextCap, metadataModelIdCaseFold, captured.effectiveAlias, metadataConfigDir, false))
-          : failedDiscoveryConfigured,
-      ),
-      fallback: stale ? "stale" : "configured",
-      shouldLog,
-    };
+    if (!canPublishDiscovery() || !claimPublication()) return { ...discoveryFallbackRows(), shouldLog: false };
+    const shouldLog = shouldLogDiscoveryFailure(name, failure, warningCondition);
+    markModelsFetchFailure(name, undefined, catalogAuthority);
+    markProviderDiscoveryFailed(name, failure, warningCondition, discoveryObservation);
+    return { ...discoveryFallbackRows(), shouldLog };
   };
   try {
     // Canonical-URL TUN transparency for Clash/Surge/Mihomo fake-IP DNS:
@@ -723,17 +823,21 @@ export async function fetchProviderModelsWithAuth(
     // name matches any baseUrl by design. Retargeted or renamed custom rows
     // fetch a different URL and keep the rejection.
     if (!maySendAnthropicDiscovery()) return observed(withConfiguredRetention(failedDiscoveryConfigured), "degraded");
-    const outboundDependencies = { isCanonicalUrl: isRegistryModelDiscoveryUrl, beforeSend: maySendAnthropicDiscovery };
+    const outboundDependencies = (requestUrl: string) => ({ isCanonicalUrl: isRegistryModelDiscoveryUrl,
+      beforeSend: () => maySendAnthropicDiscovery()
+        && (!vertexSendGuard || (vertexAuth !== undefined && vertexDiscoveryAuthIsCurrent(prov, vertexAuth, headers, requestUrl))) });
+    const antigravityObservation = cloudCodeAssist ? captureAntigravityModelObservation() : undefined;
     const res = request.method === "POST"
       ? await providerOutboundPost(name, prov, url, {
         headers,
         body: JSON.stringify({ project }),
         signal: AbortSignal.timeout(8000),
-      }, outboundDependencies)
+      }, outboundDependencies(url))
       : await providerOutboundGet(name, prov, url, {
         headers,
-        signal: AbortSignal.timeout(8000),
-      }, outboundDependencies);
+        signal: vertexDeadline ?? AbortSignal.timeout(8000),
+      }, outboundDependencies(url));
+    if (xaiOAuth) discoveryObservation = captureProviderDiscoveryObservation();
     const redirectError = await providerRedirectError(res, url);
     if (redirectError) {
       const { models, fallback, shouldLog } = failedDiscoveryFallback({ reason: "http", httpStatus: res.status });
@@ -745,10 +849,15 @@ export async function fetchProviderModelsWithAuth(
       return observed(models, "degraded");
     }
     if (!res.ok) {
-      const { models, fallback, shouldLog } = failedDiscoveryFallback({ reason: "http", httpStatus: res.status });
+      const privacyRefusal = xaiOAuth && await readXaiLegacyPrivacyError(res);
+      const { models, fallback, shouldLog } = failedDiscoveryFallback(
+        { reason: "http", httpStatus: res.status },
+        privacyRefusal ? "xai-legacy-privacy-mode" : undefined,
+      );
       if (shouldLog) {
+        const guidance = privacyRefusal ? ` ${XAI_LEGACY_PRIVACY_MESSAGE}` : "";
         console.warn(
-          `[opencodex] Provider model discovery for "${name}" failed with HTTP ${res.status} [urlClass=${urlClass}, fallback=${fallback}].`,
+          `[opencodex] Provider model discovery for "${name}" failed with HTTP ${res.status} [urlClass=${urlClass}, fallback=${fallback}].${guidance}`,
         );
       }
       return observed(models, "degraded");
@@ -757,7 +866,8 @@ export async function fetchProviderModelsWithAuth(
     const contentType = (
       res.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() || "missing"
     ).slice(0, 80);
-    const bounded = await readBoundedDiscoveryJson(res, discovery.maxResponseBytes);
+    const vertexFirstPage = vertexDeadline ? countDiscoveryResponseBytes(res) : undefined;
+    const bounded = await readBoundedDiscoveryJson(vertexFirstPage?.response ?? res, discovery.maxResponseBytes);
     if (!bounded.ok) {
       const { models, fallback, shouldLog } = failedDiscoveryFallback({ reason: "invalid_response" });
       const diagnostic = bounded.reason === "response_too_large"
@@ -785,7 +895,19 @@ export async function fetchProviderModelsWithAuth(
       return observed(models, "degraded");
     }
     if (antigravity) {
-      const upstream: CatalogModel[] = antigravity.map(model => ({
+      if (getConfigDir() !== metadataConfigDir) return observed(withConfiguredRetention(configured), "degraded");
+      // A needsReauth/replacement of the active account stops every later sibling refresh and send.
+      const activeCurrent = () => isCurrentCacheGeneration() && (!auth.oauthAccountId
+        || antigravityActiveAccountCurrent(name, auth.oauthAccountId, apiKey, auth.oauthGeneration));
+      const admitSiblings = resolveAuth.kind === "refreshing" && name === "google-antigravity"
+        && prov.authMode === "oauth" && auth.oauthAccountId
+        ? await discoverAntigravitySiblings(name, prov, auth.oauthAccountId, request, discovery.maxResponseBytes, discovery.maxModels, metadataConfigDir, activeCurrent)
+        : () => [];
+      if (!activeCurrent() || getConfigDir() !== metadataConfigDir) return observed(withConfiguredRetention(configured), "degraded");
+      const byId = new Map(antigravity.map(model => [model.id, model]));
+      for (const model of admitSiblings()) if (!byId.has(model.id)) byId.set(model.id, model);
+      const merged = [...byId.values()];
+      const upstream: CatalogModel[] = merged.map(model => ({
         id: model.id,
         provider: name,
         // Only an exact discovered wire map proves a new model's selectable effort ladder.
@@ -793,7 +915,7 @@ export async function fetchProviderModelsWithAuth(
         ...(model.effortWireModelIds ? {
           antigravityEffortWireModelIds: model.effortWireModelIds,
           suppressSyntheticMax: true,
-          defaultReasoningEffort: model.effortWireModelIds.medium ? "medium" : "high",
+          defaultReasoningEffort: discoveredAntigravityDefaultEffort(model.id, !!model.effortWireModelIds.medium),
         } : {}),
         ...(model.contextWindow ? { contextWindow: model.contextWindow } : {}),
         ...(model.inputModalities ? { inputModalities: model.inputModalities } : {}),
@@ -803,29 +925,38 @@ export async function fetchProviderModelsWithAuth(
       if (!isCurrentCacheGeneration()) {
         return observed(withConfiguredRetention(configured), "degraded");
       }
+      if (!canPublish()) return supersededSuccess(withConfiguredRetention(forCache));
       // Save exact family routes before publishing synthetic IDs. These synchronous writes
       // cannot interleave with a credential-generation change; failure keeps the prior cache.
-      registerAntigravityDiscoveredWireModels(prov.baseUrl, antigravity, {
+      registerAntigravityDiscoveredWireModels(prov.baseUrl, merged, {
         provider: name,
         cacheGeneration,
       });
       // Entitlement is per account (Claude 4.6 vs 5.5, Argon): remember what THIS account
       // lists so account selection can prefer one that serves the requested model.
-      if (auth.oauthAccountId) recordAntigravityAccountRoster(name, auth.oauthAccountId, antigravity);
-      if (!setCached(name, forCache, Date.now(), cacheGeneration)) {
-        return observed(withConfiguredRetention(configured), "degraded");
-      }
+      if (auth.oauthAccountId) recordAntigravityAccountRoster(name, auth.oauthAccountId, antigravity, Date.now(), antigravityObservation);
+      if (!publishCache(forCache, catalogAuthority)) return supersededSuccess(withConfiguredRetention(forCache));
       markProviderDiscoveryOk(name, live.length);
       return observed(withConfiguredRetention(azureMetadata ? live : forCache, { warnDrops: true }), "authoritative");
     }
-    const googleAiStudio = effectiveGoogleMode(name, prov) === "ai-studio"
-      ? extractGoogleAiStudioModelItems(bounded.value, discovery.maxModels)
-      : undefined;
-    // Native /v1beta/models wins; a google row served by an OpenAI-compatible
+    const listing = effectiveGoogleMode(name, prov) === "vertex"
+      ? await collectVertexPublisherModelPages(url, bounded.value,
+        { ...discovery, firstPageBytes: vertexFirstPage?.bytes(), signal: vertexDeadline },
+        (pageUrl, signal) => providerOutboundGet(name, prov, pageUrl, { headers, signal }, outboundDependencies(pageUrl)))
+      : { ok: true as const, value: bounded.value };
+    if (!listing.ok) {
+      const { models, fallback, shouldLog } = failedDiscoveryFallback({ reason: "invalid_response" });
+      if (shouldLog) {
+        console.warn(
+          `[opencodex] Provider model discovery for "${name}" returned an incomplete paginated listing (${listing.diagnostic}) [status=${res.status}, contentType=${contentType}, urlClass=${urlClass}, fallback=${fallback}].`,
+        );
+      }
+      return observed(models, "degraded");
+    }
+    const googleNative = extractGoogleNativeModelItems(name, prov, listing.value, discovery.maxModels);
+    // Native Google discovery wins; a google row served by an OpenAI-compatible
     // gateway keeps the generic data[] / top-level-array contract.
-    const extracted = googleAiStudio?.ok
-      ? googleAiStudio
-      : extractProviderModelItems(bounded.value, discovery);
+    const extracted = googleNative ?? extractProviderModelItems(listing.value, discovery);
     if (!extracted.ok) {
       const { models, fallback, shouldLog } = failedDiscoveryFallback({ reason: "invalid_response" });
       const diagnostic: Record<ModelDiscoveryResponseFailure, string> = {
@@ -836,10 +967,17 @@ export async function fetchProviderModelsWithAuth(
       };
       if (shouldLog) {
         console.warn(
-          `[opencodex] Provider model discovery for "${name}" ${diagnostic[extracted.reason]} [status=${res.status}, contentType=${contentType}, urlClass=${urlClass}, fallback=${fallback}].`,
+          `[opencodex] Provider model discovery for "${name}" ${diagnostic[extracted.reason]} [status=${res.status}, contentType=${contentType}, urlClass=${urlClass}, fallback=${fallback}]${extracted.reason === "invalid_shape" ? invalidModelDiscoveryHint("diagnostic" in extracted ? extracted.diagnostic : undefined, discovery.skipInvalidRows === true) : "."}`,
         );
       }
       return observed(models, "degraded");
+    }
+    // The operator opted into skipping invalid rows (#7910): say how many, once, never which.
+    const skippedInvalidRows = "skippedInvalidRows" in extracted ? extracted.skippedInvalidRows ?? 0 : 0;
+    if (shouldWarnSkippedModelRows(name, skippedInvalidRows, extracted.rawCount)) {
+      console.warn(
+        `[opencodex] Provider model discovery for "${name}" skipped ${skippedInvalidRows} invalid of ${extracted.rawCount} rows (modelDiscovery.skipInvalidRows) [status=${res.status}, urlClass=${urlClass}].`,
+      );
     }
     const items = extracted.items;
     // Ollama Cloud enrichment: /v1/models carries no per-model context or capability metadata,
@@ -898,15 +1036,22 @@ export async function fetchProviderModelsWithAuth(
         `[opencodex] Provider model discovery for "${name}" returned an authoritative empty catalog; ${droppedConfiguredIds.length > 0 ? `dropping configured model ids: ${droppedConfiguredIds.join(", ")}` : "no models will be exposed"}.`,
       );
     }
-    if (!maySendAnthropicDiscovery() || !setCached(name, forCache, Date.now(), cacheGeneration)) {
+    if (!maySendAnthropicDiscovery() || !isCurrentCacheGeneration()) {
       return observed(withConfiguredRetention(configured), "degraded");
     }
-    markProviderDiscoveryOk(name, liveModelCount);
+    if (!vertexResponseCurrent()) return observed(returned, "degraded", false);
+    if (!canPublishDiscovery()) return supersededSuccess(returned);
+    // The original caller can inspect its own rows, but a superseded revision
+    // prevents a sync or arrival-policy writer from adopting a superseded result.
+    if (!publishCache(forCache, catalogAuthority)) return supersededSuccess(returned);
+    markProviderDiscoveryOk(name, liveModelCount, discoveryObservation);
     return observed(returned, "authoritative");
   } catch (error) {
     if (error instanceof ProviderOutboundSendCancelledError) {
+      vertexResponseRevoked = !vertexResponseCurrent();
       return observed(withConfiguredRetention(failedDiscoveryConfigured), "degraded");
     }
+    if (xaiOAuth) discoveryObservation ??= captureProviderDiscoveryObservation();
     if (error instanceof ProviderOutboundPolicyError) {
       const { models, fallback, shouldLog } = failedDiscoveryFallback({ reason: "blocked" });
       if (shouldLog) {

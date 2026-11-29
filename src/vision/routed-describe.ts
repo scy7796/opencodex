@@ -27,6 +27,7 @@ import type { OcxConfig } from "../types";
 import { localAdmissionToken } from "../lib/local-destinations";
 import { localChatCompletionBaseUrl, postLocalChatCompletion } from "../lib/local-chat-completion";
 import type { DescribeOutcome, VisionSettings } from "./describe";
+import type { CapturedAdmissionPolicy } from "../types/admission-policy";
 
 export const VISION_DESCRIBE_TERMINAL_HEADER = "x-opencodex-vision-describe";
 
@@ -84,6 +85,7 @@ export async function describeImageRouted(
   settings: VisionSettings,
   abortSignal?: AbortSignal,
   baseUrlOverride?: string,
+  advisorAdmissionPolicy?: CapturedAdmissionPolicy,
 ): Promise<DescribeOutcome> {
   const invalid = validateImageUrl(imageUrl);
   if (invalid) return { text: "", error: invalid };
@@ -95,6 +97,7 @@ export async function describeImageRouted(
     timeoutMs: settings.timeoutMs,
     maxResponseBytes: MAX_ROUTED_RESPONSE_BYTES,
     headers: { [VISION_DESCRIBE_TERMINAL_HEADER]: "1" },
+    admissionPolicy: advisorAdmissionPolicy,
     abortSignal,
     baseUrlOverride,
     body: {

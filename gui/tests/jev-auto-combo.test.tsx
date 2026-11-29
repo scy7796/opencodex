@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { Window } from "happy-dom";
-import { act, useState } from "react";
+import { act, useEffect, useState } from "react";
 import type { Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import ComboWorkspace from "../src/components/ComboWorkspace";
-import { TargetEditor } from "../src/components/combo-workspace-controls";
+import { TargetEditor } from "../src/components/combo-target-editor";
 import ProviderDetails from "../src/components/provider-workspace/ProviderDetails";
 import ProviderAuthPanel from "../src/components/provider-workspace/ProviderAuthPanel";
 import { LanguageProvider } from "../src/i18n/provider";
@@ -12,6 +12,7 @@ import Combos from "../src/pages/Combos";
 import { navigateHash } from "../src/hash-routing";
 import { readModelsTab } from "../src/pages/models-tab";
 import { toPutBody, type ComboItem, type ComboTarget } from "../src/combo-workspace-data";
+import { chooseOption, selectTrigger, selectValue } from "./helpers/custom-select";
 
 const globals = ["document", "window", "navigator", "localStorage", "IS_REACT_ACT_ENVIRONMENT"] as const;
 let previousGlobals: Record<(typeof globals)[number], unknown>;
@@ -40,6 +41,77 @@ const existing: ComboItem = {
   defaultEffort: null,
   targets: [{ provider: "openai", model: "gpt-5.6-luna" }],
 };
+
+test.each([
+  { intent: "openai-first", subscriptionsOnly: false },
+  { intent: "claude-first", subscriptionsOnly: false },
+  { intent: "openai-first", subscriptionsOnly: true },
+] as const)("$intent keeps paid consent explicit (subscriptions only: $subscriptionsOnly)", async ({ intent, subscriptionsOnly }) => {
+  const providerIds = ["openai", "openai-apikey", "anthropic", "anthropic-apikey"];
+  const fixtureModels = providerIds.map(provider => ({
+    provider, id: provider.startsWith("openai") ? "gpt-fixture" : "claude-fixture",
+  }));
+  const container = document.createElement("div");
+  document.body.append(container);
+  const saved: ReturnType<typeof toPutBody>[] = [];
+  await act(async () => {
+    const { createRoot } = await import("react-dom/client");
+    root = createRoot(container);
+    root.render(<LanguageProvider><ComboWorkspace
+      combos={[existing]} providerQuotaStates={{}} models={fixtureModels}
+      providers={providerIds.map(name => ({ name, comboBilling: name.endsWith("-apikey") ? "consent" : "subscription" }))}
+      adding addIntent={intent}
+      onSave={async (item, _isCreate, _renameFrom, stored) => { saved.push(toPutBody(item, { stored })); return { ok: true }; }}
+      onRefresh={() => {}} onRemove={async () => ({ ok: true })}
+      onAdd={() => {}} onCloseAdd={() => {}} onCreated={() => {}}
+    /></LanguageProvider>);
+  });
+  const dialog = container.querySelector("dialog")!;
+  const consent = [...dialog.querySelectorAll<HTMLButtonElement>("[role=switch]")]
+    .find(button => button.textContent === "Allow paid calls from local clients")!;
+  expect(consent.getAttribute("aria-checked")).toBe("false");
+  const preview = dialog.querySelector(".cwi-preview")!;
+  expect(preview.textContent).toContain("Paid API calls need permission");
+  expect(preview.textContent).toContain("Stop at step 2.");
+  expect(preview.textContent).toContain("Not reached");
+  if (subscriptionsOnly) {
+    const subscriptionAction = [...dialog.querySelectorAll<HTMLButtonElement>("button")]
+      .find(button => button.textContent === "Subscriptions only")!;
+    await act(async () => { subscriptionAction.click(); });
+    expect(preview.textContent).not.toContain("Paid API calls need permission");
+    await act(async () => { dialog.querySelector<HTMLButtonElement>(".cwi-modal-actions .btn-primary")!.click(); });
+    expect(saved[0]?.combo.targets.map(target => target.provider)).toEqual(["openai", "anthropic"]);
+    expect(saved[0]?.combo).not.toHaveProperty("allowMeteredTargets");
+    expect(saved[0]?.combo.targets.some(target => Object.hasOwn(target, "metered"))).toBe(false);
+    return;
+  }
+  const entries = () => [...dialog.querySelectorAll<HTMLElement>(".cwi-target-entry")];
+  const down = entries()[0]!.querySelector<HTMLButtonElement>('[aria-label="Move down"]')!;
+  down.focus();
+  await act(async () => { down.click(); });
+  expect(entries()[1]!.contains(document.activeElement)).toBe(true);
+  await act(async () => { entries()[1]!.querySelector<HTMLButtonElement>('[aria-label="Move up"]')!.click(); });
+  await act(async () => { consent.click(); });
+  expect(preview.textContent).not.toContain("Paid API calls need permission");
+  const sameModel = [...dialog.querySelectorAll<HTMLButtonElement>("[role=switch]")]
+    .find(button => button.textContent === "Keep the same model on fallback")!;
+  await act(async () => { sameModel.click(); });
+  // No route lookup is available in this fixture, so the model lock is unverified.
+  expect(preview.textContent).not.toContain("Different model");
+  expect(preview.textContent).toContain("Routes have not been checked");
+  await act(async () => { sameModel.click(); });
+  expect(preview.textContent).toContain("Stop after the last target");
+  await act(async () => { dialog.querySelector<HTMLButtonElement>(".cwi-modal-actions .btn-primary")!.click(); });
+  expect(saved[0]?.combo).toMatchObject({
+    quotaOnlyFallback: true, allowMeteredTargets: true,
+    targets: (intent === "openai-first" ? providerIds : [...providerIds.slice(2), ...providerIds.slice(0, 2)])
+      .map(provider => ({
+        provider, model: fixtureModels.find(model => model.provider === provider)!.id,
+        ...(provider.endsWith("-apikey") ? { metered: true } : {}),
+      })),
+  });
+  expect(saved[0]?.combo.targets.filter(target => Object.hasOwn(target, "metered"))).toHaveLength(2);
+});
 
 beforeEach(() => {
   previousGlobals = Object.fromEntries(globals.map(key => [key, Reflect.get(globalThis, key)])) as typeof previousGlobals;
@@ -73,10 +145,42 @@ async function flush(rounds = 3) {
   });
 }
 
-function setSelect(select: HTMLSelectElement, value: string) {
-  Object.getOwnPropertyDescriptor(testWindow.HTMLSelectElement.prototype, "value")!
-    .set!.call(select, value);
-  select.dispatchEvent(new testWindow.Event("change", { bubbles: true }));
+test.each([true, false])("the Combos page offers the quota presets from the server billing classes (%s)", async withServerBilling => {
+  const { createRoot } = await import("react-dom/client");
+  const host = document.createElement("div");
+  document.body.append(host);
+  root = createRoot(host);
+  // Generic API providers: only the server classification marks two of them as subscriptions.
+  const names = ["openai", "openai-apikey", "anthropic", "anthropic-apikey"];
+  const providerBilling = Object.fromEntries(names.map(name => [name, name.endsWith("-apikey") ? "consent" : "subscription"]));
+  Object.defineProperty(globalThis, "fetch", {
+    configurable: true,
+    value: async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/combos")) return Response.json({ combos: [existing], ...(withServerBilling ? { providerBilling } : {}) });
+      if (url.endsWith("/api/config")) {
+        return Response.json({ providers: Object.fromEntries(names.map(name => [name, {
+          adapter: "openai-chat", baseUrl: `https://${name}.example/v1`, defaultModel: "fixture-model",
+        }])) });
+      }
+      if (url.endsWith("/api/models")) return Response.json(names.map(provider => ({ provider, id: "fixture-model" })));
+      if (url.endsWith("/api/provider-quotas")) return Response.json({ reports: [] });
+      throw new Error(`unexpected request: ${url}`);
+    },
+  });
+  // The page caches its data per API base, so each case uses its own.
+  const apiBase = withServerBilling ? "http://billing.test" : "http://fallback.test";
+  await act(async () => { root!.render(<LanguageProvider><Combos apiBase={apiBase} /></LanguageProvider>); });
+  await flush(6);
+  const presets = [...host.querySelectorAll<HTMLButtonElement>("button")]
+    .map(button => button.textContent?.trim())
+    .filter(text => text === "OpenAI first" || text === "Claude first");
+  expect(presets).toEqual(withServerBilling ? ["OpenAI first", "Claude first"] : []);
+});
+
+/** The Select triggers (ui.tsx) under `scope`, in document order. */
+function selects(scope: ParentNode): HTMLButtonElement[] {
+  return [...scope.querySelectorAll<HTMLButtonElement>("[role=combobox]")];
 }
 
 test("Combo workspace exposes JEV Auto and reports an existing selector collision", () => {
@@ -160,7 +264,7 @@ test("JEV target effort checkboxes persist an exact non-empty subset and reset f
 
   function Harness() {
     const [targets, setTargets] = useState(observed);
-    observed = targets;
+    useEffect(() => { observed = targets; }, [targets]);
     return (
       <LanguageProvider>
         <TargetEditor
@@ -189,8 +293,7 @@ test("JEV target effort checkboxes persist an exact non-empty subset and reset f
   expect(observed[0]?.reasoningEfforts).toEqual(["xhigh"]);
   expect(effortInputs().find(input => input.value === "xhigh")?.disabled).toBe(true);
 
-  const modelSelect = host.querySelectorAll<HTMLSelectElement>("select")[1]!;
-  await act(async () => { setSelect(modelSelect, "gpt-5.6-sol"); });
+  await chooseOption(selectTrigger(host, '[role="combobox"][aria-label="Model"]'), "gpt-5.6-sol");
   expect(observed[0]?.reasoningEfforts).toBeUndefined();
   expect(effortInputs().map(input => [input.value, input.checked])).toEqual([
     ["low", true],
@@ -334,18 +437,16 @@ test("configured JEV deep-link opens the shared editable Combo modal and submits
   expect(host.textContent).toContain("Fail-open target");
   expect([...dialog!.querySelectorAll<HTMLInputElement>(".cwi-target-entry:first-child input[data-jev-effort]")]
     .map(input => input.value)).toEqual(["medium", "high", "xhigh"]);
-  expect([...dialog!.querySelectorAll<HTMLSelectElement>('select[aria-label="Provider"]')]
-    .map(select => select.value)).toEqual(["openai", "openai", "openai"]);
+  expect([...dialog!.querySelectorAll<HTMLButtonElement>('[role="combobox"][aria-label="Provider"]')]
+    .map(select => selectValue(select))).toEqual(["openai", "openai", "openai"]);
 
   const addTarget = [...host.querySelectorAll<HTMLButtonElement>("button")]
     .find(button => button.textContent?.trim() === "Add target")!;
   await act(async () => { addTarget.click(); });
   let targetRows = host.querySelectorAll<HTMLElement>(".cwi-target-row");
   expect(targetRows).toHaveLength(4);
-  await act(async () => {
-    setSelect(targetRows[3]!.querySelectorAll("select")[0]!, "anthropic");
-  });
-  expect(targetRows[3]!.querySelectorAll("select")[1]!.value).toBe("claude-sonnet-5");
+  await chooseOption(selects(targetRows[3]!)[0]!, "anthropic");
+  expect(selectValue(selects(targetRows[3]!)[1]!)).toBe("claude-sonnet-5");
 
   const removeButtons = host.querySelectorAll<HTMLButtonElement>('button[aria-label="Remove"]');
   await act(async () => { removeButtons[2]!.click(); });
@@ -373,5 +474,5 @@ test("configured JEV deep-link opens the shared editable Combo modal and submits
       { provider: "openai", model: "gpt-5.6-sol" },
       { provider: "anthropic", model: "claude-sonnet-5" },
     ],
-  })]);
+  }, { ifAbsent: true })]);
 });

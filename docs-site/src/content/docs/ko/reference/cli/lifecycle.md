@@ -44,15 +44,29 @@ ocx start --socks5-off
 
 ### `ocx stop`
 
-실행 중인 프록시를 PID 기준으로 중지하고, PID 파일을 삭제한 뒤 기본 Codex를 복원합니다. 관리형
+감독 프로세스 없이 실행되는 Link Child는 종료 신호 처리 시 각 쓰기 직전에 연결을 재확인하고 리스너를 닫기 전에 Codex 기본 설정과 관리 Grok 설정을 복원합니다. 서비스·Desktop 감독, sibling, 재시작·재활용 인계, 부모 stop 영수증이 있으면 설정을 보존합니다. 종료 중 재시작 요청은 `409 runtime_stopping`입니다. 강제 종료는 신호 처리를 건너뛸 수 있어 부모 `ocx stop`의 복원도 필요합니다.
+
+Windows x64에서 WMI가 서비스 래퍼의 소유자를 반환하지 않으면 OpenCodex가 실행 중인 프로세스의 핸들로 Windows 계정과 생성 시각을 확인할 수 있습니다. 소유권을 확인할 수 없는 래퍼는 계속 실행됩니다. 오류가 작업 스케줄러 등록을 명시하면 `ocx service status`로 등록 상태를 확인하세요.
+
+실행 중인 프록시를 PID 기준으로 중지하고 PID 파일을 삭제합니다. 독립 실행 소유자라면 기본 Codex를 복원합니다. 관리형
 백그라운드 서비스가 설치되어 있으면 `ocx stop`이 먼저 그 서비스를 중지하므로 프록시가 다시
-올라올 수 없습니다. 웹 대시보드의 **Stop** 버튼도 같은 동작(`POST /api/stop`)을 하지만, Windows 작업 스케줄러는 예외입니다. 작업이 끝나도 래퍼가 프록시를 다시 띄울 수 있어서, 대시보드는 `respawnable_service`로 거절하고 아무것도 바꾸지 않은 채 `ocx stop` 실행을 안내합니다.
+올라올 수 없습니다. 웹 대시보드 사이드바의 프록시 레버를 끝까지 당기는 정지도 같은 동작(`POST /api/stop`)을 하지만, Windows 작업 스케줄러는 예외입니다. 작업이 끝나도 래퍼가 프록시를 다시 띄울 수 있어서, 대시보드는 `respawnable_service`로 거절하고 아무것도 바꾸지 않은 채 `ocx stop` 실행을 안내합니다.
 
 프록시가 종료된 것만으로 Codex/Grok 공유 설정 복원까지 성공했다고 판단하지 않습니다. 종료 응답이
 실패를 보고하거나, 읽을 수 없거나, 요청한 복원 처리 방식을 확인해 주지 않으면 기존 소유권·재시작
 검사를 거친 부모 CLI가 복원을 맡습니다. 이미 종료가 확인된 프로세스를 강제 종료하는 경로로는
 넘어가지 않습니다. 영수증에 근거한 지연 복원도 최종 복원과 영수증 정리를 부모가 담당하며,
 부모의 공유 설정 복원이 실패하면 종료 실패로 남기고 미완료 영수증을 보존합니다.
+
+연결된 hub 클라이언트에서는 성공한 API 종료를 포함해 `ocx stop`이 연결 소유의 Codex 라우팅, 모델 카탈로그와 Grok 설정을 보존합니다. `ocx start`는 라우팅을 다시 주입하지 않고 보존한 설정으로 서비스를 재개합니다. Codex를 자체 계정으로 돌리려면 `ocx disconnect`를, 이미 기본 라우팅으로 복원했다면 다시 연결하려고 `ocx sync --restart-codex`를 실행하세요.
+
+Remote Link Child를 명시적으로 중지하면 공유 설정 복원에 성공한 경우 기본 Codex 라우팅, 카탈로그와 백업된 재개 이력 메타데이터를 복원하고 관리형 Grok 설정을 제거합니다. 저장된 Home 연결은 유지하며 `ocx disconnect`로 제거할 수 있습니다. Codex에서 Home을 다시 쓰려면 `ocx start`(서비스가 설치되어 있으면 `ocx service start`) 후 `ocx sync --restart-codex`를 실행하세요. 시작만으로 라우팅을 다시 적용하지 않으며, sync는 Grok 블록을 다시 만들지 않습니다.
+
+서비스 중지 전에 연결 소유권을 확인할 수 없으면 종료 API는 HTTP 409와 `sharedTeardown: "refused"`를 반환하고 프록시와 서비스 관리자를 실행 상태로 둡니다. 진행 중인 연결 또는 연결 해제가 끝난 뒤 다시 시도하세요.
+
+연결된 클라이언트를 중지할 때는 보호된 로컬 런타임 기록과 리스너의 신원 증명을 대조합니다. 클라이언트 리스너와 일반 프록시 모두 이 검증이 필요하며, 일반 프록시는 인증된 조회로 설정 보존 기능도 확인합니다. 오래되었거나 검증할 수 없는 런타임은 서비스나 프로세스를 중지하기 전에 거절합니다. 런타임을 관리하는 앱이나 서비스에서 업데이트·재시작한 뒤 다시 시도하세요.
+
+이미 중지된 클라이언트는 서비스 관리자가 비활성이고 알려진 로컬 주소에 런타임이 없음을 확인한 뒤 정상적인 미실행 결과를 반환합니다.
 
 ### `ocx restart`
 
@@ -114,6 +128,16 @@ dedicated-provider history도 포함됩니다. 상태를 백업하고 이 전체
 복원 단계가 모두 성공했을 때만 opencodex 로컬 설정을 제거합니다. `remove`는 `uninstall`의
 별칭입니다. 설정 정리에는 새 설치로 만들어진 소유권 메타데이터가 필요하며, 오래된 디렉터리나
 공유 디렉터리는 그대로 남깁니다.
+
+`ocx uninstall`을 root 권한이나 관리자 권한으로 상승된 Windows 프롬프트에서 실행하면, 먼저 다른 계정이
+설정 디렉터리, 그 상위 디렉터리, 그 안의 어떤 디렉터리도 변경할 수 없는지, 그리고 설정 디렉터리 안의 링크가 그 밖을
+가리키지 않는지(Windows에서는 링크가 전혀 없는지) 확인합니다. 어느 하나라도 맞지 않으면 아무것도 바꾸기 전에 중단하고 이유를 알려 줍니다. 설정 디렉터리를
+소유한 계정으로 `sudo`나 관리자 권한 없이 `ocx uninstall`을 실행하거나, 해당 디렉터리를 그 계정만 쓸 수 있도록
+제한하고 그런 링크를 제거한 뒤 다시 실행하십시오. 권한 상승 여부를 확인할 수 없는 Windows ARM64에서도 같은 확인을
+적용하며, 확인을 마칠 수 없으면 opencodex를 중지한 뒤 설정 디렉터리를 직접 제거하십시오.
+
+설정 디렉터리 안에서 상위 디렉터리가 링크(심볼릭 링크 또는 정션)인 기록된 항목은 그대로 두고 남은 경로로 표시하며,
+실행은 부분 제거로 끝납니다. 그 링크를 실제 디렉터리로 바꾸거나 제거한 뒤 `ocx uninstall`을 다시 실행하면 마무리됩니다.
 
 ## 상태 및 헬스
 
@@ -209,13 +233,23 @@ ocx status --json
 
 인증이 필요 없는 `GET /readyz` 엔드포인트로 동기화 후 준비 상태를 확인합니다. 준비되면 `200`,
 `pending` 또는 종단 상태인 `failed`이면 `Retry-After: 1`과 함께 `503`을 반환합니다. HTTP의 정제된
-식별 필드는 `{service, version, uptime, pid, port, status, protocol, minimumClientProtocol, managementUrl}`입니다. `protocol`은 허브의 현재 원격 프로토콜, `minimumClientProtocol`은 호환되는 최소 클라이언트 프로토콜, `managementUrl`은 브라우저에서 보이는 표준 관리 origin입니다. `/readyz`가 없는 이전 프록시는
+식별 필드는 `{service, version, uptime, pid, port, status, protocol, minimumClientProtocol, managementUrl, features}`입니다. `protocol`은 허브의 현재 원격 프로토콜, `minimumClientProtocol`은 호환되는 최소 클라이언트 프로토콜, `managementUrl`은 브라우저에서 보이는 표준 관리 origin입니다. `/readyz`가 없는 이전 프록시는
 `unreachable`로 fail-closed하며, `/healthz`는 준비 상태가 아닌 별도의 liveness 확인입니다. 기본값은 한 번의
 probe이며, `--wait`는 준비 또는 timeout까지 polling하지만 종단 `failed`를 확인하면 즉시 종료합니다.
 기본 timeout은 45초이며, `--timeout <seconds>`는 `--wait`와 함께 써야 하고 양의 정수인 1~300초 범위를 받습니다. CLI JSON은
 `{ready, status, pid, port}`를 출력하며 `status`는 `ready`, `pending`, `failed`,
 `unreachable` 중 하나입니다. 종료 코드는 ready가 0, not-ready/pending/failed/timeout/unreachable이
 1, 잘못된 인수가 64입니다.
+
+프록시 시작 로그에 Codex 홈 디렉터리가 없다고 나오면 Codex를 한 번 실행하거나 `CODEX_HOME`을 Codex가 이미 초기화한 디렉터리로 지정한 다음 `ocx sync`를 실행하세요. 동기화에 성공하면 라우팅이 복구됩니다. `failed`는 현재 프로세스의 시작 결과이므로 프록시를 재시작한 뒤 `ocx ready`로 새 프로세스의 준비 상태를 확인하세요.
+
+CLI로 설치한 서비스에서는 등록된 `CODEX_HOME`과 `OPENCODEX_HOME`을 사용하세요. 구버전 서비스 정의에 두 경로가 빠져 있다면 같은 설정으로 `ocx service repair`를 한 번 실행하세요. 필요하면 Codex 홈을 초기화하고 `ocx sync` 후 서비스를 재시작하세요. 데스크톱 앱이 관리하는 프록시는 앱에서 재시작하세요.
+
+CLI 서비스를 다른 기존 Codex 홈으로 옮기려면 원래 설정으로 `ocx service uninstall`을 실행하세요. 서비스는 제거됐는데 네이티브 Codex 복원에 실패했다면 표시된 오류를 해결하고 같은 설정으로 `ocx restore`를 실행하세요.
+
+Windows에서 복원 실패로 정리 대기 기록이 남았다면, 홈을 바꾸기 전에 기존 서비스를 관리하던 설치본에서 원래 홈 설정으로 `ocx stop`을 실행하세요. 이 기록이 남아 있으면 `ocx update`가 패키지 교체를 거부합니다.
+
+제거와 복원이 모두 성공하면 `OPENCODEX_HOME`을 유지하고 새 `CODEX_HOME`을 선택한 뒤 원래 백엔드와 옵션으로 `ocx service install`을 실행하세요. 새 설정에서 `ocx sync`를 실행하고 `ocx ready`로 확인하세요. 시작에 실패했다면 위의 복구 절차를 따르세요.
 
 ### `ocx doctor`
 
@@ -236,7 +270,13 @@ single-flight/lock 파일을 만들 수 있는지, 건강하지 않은 OAuth 또
 
 ## 카탈로그 동기화
 
-### `ocx sync [--restart-codex] [--restart-app-server-only]`
+### `ocx sync [--expect-link <linkId> | --expect-hub-key <apiKeyId>] [--local-only] [--json] [--restart-codex] [--restart-app-server-only] [--child <linkId>]... [--restart-children[=app-server] | --restart-children=codex --yes]` <span id="ocx-sync---restart-codex---restart-app-server-only"></span>
+
+Remote Link Home에서는 최신 카탈로그가 성공적으로 커밋된 뒤 `ocx sync`가 조건을 충족하는 연결된 Child에도 동기화를 전파합니다. `--local-only`는 이 전파를 끕니다. `--json`은 Home 결과와 각 Child의 상태를 담은 단일 `ocx.sync.fanout/1` 문서를 출력하며, 건너뛴 연결된 Child에는 이유와 조치 방법(`hint`)을 표시합니다. Home 자체의 종료 코드가 0이 아니면 그 코드를 그대로 반환합니다. Home이 성공한 경우 연결된 Child의 동기화를 건너뛰거나 Child 실패, 시간 초과 또는 링크 저장소를 읽을 수 없는 경우 종료 코드 6을 반환합니다. 클라이언트 주도 링크와 `--local-only` 등 의도적으로 건너뛰는 경우는 기존 종료 동작을 유지합니다. 링크 저장소를 읽을 수 없으면 텍스트 모드에서 경로가 없는 오류를 출력합니다. 코드 7은 업데이트 진행 중을 위해 예약되어 있습니다. JSON 모드에서 Home 동기화가 예외를 던져도 stdout에는 결과 문서 하나만 출력하고 stderr에는 안전하게 변환된 진단을 출력합니다. `--child`로 제외한 링크(`not-selected`)와 Child 작업이 진행 중인 Child(`child-busy`)도 의도적으로 건너뛴 경우이므로 종료 코드 6이 되지 않습니다. 요청한 Child 재시작이 확실히 이루어지지 않으면 종료 코드 6을 반환합니다.
+
+전파는 `--restart-children`(app-server) 또는 `--restart-children=codex --yes`(Codex 데스크톱 앱. 진행 중인 대화가 끝나며 해당 컴퓨터에 로그인된 데스크톱 세션이 필요합니다)를 지정하지 않는 한 Child의 Codex 재시작을 요청하지 않습니다. Home은 선택한 각 Child를 먼저 동기화하고, 그 Child의 활동을 다시 읽은 뒤에야 두 번째 고정 대상 동기화로 재시작을 보냅니다. 그 순간 모델 요청을 중계 중인 Child(`restart-skipped:link-active`), 활동을 읽을 수 없는 Child(`restart-skipped:activity-unknown`), Windows Child(`restart-skipped:windows`), `ocx-child`(`restart-unsupported:ocx-child`)에서는 동기화는 하되 재시작만 건너뛰고 종료 코드 6으로 끝납니다. Child 종류가 기록되지 않은 링크도 두 번째 동기화에서 재시작 플래그를 받으며, Home은 이를 통해 그 Child가 `ocx-child`를 실행한다는 것을 알게 됩니다. `ocx-child`는 이 플래그를 무시합니다. 재시작을 보내지 못했거나 보냈지만 결과를 알 수 없으면 해당 Child 행은 `restart-not-run` 또는 `restart-result-unknown`이 되고 종료 코드도 6입니다. `ocx link restart-codex`와 마찬가지로 이 보호는 최선의 노력이며, 활동을 읽은 뒤 재시작 전에 시작된 요청은 끊길 수 있습니다. `--child <linkId>`(반복 가능)를 지정하면 그 링크에만 전파하고 나머지는 `not-selected`로 보고합니다. `ocx link update` 같은 Child 작업이 진행 중인 Child는 `child-busy`로 건너뜁니다. 다만 Child의 고정 대상 동기화는 변경된 Home 설정을 적용한 뒤 자체 OpenCodex 클라이언트 런타임을 재시작할 수 있습니다. Home이 시간 초과로 로컬 SSH 프로세스를 중지하더라도 이미 시작된 원격 동기화는 Child에서 계속될 수 있습니다.
+
+> **Remote Link Child:** 전체 `ocx` Child에서는 `ocx sync`가 Home의 Codex 설정도 적용하며, 클라이언트 런타임이 그 적용보다 먼저 시작되었으면 재시작 플래그 없이도 재시작하고 실패하더라도 이전 런타임이 계속 서비스한 채 0이 아닌 코드로 끝납니다. 경량 `ocx-child` 호스트에서는 `ocx-child sync`가 릴레이가 없을 때 `ocx-child serve`를 시작하고 `runtimeStartedAt < lastApplyAt`이면 교체하며 `stale`이 아닌 동기화에서 최선을 다해 parity를 보고합니다(교체 실패 시 이전 릴레이가 멈춘 상태로 0이 아닌 코드로 끝나며, Codex 데스크톱 앱과 장기 실행 `app-server` 프로세스는 별도로 재시작해야 합니다). Child의 `ocx status --json`(또는 `ocx-child status --json`)과 Home의 `ocx link status --json` 필드는 [Remote Link apply parity](/reference/cli/lifecycle/#remote-link-apply-parity)(영문)를 참고하세요. Home에서는 `ocx link check (--link-id <id> | --all)`가 SSH로 `ocx update --plan`을 실행해(Child마다 60초, 설치는 바꾸지 않음) Home이 추가한 각 Child의 설치 버전과 업데이트 경로를 읽고, `ocx link status --json`은 각 행에 `child` 블록을 추가합니다. 자세한 내용은 [Child install, catalog and activity](/guides/remote-link/#child-install-catalog-and-activity)(영문)를 참고하세요. `ocx link sync`, `ocx link restart-codex --yes`, `ocx link update --yes`는 이 Child들에서 동기화, Codex 재시작, 업데이트 작업을 실행하고 `ocx.link.child-job/1` 문서를 출력합니다. 자세한 내용은 [Operating Children from the Home](/guides/remote-link/#operating-children-from-the-home)(영문)를 참고하세요. `ocx link policy`는 Home의 Child 정책을 읽거나 바꿉니다. 카탈로그 자동 전파는 기본으로 켜져 있으며 Home 카탈로그가 바뀌면 대상 Child를 SSH로 동기화합니다. 자세한 내용은 [Automatic catalog fan-out and the Child policy](/guides/remote-link/#automatic-catalog-fan-out-and-the-child-policy)(영문)를 참고하세요.
 
 재시작 플래그를 명시하면 카탈로그와 캐시 바이트가 같아도 `config.toml` 변경이 성공적으로 커밋된 뒤 재시작합니다. 설정만 다루는 작업이 변경 없음, 거부, 사전 검증 또는 롤백으로 끝나면 재시작하지 않습니다. 재시작 플래그가 없으면 sync는 Codex를 자동으로 재시작하지 않습니다.
 
@@ -261,6 +301,8 @@ app-server / code-mode-host 프로세스에만 `SIGTERM`을 보내고 데스크�
 
 명령을 Codex 앱 안에서 실행하면 재시작은 분리된 helper에 넘기고, 이 세션은 앱과 함께
 종료됩니다.
+
+**대상을 고정한 동기화.** `ocx sync --expect-link <linkId>`(Remote Link Child)와 `ocx sync --expect-hub-key <apiKeyId>`(hub 클라이언트)는 이 머신이 여전히 그 링크나 그 키로 연결되어 있을 때만 동기화합니다. 그렇지 않으면 아무것도 바꾸지 않고 로컬 공급자도 동기화하지 않으며, 종료 코드 5로 끝나고 stderr 마지막 줄에 `{"phase":"child_link_mismatch"|"hub_client_mismatch","reason":...}`를 출력합니다. 형식이 잘못되었거나 반복된 플래그는 종료 코드 2로 끝납니다. 자세한 내용은 [영어 레퍼런스](/reference/cli/lifecycle/#sync-only-from-the-expected-home---expect-link-and---expect-hub-key)를 참고하세요.
 
 ### `ocx sync-cache [--restart-codex] [--restart-app-server-only]`
 
@@ -308,6 +350,12 @@ macOS에서 launchd는 대신 설치 또는 repair 때 선택한 패키지 내�
 이는 가변 PATH shim이 이후 재시작에서 서비스 API 토큰과 구성된 프록시 환경을 받지 못하게 합니다.
 버전 관리자 설치를 업그레이드한 뒤에는 서비스를 재시작하기 전에 `ocx service repair`를 실행해
 해당 경로를 새로 고치세요.
+
+macOS 에이전트는 `ProcessType=Interactive`를 사용하여 기본 daemon의 CPU 및 I/O 제한을 피하고 부하 중에도 상태 확인에 응답합니다. 기존 설치를 업그레이드한 후 `ocx service repair`를 실행하면 이 정책도 적용됩니다.
+
+정의의 로드를 확인하지 못하면 토큰이 바뀌어도 다음 복구까지 미확인 상태를 유지합니다. 등록 재시도는 최초 launchd 상태 확인이 가능할 때만 수행하며 GUI 로그인 세션이 필요할 수 있습니다. 성공적으로 생성한 원래 백업은 bootstrap 수락과 일치하는 작업의 확인이 모두 완료될 때까지 보존합니다. 백업 생성은 최선형 작업이며 새 설치에는 이전 정의가 없습니다.
+
+최초 launchd 상태를 확인할 수 없으면 새 plist나 백업을 쓰기 전에 repair가 실패합니다. 변경한 정의의 bootstrap이 거부되고 상태 확인이 가능하면 이전 정의의 복원을 시도합니다. bootstrap 직후의 확인에서 상태를 읽을 수 없으면 추가 제거나 복원을 수행하지 않습니다. bootstrap이 수락되면 미검증 재로드로 경고하고, 거부되면 실패합니다. 정의가 변경되지 않은 경우 복구 kickstart가 성공한 뒤 다음 상태 확인이 불가능하면 작업을 다시 제거할 수 있습니다. 재시도 전에 `launchctl print gui/$(id -u)/com.opencodex.proxy`로 확인하십시오. 새 설치는 고아 복구 파일을 삭제하고 전체 제거는 plist가 없어도 이를 삭제합니다. 새 설치의 복구 파일 정리, 대기 마커 삭제 및 제거 정리에서는 이미 없는 파일만 무시합니다. 그 외 오류는 실패로 보고하고 설치 상태를 삭제하지 않습니다. 검증된 복구가 설치 상태를 쓴 후의 `.prev` 백업 삭제는 최선형 작업이며, 이 삭제 실패는 복구의 성공 결과를 바꾸지 않습니다.
 
 이 변경 이전에 설치된 정의는 여전히 이전 버전 경로를 지니고 스스로 마이그레이션할 수 없습니다.
 이전 실행 파일이 삭제되면 이를 고칠 opencodex 코드가 실행되지 않습니다. 업그레이드 후
@@ -433,7 +481,7 @@ Windows 상태 트레이 아이콘을 설치하고 제어합니다. Windows 로�
 ### `ocx gui`
 
 프록시가 실행 중이 아니면 자동으로 시작하면서 [웹 대시보드](/guides/web-dashboard/)를
-`http://localhost:<port>`에서 엽니다. 허브에서 관리 리스너를 켜 두면 `http://127.0.0.1:<관리 포트>`에서 엽니다.
+`http://127.0.0.1:<port>`에서 엽니다. 허브에서 관리 리스너를 켜 두면 `http://127.0.0.1:<관리 포트>`에서 엽니다.
 
 ## 업데이트
 
@@ -454,6 +502,8 @@ Unix 전용 검사를 명시적으로 건너뜁니다. 검사에 실패하면 �
 업데이트를 중단합니다. 그 다음 실행 중인 프록시가 있으면 파일을 교체하기 전에 중지합니다. 설치된
 서비스는 자동으로 다시 빌드해 시작하며, 포그라운드 설치에서는 다음 단계로 `ocx start`를 출력합니다.
 대시보드 업데이트 기록은 저장 전에 프로필/캐시 경로와 UID/GID 값을 가립니다.
+
+프리뷰 버전의 이름은 `X.Y.Z-preview.<date>` 또는 `X.Y.Z-preview.<date>.<attempt>`입니다(예: `2.100.6-preview.20261119.1`). 시도는 해당 날짜의 게시 차수입니다. preview 채널에서는 프리뷰 버전을 기본 버전, 날짜, 시도 순으로 비교하며, 시도가 없는 버전은 시도 0으로 봅니다. 어느 채널에서든 안정 릴리스는 기본 버전이 프리뷰보다 높을 때만 프리뷰 설치에 제안되고, 안정 채널은 프리뷰 버전을 제안하지 않습니다. 이 규칙은 업데이트 확인, 알림, 대시보드의 업데이트 제안에 적용됩니다. `ocx update` 자체는 선택한 태그가 가리키는 버전이 설치된 버전과 다르면 그 버전을 설치하므로, 프리뷰 설치에서 `ocx update --tag latest`를 실행하면 기본 버전이 더 높지 않아도 현재 안정 릴리스로 바뀝니다.
 
 ```bash
 ocx update

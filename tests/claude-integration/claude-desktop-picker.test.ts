@@ -15,8 +15,10 @@ import { createCertificateAuthority } from "../../src/claude/intercept/local-ca"
 import { PICKER_CA_COMMON_NAME, PICKER_HOST } from "../../src/claude/intercept/picker-ca";
 import { memoryPickerCaStore } from "../helpers/picker-ca-store";
 import type { OcxConfig } from "../../src/types";
+import { isolateClientLifecycleLock } from "../helpers/client-lifecycle-lock";
 
 let root = "";
+let lifecycleLock: ReturnType<typeof isolateClientLifecycleLock>;
 
 function config(extra: Partial<OcxConfig> = {}): OcxConfig {
   return {
@@ -136,8 +138,11 @@ function controllerFor(options: {
   });
 }
 
-beforeEach(() => { root = mkdtempSync(join(tmpdir(), "ocx-picker-controller-")); });
-afterEach(() => { rmSync(root, { recursive: true, force: true }); });
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), "ocx-picker-controller-"));
+  lifecycleLock = isolateClientLifecycleLock(root);
+});
+afterEach(() => { lifecycleLock.restore(); rmSync(root, { recursive: true, force: true }); });
 
 test("enable orders trust, fresh recheck, profile, and rearm", async () => {
   const events: string[] = [];
@@ -180,7 +185,7 @@ test("independent preconditions refuse before writing the preference", async () 
     persistPreference: () => { throw new Error("must not persist"); },
     proxyPort: () => 10201,
     configDir: root,
-    platform: "linux",
+    platform: "freebsd",
     applyProfile: (() => ({ ok: true, changed: true, path: "" })) as never,
     removeProfile: (() => ({ ok: true, changed: false })) as never,
     inspectProfile: (() => ({ kind: "absent" })) as never,
@@ -276,12 +281,12 @@ test("caller-added trust is compensated on an early refusal", async () => {
 });
 
 test("offline status explains why a picker cannot run", () => {
-  expect(offlinePickerStatus(config(), "linux")).toMatchObject({ reason: "unsupported_platform", effective: false, supported: false });
+  expect(offlinePickerStatus(config(), "freebsd")).toMatchObject({ reason: "unsupported_platform", effective: false, supported: false });
   expect(offlinePickerStatus(config({ claudeCode: { desktopMode: "gateway" } }), "darwin").reason).toBe("not_first_party");
 });
 
 test("offline cleanup reports residual work", async () => {
-  const result = await removeDesktopPickerArtifacts({ configDir: root, platform: "linux", security: async () => ({ code: 1, stdout: "", stderr: "" }) });
+  const result = await removeDesktopPickerArtifacts({ configDir: root, platform: "freebsd", security: async () => ({ code: 1, stdout: "", stderr: "" }) });
   expect(result.ok).toBe(true);
 });
 

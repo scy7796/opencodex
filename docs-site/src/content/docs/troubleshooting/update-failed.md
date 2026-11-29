@@ -20,7 +20,14 @@ and, afterwards, a folder next to the package that cannot be deleted because `bu
 The updater stops the proxy, installs the new version into a separate staging folder, checks it,
 and only then swaps it in. When the install step fails, the swap never happens: the previous version
 stays installed and runnable, and the updater restarts the previous background service (or the
-previous proxy) before it exits. You do not need to reinstall to get back to a working proxy.
+previous proxy) before it exits, when ownership and service-home checks authorize recovery.
+
+If the initial service-home check is inconclusive, for example because Bun is missing or a service
+query fails, the updater can replace an idle package without stopping or restarting the proxy.
+A successful package-only update prints a manual restart hint and explains that service ownership
+could not be verified. Check `ocx service status` and the registered installation before restarting.
+Changes in authority, unknown durable runtime ownership, Desktop supervision, a live package
+runtime or an unresolved teardown receipt still block package replacement; an inconclusive check is not permission to control them.
 
 Check that with:
 
@@ -33,6 +40,25 @@ The dashboard job only records the exit status, because the installer's own outp
 paths. Running `ocx update` in a terminal shows the step that failed and the next step to take.
 
 ## Finish the update
+
+### If npm staging times out
+
+On Windows, the npm-backed `ocx update` staging install has a three-minute budget. A timeout reports
+`ETIMEDOUT` with that budget. On Windows, the updater terminates the installer's entire
+process tree and confirms its exit before removing the stage and recovering the previous
+service. It does not continue extracting into a deleted stage after recovery starts.
+
+If installer exit cannot be confirmed, the update fails and keeps the staging folder and
+its ownership marker. Confirm that no installer or OpenCodex process runs from that folder
+before removing it. A retained folder does not prevent another update attempt; a leftover update marker can, see [If every update and sync says update-in-flight](#if-every-update-and-sync-says-update-in-flight).
+
+Check your registry connection if the install repeatedly exceeds the budget, then retry
+`ocx update`. Increasing the budget is not needed to clean up a timed-out install safely.
+
+This process-tree exit guarantee applies to Windows npm updates. POSIX retains its existing
+timeout handling; complete-tree timeout cleanup remains open there.
+
+### Retry or reinstall
 
 1. Close anything that may still run OpenCodex files: the Codex app, terminals that started
    `ocx` or `bunx`, and the OpenCodex tray. A running `bun.exe` or `bunx.exe` keeps its files
@@ -71,6 +97,43 @@ ownership marker. Delete a leftover only after confirming that no OpenCodex proc
 
 If a folder will not delete, a process is still running from it. Signing out or restarting Windows
 releases the lock.
+
+## If every update and sync says update-in-flight
+
+If every `ocx update` and `ocx sync` fails with `update-in-flight`, even after waiting, restarting
+the service or rebooting, an interrupted update may have left its marker behind
+([#8524](https://github.com/lidge-jun/opencodex/issues/8524)). The marker is
+`update-orchestrated.json` in the OpenCodex home (`%USERPROFILE%\.opencodex` on Windows,
+`~/.opencodex` elsewhere).
+
+Current releases record the Windows installer's supervisor in the marker. The marker then clears
+by itself once the 15-minute fence has passed and that supervisor and the launcher are gone.
+Releases up to 2.100.x did not record the supervisor. A marker they left after an interrupted
+update (a closed console, Ctrl+C, Task Manager, sleep or power loss) cannot be checked, so it never
+clears by itself. When that is the cause, `ocx update` and `ocx sync` in a terminal print the
+marker's path and the rename command after `update-in-flight`. The dashboard, Desktop and Remote
+Link only report `update-in-flight`, so run `ocx update` in a terminal to see the guidance.
+
+Before you rename the marker, make sure no update is running:
+
+1. No `ocx update` or dashboard update is in progress in another window.
+2. No `npm`, `pnpm` or `bun` global install is running. On Windows, check Task Manager for
+   `node.exe` running npm and for a `powershell.exe` whose command line contains `npm-install-job.ps1`.
+3. Then rename the marker (renaming keeps a copy) and run `ocx update` again:
+
+   ```bat
+   ren "%USERPROFILE%\.opencodex\update-orchestrated.json" update-orchestrated.json.stale
+   ```
+
+   ```bash
+   mv -n ~/.opencodex/update-orchestrated.json ~/.opencodex/update-orchestrated.json.stale
+   ```
+
+Use the exact path the error prints if `OPENCODEX_HOME` points somewhere else. If that path contains
+characters a shell could expand or interpret, or on Windows anything other than plain ASCII, the error names the file
+without a command; rename it by hand. A marker that is
+still inside its fence, or whose recorded process is still running, does not print this guidance.
+In that case, wait or let the running update finish.
 
 ## If the update reports an UNSUPERVISED proxy
 
@@ -125,14 +188,50 @@ Then run `ocx update` again. If `ENOTDIR` persists after the check passes, open 
 full terminal output of `ocx update` and the output of `npm config get prefix` and
 `npm config get cache`.
 
+## If a pnpm update says the path looks like a pnpm global store
+
+pnpm 11 and 12 install global packages as a link into the pnpm store (for example
+`~/Library/pnpm/store/v11/links/...` on macOS or `~/.local/share/pnpm/store/v11/links/...`
+on Linux). The updater accepts such an install only when pnpm itself names the store it uses: it runs
+`pnpm store path` for your pnpm home and checks that the installed package lies inside that store.
+A store-like path, marker files or `.modules.yaml` are never enough on their own.
+
+If that check cannot be made when the updater first identifies your install, the update stops before
+it installs or removes anything (pnpm's store query itself may create an empty store folder). The
+message includes `this install's path looks like a pnpm global store`
+and then the command to run instead. The updater repeats the store check after `pnpm add`; if pnpm's
+store answer no longer passes at that point, the update stops without a rollback, because the updater
+can no longer confirm which store a rollback would write to. Check `ocx --version`, then use the
+pnpm command below.
+
+Common causes:
+
+- pnpm is older or newer than the versions whose store behavior was checked (11 and 12). Run
+  `pnpm --version`.
+- `PNPM_HOME`, or a folder above it, is a symbolic link, or pnpm prints a store path that is
+  not a single absolute `v<N>` folder.
+- On Windows, the pnpm home, the global folders or the store path contain one of `"%!^&|<>`, which
+  cmd.exe cannot pass to pnpm safely.
+- The global group sits under a folder whose name merely looks like a store (a `v<N>/links`
+  folder, or pnpm's `files` and `index` markers) without being the store pnpm reports.
+
+In each case, update with pnpm itself and then restart the proxy:
+
+```bash
+pnpm add -g @bitkyc08/opencodex@latest
+```
+
+A default pnpm 11 or 12 setup passes this check and updates normally with `ocx update`.
+
 ## Desktop app update stalls or fails on "Installing update…"
 
 In the OpenCodex desktop app, **Install update** downloads the installer from GitHub
-Releases before replacing the app and restarting. A failed download or installation with
-a known version shows a manual-download hint and a link to that version's release page.
+Releases and verifies its signature. The update window reports whether verification failed,
+the runtime could not stop or be identified, another stop is in progress, or the platform
+installer failed. If the window times out, check the update status before retrying.
 
-If `Installing update…` stalls or times out, GitHub release downloads may be slow or
-blocked by your network. Use the release link in the error, or find the same version on
+If the package download fails, the window links to the offered version when it is known.
+Use that link, or find the same version on
 the [OpenCodex releases page](https://github.com/lidge-jun/opencodex/releases), and download
 the installer for your operating system and architecture. Preview versions have their own
 release pages; choose the version the app offered.
@@ -153,3 +252,9 @@ Before running the installer, stop the proxy through its owner and confirm it ha
    Wait for the owning app and proxy to exit before installing.
 
 Run the downloaded installer, then reopen the desktop app or restart the owning service.
+
+On Windows, `"C:\Program Files\OpenCodex\ocx.exe" update --desktop` (from an elevated
+terminal signed in as the account that runs OpenCodex, adjusting the folder to your installation) performs the same verified download and a
+silent install without the app window, then restarts the proxy into the new version. If you
+already ran an MSI by hand and `ocx status` warns that the installed version is newer than the
+running proxy, the same command restarts that old proxy without reinstalling.

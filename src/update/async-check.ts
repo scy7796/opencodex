@@ -1,4 +1,5 @@
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import type { ChildProcessWithoutNullStreams } from "node:child_process";
+import { probeSpawn } from "./mutation-guard.mjs";
 import { unprivilegedOwnershipMutationEnvironment } from "../service/ownership-mutation-lease.mjs";
 import { PKG, registrySpawnTarget, type Channel, type Installer } from "./index";
 import type { PnpmGlobalOwner } from "./pnpm-global-install.mjs";
@@ -40,11 +41,11 @@ export async function pnpmOwner(deps: PnpmOwnerDeps = {}): Promise<PnpmGlobalOwn
 
 export interface AsyncLookupDeps {
   ownerFn: () => Promise<PnpmGlobalOwner | null>;
-  spawnFn: typeof spawn;
+  spawnFn: typeof probeSpawn;
   deadlineMs?: number;
 }
 
-const defaultDeps: AsyncLookupDeps = { ownerFn: pnpmOwner, spawnFn: spawn };
+const defaultDeps: AsyncLookupDeps = { ownerFn: pnpmOwner, spawnFn: probeSpawn };
 
 export async function latestVersionAsync(
   channel: Channel,
@@ -102,7 +103,7 @@ export async function latestVersionAsync(
       const value = stdout.trim();
       finish(!failed && code === 0 && (channel === "latest"
         ? /^\d+\.\d+\.\d+$/.test(value)
-        : /^\d+\.\d+\.\d+(?:-preview\.\d+)?$/.test(value))
+        : /^\d+\.\d+\.\d+(?:-preview\.\d+(?:\.\d+)?)?$/.test(value))
         ? value : null);
     });
     const timer = setTimeout(() => {

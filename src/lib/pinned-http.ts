@@ -20,6 +20,8 @@ export class PinnedHttpError extends Error {
 export interface PinnedHttpRequestOptions {
   headers?: HeadersInit;
   maxBytes?: number;
+  /** Opt in to streaming 4xx/5xx bodies, bounded on the wire and after decoding. */
+  maxErrorBytes?: number;
   /** Optional deadline for establishing the TCP connection and, for HTTPS, completing TLS. */
   connectTimeoutMs?: number;
   /** Optional deadline from connection establishment until response headers arrive. */
@@ -61,6 +63,7 @@ function decodedBody(
   maxBytes: number | undefined,
   context: string,
   release: () => void,
+  setBackpressure: (paused: boolean) => void,
 ): ReadableStream<Uint8Array> {
   // Interposed purely to attribute failures. Once bytes enter the decompressor, a transport
   // error and a corrupt trailer are indistinguishable from the far side of the pipe.
@@ -95,6 +98,7 @@ function decodedBody(
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
       try {
+        setBackpressure(false);
         const next = await reader.read();
         if (next.done) {
           controller.close();
@@ -105,6 +109,9 @@ function decodedBody(
           throw new PinnedHttpError("output_byte_limit", `${context} exceeds ${maxBytes} byte cap`);
         }
         controller.enqueue(next.value);
+        // The native decoder may accept more coded input while its output is queued.
+        // Carry the final consumer's pressure to the socket as well as its immediate input.
+        setBackpressure(controller.desiredSize !== null && controller.desiredSize <= 0);
       } catch (error) {
         // A failure the socket stream raised is the caller's answer, whatever shape it has.
         // Only what the decompressor itself rejected is renamed.
@@ -148,7 +155,6 @@ function pinnedHttpRequest(
   const firstByteTimeoutMs = options?.firstByteTimeoutMs ?? legacyIdleTimeoutMs;
   const inactivityTimeoutMs = options?.inactivityTimeoutMs ?? legacyIdleTimeoutMs;
   const legacyFirstByteDisabled = usesLegacyIdleTimeout && legacyIdleTimeoutMs === 0;
-  const maxBytes = options?.maxBytes;
   const headers = new Headers(options?.headers);
   headers.set("host", parsed.host);
   // This transport assembles the response itself, so a coding it did not ask for becomes its own
@@ -241,7 +247,11 @@ function pinnedHttpRequest(
         }
       }
 
-      if (status < 200 || status >= 300) {
+      const errorBodyLimit = status >= 400 && status < 600 ? options?.maxErrorBytes : undefined;
+      const maxBytes = errorBodyLimit === undefined
+        ? options?.maxBytes : Math.min(options?.maxBytes ?? errorBodyLimit, errorBodyLimit);
+
+      if ((status < 200 || status >= 300) && errorBodyLimit === undefined) {
         try { response.destroy(); } catch { /* ignore */ }
         try { req?.destroy(); } catch { /* ignore */ }
         if (settled) return;
@@ -284,9 +294,26 @@ function pinnedHttpRequest(
       }
 
       let received = 0;
+      let bodySettled = false;
+      let sourceDemand = true;
+      let decodedBackpressure = false;
+      let paused = false;
+      const updateBodyFlow = () => {
+        const shouldPause = !sourceDemand || decodedBackpressure;
+        if (bodySettled || paused === shouldPause) return;
+        paused = shouldPause;
+        if (paused) {
+          response.pause();
+          // A full local queue is consumer backpressure, not upstream inactivity.
+          // This also suspends the legacy request timeout on the same socket.
+          response.setTimeout(0);
+        } else {
+          response.setTimeout(inactivityTimeoutMs);
+          response.resume();
+        }
+      };
       const stream = new ReadableStream<Uint8Array>({
         start(controller) {
-          let bodySettled = false;
           const failBody = (error: Error) => {
             if (bodySettled) return;
             bodySettled = true;
@@ -307,6 +334,8 @@ function pinnedHttpRequest(
               return;
             }
             try { controller.enqueue(buffer); } catch { /* closed */ }
+            sourceDemand = controller.desiredSize !== null && controller.desiredSize > 0;
+            updateBodyFlow();
           });
           response.on("end", () => {
             if (bodySettled) return;
@@ -317,7 +346,13 @@ function pinnedHttpRequest(
             failBody(error);
           });
         },
+        pull() {
+          sourceDemand = true;
+          updateBodyFlow();
+        },
         cancel() {
+          bodySettled = true;
+          response.destroy();
           req?.destroy();
         },
       });
@@ -329,7 +364,10 @@ function pinnedHttpRequest(
         try { req?.destroy(); } catch { /* ignore */ }
       };
       const payload = coding.kind === "decodable"
-        ? decodedBody(stream, coding.format, maxBytes, context, release)
+        ? decodedBody(stream, coding.format, maxBytes, context, release, backpressured => {
+          decodedBackpressure = backpressured;
+          updateBodyFlow();
+        })
         : stream;
       resolve(new Response(payload, { status, headers: responseHeaders }));
     };

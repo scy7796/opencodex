@@ -1,6 +1,8 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { OcxConfig } from "../types";
 import { canonicalGuiBrowserOrigin, standaloneGuiPairingOrigin } from "../lib/gui-pair-capability";
+import { authorizationCredential } from "../lib/authorization-scheme";
+import { desktopGuiBinding, desktopGuiOrigin } from "../lib/desktop-gui-origin";
 import {
   isAllowedManagementOrigin,
   isApiAuthRequired,
@@ -11,10 +13,13 @@ import {
 
 export type GuiSessionIssuance =
   | "loopback"
+  | "remembered-admin"
   | "tailscale-identity"
   | "pairing";
 
 export interface GuiSessionRecord {
+  persistentDigest?: string;
+  persistentExpiresAt?: number;
   serverOrigin: string;
   browserOrigin: string;
   csrfToken: string;
@@ -34,6 +39,9 @@ export interface GuiPairingGrantRecord {
   expiresAt: number;
   failedAttempts?: number;
   localPairing?: true;
+  /** Only the signed Desktop route may create this process-local purpose. */
+  desktopPurpose?: true;
+  desktopBinding?: string;
 }
 
 export interface PairingAttemptContext {
@@ -128,7 +136,7 @@ function evictOldestSession(state: GuiSessionState): void {
   }
 }
 
-function mintSession(
+export function mintSession(
   serverOrigin: string,
   browserOrigin: string,
   issuance: GuiSessionIssuance,
@@ -261,9 +269,10 @@ export function createGuiPairingGrant(
   config: OcxConfig,
   state: GuiSessionState,
   now = Date.now(),
+  desktopPurpose = false,
 ): { grant: string; browserOrigin: string; serverOrigin: string; expiresAt: number } {
   const canonicalBrowserOrigin = canonicalGuiBrowserOrigin(browserOrigin);
-  const localOrigin = standaloneGuiPairingOrigin(config);
+  const localOrigin = desktopPurpose ? desktopGuiOrigin(config, browserOrigin) : standaloneGuiPairingOrigin(config);
   const localPairing = localOrigin !== null && canonicalBrowserOrigin === localOrigin;
   const serverOrigin = config.runtimeRole === "hub"
     ? canonicalHttpOrigin(config.hub?.managementPublicOrigin) : localOrigin;
@@ -271,6 +280,7 @@ export function createGuiPairingGrant(
     !canonicalBrowserOrigin
     || canonicalBrowserOrigin !== browserOrigin
     || !serverOrigin
+    || (desktopPurpose && !localPairing)
     || (config.runtimeRole === "hub"
       ? !isRemoteGuiBrowserOriginAllowed(canonicalBrowserOrigin, config) : !localPairing)
   ) throw new TypeError("remote GUI origin is not allowed");
@@ -285,6 +295,7 @@ export function createGuiPairingGrant(
   } while (state.pairingGrants.has(digest));
   const expiresAt = now + GUI_PAIRING_GRANT_TTL_MS;
   state.pairingGrants.set(digest, { browserOrigin: canonicalBrowserOrigin, serverOrigin, expiresAt,
+    ...(desktopPurpose ? { desktopPurpose: true as const, desktopBinding: desktopGuiBinding(config) } : {}),
     ...(localPairing ? { localPairing: true as const } : {}) });
   return { grant, browserOrigin: canonicalBrowserOrigin, serverOrigin, expiresAt };
 }
@@ -364,6 +375,8 @@ export function consumeGuiPairingGrant(
     return attemptContext && !source.allowed ? source : null;
   }
   const [digest, record] = found;
+  // A Desktop grant adds only its own scope to an existing session, never ordinary pairing.
+  if (record.desktopPurpose) return null;
   // A live role/config change must not turn a hub grant into local operator consent, or vice versa.
   if (record.localPairing ? !localOrigin || record.serverOrigin !== localOrigin
     : config.runtimeRole !== "hub") return null;
@@ -409,7 +422,7 @@ function isPairingTransportPermitted(origin: string): boolean {
 
 function requestCredential(req: Request): string | null {
   return req.headers.get("x-opencodex-api-key")?.trim()
-    || req.headers.get("authorization")?.replace(/^Bearer\s+/i, "").trim()
+    || authorizationCredential(req.headers)
     || null;
 }
 
@@ -457,6 +470,6 @@ export function authorizeGuiSessionRequest(
     const csrf = req.headers.get("x-opencodex-csrf-token")?.trim();
     if (!csrf || !equalSecret(csrf, session.csrfToken)) return { ok: false, reason: "csrf" };
   }
-  if (session.issuance !== "loopback" && !session.localPairing) session.expiresAt = now + REMOTE_GUI_SESSION_TTL_MS;
+  if (session.issuance !== "loopback" && !session.localPairing) session.expiresAt = Math.min(now + REMOTE_GUI_SESSION_TTL_MS, session.persistentExpiresAt ?? Infinity);
   return { ok: true, principal: "gui-session", session };
 }

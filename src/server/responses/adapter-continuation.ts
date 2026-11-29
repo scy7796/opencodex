@@ -1,23 +1,28 @@
+import { credentialRecoveryStatus } from "../request-log-attempt-recovery";
+import { sealCredentialRefusal } from "../credential-recovery-attempt";
+import { carryProxyError, proxyErrorPresentation, isProxyError, rememberProxyErrorMessage } from "../../lib/client-error-body";
+import { providerAffinityGenerationIsCurrent } from "../../providers/api-key-selection";
 import { bindAnthropicRejectionResponse } from "../../adapters/anthropic-rejection-memo";
-import { rotateAnthropicAccountOnResponseForInstance } from "../../oauth/anthropic-account-refusal";
-import type { ResponsesRequestContext } from "./core-options";
+import { hostedAdvisorCredentials } from "../../adapters/anthropic/advisor-tool";
+import { deferPhysicalSendReporter } from "./deferred-send-reporter";
+import { responsesSpendTarget } from "./request-spend-target";
+import { adapterResponseSpendObserver, bindAdapterResponseSpend } from "./request-spend";
+import { anthropicRefusalCredentialChanged, rotateAnthropicAccountOnResponseForInstance } from "../../oauth/anthropic-account-refusal";
+import { responsesTimeoutProvider, type ResponsesRequestContext } from "./core-options";
 import type { PreparedResponsesRequest } from "./request-prepare";
 import type { ResponsesTransport } from "./request-transport";
 import type { ResponsesSidecarAuth } from "./request-sidecar-auth";
 import type { ResponsesSendBudget } from "./request-send-budget";
 import type { AdapterExchange } from "./adapter-dispatch";
-import type { OcxParsedRequest, AdapterEvent } from "../../types";
+import type { OcxParsedRequest, AdapterEvent, OcxUsage } from "../../types";
 import type { AttemptRecoveryKind } from "../../usage/log";
 import type { AdapterRequest } from "../../adapters/base";
 import {
-  recordAdapterReasoning,
-  recordAdapterTier,
-  sealRequestAttemptIdentity,
-  recordAttemptCredentialSource,
 } from "../request-log";
 import { noteAttemptRecoveryWithheld } from "../request-log";
 import { withProviderRequestSlot } from "../../providers/request-pacing";
 import { providerFetch, fetchWithHeaderTimeout, safeHostLabel } from "./fetch-helpers";
+import { isLocalUpstream } from "../../lib/local-upstream";
 import {
   transientRetryPolicyFor,
   rateLimitRetryDelayMs,
@@ -28,17 +33,17 @@ import {
   fetchWithTransientRetry,
   fetchWithResetRetry,
   applyUpstreamRecoveryInit,
-  isNonReplayableResponse,
+  isNonReplayableResponse, isSameTargetRetryHold,
   prepareSameTarget429Wait,
-  SendBudgetExhaustedError,
+  SendBudgetExhaustedError, errorDestinationLabel,
 } from "../../lib/upstream-retry";
 import { unwrapUpstreamRetryEvidenceError } from "../../codex/auth-context";
 import { AdmissionModelDeniedError, MODEL_NOT_ALLOWED_FOR_KEY } from "../admission-model-scope";
+import { HostedAdvisorSpendRefusal } from "./policy-request-scope";
 import { redactSecretString } from "../../lib/redact";
 import { resolveWireProtocolOverride } from "../adapter-resolve";
 import { bindRouteReasoningReplayScope } from "./core-replay";
 import {
-  ANTHROPIC_POOL_MAX_FAILOVERS_PER_REQUEST,
   anthropicRoutingFor,
   formatAnthropicProviderForLog,
 } from "../../oauth/anthropic-routing";
@@ -62,7 +67,7 @@ import {
   readResponseStreamWithInactivity,
   ResponseBodyInactivityError,
 } from "../../lib/response-body-inactivity";
-import { resolveStallTimeoutMs } from "../../stall-timeout";
+import { providerStallTimeoutSec, resolveStallTimeoutMs } from "../../stall-timeout";
 import { guardTerminalEventStream } from "./terminal-guard";
 
 /** One responsibility of the Responses request pipeline; state owners are explicit. */
@@ -97,10 +102,10 @@ export function createAdapterContinuations(
     | "commitResolvedOAuthSelection"
     | "genericFailoverAccountId"
     | "genericFailovers"
-    | "genericFailoverLimit"
+    | "genericFailoverLimit" | "anthropicFailoverLimit"
     | "applyFailoverSnapshot"
     | "replayOAuthCredentialSnapshot"
-    | "noteRoutedAttemptSend"
+    | "commitAdapterAttemptSend" | "createCredentialReplayAttempt" | "isCurrentInferenceResponse"
   >,
   sidecarState: Pick<ResponsesSidecarAuth, "routedCompaction">,
   sendBudgetState: Pick<
@@ -126,6 +131,8 @@ export function createAdapterContinuations(
     | "thinkingSignatureRecovery"
    >,
 ) {
+  // A request-local symbol survives event spreads without being serialized or forgeable by a provider.
+  const continuationBodyStall = Symbol("continuation-body-stall");
   const { options, logCtx, config } = requestContext;
   const {
     oauthDispatch,
@@ -139,8 +146,7 @@ export function createAdapterContinuations(
   } = transportState;
   const { route, translatorBudget, inboundWire, parsed } = requestState;
   const { routedCompaction } = sidecarState;
-  const { upstream, connectMs, rateLimitPolicy, stallTimeoutMs, localUpstream } = adapterExchange;
-  const bodyInactivityMs = resolveStallTimeoutMs(config.stallTimeoutSec, { localUpstream });
+  const { upstream, connectMs, rateLimitPolicy, stallTimeoutMs } = adapterExchange;
   const {
     adapterDispatchBudget,
     noteAdapterPhysicalSend,
@@ -156,6 +162,9 @@ export function createAdapterContinuations(
       return { type: "error", message: "client closed request during terminal continuation", status: 499 };
     }
     const refusal = unwrapUpstreamRetryEvidenceError(error);
+    if (refusal instanceof HostedAdvisorSpendRefusal) return refusal.event();
+    if (refusal instanceof AdmissionModelDeniedError || refusal instanceof SendBudgetExhaustedError) rememberProxyErrorMessage(logCtx, refusal.message, { status: refusal instanceof AdmissionModelDeniedError ? 403 : 429,
+      type: refusal instanceof AdmissionModelDeniedError ? MODEL_NOT_ALLOWED_FOR_KEY : "rate_limit_error", code: refusal instanceof AdmissionModelDeniedError ? MODEL_NOT_ALLOWED_FOR_KEY : refusal.code, presentation: refusal instanceof AdmissionModelDeniedError ? "scope" : "send" });
     if (refusal instanceof AdmissionModelDeniedError) {
       return {
         type: "error", message: refusal.message, status: 403,
@@ -193,8 +202,16 @@ export function createAdapterContinuations(
     allowAccountRefusal = false,
   ): AsyncGenerator<AdapterEvent> {
     let response: Response | undefined;
-    let kiroRefusalPendingReplay: Response | undefined;
-    let kiroReplaySetupFailed = false;
+    let refusalPendingReplay: Response | undefined;
+    let replaySetupFailed = false;
+    // Refused account's request attribution, restored when its replacement fails before sending.
+    let refusalAttribution: { provider: string; label?: string; ordinal?: number; sends?: number;
+      attemptLabel?: NonNullable<typeof logCtx.activeAttempt>["accountLogLabel"] } | undefined;
+    const captureRefusalAttribution = () => {
+      const attempt = logCtx.activeAttempt;
+      refusalAttribution = { provider: logCtx.provider, label: logCtx.accountLogLabel, ordinal: attempt?.ordinal,
+        sends: attempt?.sendCount, attemptLabel: attempt?.accountLogLabel };
+    };
     // One-shot recovery label for the next top-of-loop continuation send after a failover rotation.
     let nextContinuationRecoveryKind: AttemptRecoveryKind | undefined = initialRecoveryKind;
     /**
@@ -205,6 +222,8 @@ export function createAdapterContinuations(
      * replays).
      */
     const fetchContinuation = async (recoveryKind?: AttemptRecoveryKind): Promise<Response> => {
+      const replay = recoveryKind && credentialRecoveryStatus(recoveryKind) !== undefined && response && logCtx.activeAttempt?.sendCount
+        ? transportState.createCredentialReplayAttempt(response.status, recoveryKind) : undefined;
       let continuationRequest: AdapterRequest | undefined;
       if (transportState.sameTargetRequest !== undefined && transportState.sameTargetParsed === nextParsed && transportState.sameTargetToken === transportState.transportToken) {
         // Same target (key/adapter/parsed/tier unchanged): replay the exact cached request.
@@ -215,10 +234,9 @@ export function createAdapterContinuations(
             headers: requestState.selectedForwardHeaders,
             providerName: route.providerName,
             translatorBudget,
+            abortSignal: upstream.signal,
             ...(transportState.imageTierBias > 0 ? { imageTierBias: transportState.imageTierBias } : {}),
           });
-          recordAdapterReasoning(logCtx, continuationRequest);
-          recordAdapterTier(logCtx, continuationRequest);
         } catch (err) {
           // The main body is already streaming, so there is no HTTP error surface: release
           // any partial body observation and surface the failure as an in-stream error via
@@ -237,27 +255,38 @@ export function createAdapterContinuations(
       const continuationEstimate = typeof builtContinuationRequest.usageLog?.inputTokens === "number"
         ? builtContinuationRequest.usageLog.inputTokens
         : undefined;
-      if (continuationEstimate !== undefined) logCtx.usageLogInputTokens = continuationEstimate;
-      // Optional recovery label for same-target / failover continuation sends.
-      const replayKind: AttemptRecoveryKind | undefined = recoveryKind;
+      const commit = (physicalRecovery?: AttemptRecoveryKind): void => {
+        const adapter = transportState.activeAdapter.name;
+        if (replay) replay(builtContinuationRequest, adapter, physicalRecovery);
+        else transportState.commitAdapterAttemptSend(builtContinuationRequest, adapter, physicalRecovery ?? recoveryKind);
+      };
       try {
         if (transportState.activeAdapter.fetchResponse) {
-          transportState.noteRoutedAttemptSend(continuationEstimate, replayKind);
+          let published = false;
+          const publish = (): void => {
+            if (published) return;
+            commit();
+            published = true;
+          };
           const producer = adapterDispatchBudget?.beginSpendProducer?.();
           try {
           return await withProviderRequestSlot(route.providerName, route.provider, nextParsed.modelId, upstream.signal, pacingSlot =>
             transportState.activeAdapter.fetchResponse!(builtContinuationRequest, {
               kiroPreferAccountFailover: route.providerName === "kiro" && isGenericOAuthFailoverEnabled(config, "kiro"),
               abortSignal: upstream.signal,
-              timeoutMs: connectMs,
+              timeoutMs: route.provider.authMode === "forward" ? connectMs : 0,
               sendBudget: adapterDispatchBudget,
-              onPhysicalSend: send => noteAdapterPhysicalSend(continuationEstimate, send),
+              onPhysicalSend: send => {
+                if (transportState.activeAdapter.reportsPhysicalSends) publish();
+                noteAdapterPhysicalSend(continuationEstimate, send);
+              },
               onRecoveryWithheld: noteAdapterRecoveryWithheld,
               stream: nextParsed.stream,
               executor: providerFetch(route.provider, options.codexWsRuntimeIdentity, {
                 pacingSlotAcquired: true,
                 pacingSlot,
-                dispatchOverride: oauthDispatch(builtContinuationRequest, nextParsed),
+                dispatchOverride: oauthDispatch(builtContinuationRequest, nextParsed, "adapter", true),
+                onPhysicalDispatch: publish,
                 providerName: route.providerName,
                 modelId: nextParsed.modelId,
               }),
@@ -270,12 +299,15 @@ export function createAdapterContinuations(
         const fetchContinuationWithRetryPolicy = (route.provider.adapter === "google" || continuationTransientPolicy)
           ? fetchWithTransientRetry
           : fetchWithResetRetry;
-        return await fetchContinuationWithRetryPolicy(
+        const continuationReporter = transientSendReporter();
+        const countsContinuationSends = continuationTransientPolicy || anthropicInstance || sendBudgetState.adapterSendBudget?.spendEnforced;
+        const deferredContinuation = countsContinuationSends && (hostedAdvisorCredentials.has(builtContinuationRequest)
+          || ((continuationTransientPolicy || sendBudgetState.adapterSendBudget?.spendEnforced)
+            && route.providerName === "github-copilot" && route.provider.authMode !== "forward"))
+          ? deferPhysicalSendReporter(continuationReporter) : undefined;
+        const continuationResponse = await fetchContinuationWithRetryPolicy(
           recovery => {
-            sendBudgetState.adapterSendBudget?.startRequest?.({
-              poolId: logCtx.spendPoolId ?? route.providerName, identityId: logCtx.accountLogLabel,
-            });
-            transportState.noteRoutedAttemptSend(continuationEstimate, recovery ?? replayKind);
+            sendBudgetState.adapterSendBudget?.startRequest?.(responsesSpendTarget(logCtx, route.providerName));
             return fetchWithHeaderTimeout(
               builtContinuationRequest.url,
               applyUpstreamRecoveryInit({
@@ -284,10 +316,14 @@ export function createAdapterContinuations(
                 body: builtContinuationRequest.body,
               }, recovery),
               upstream.signal,
-              connectMs,
+              route.provider.authMode === "forward" ? connectMs : 0,
               nextParsed.stream,
               providerFetch(route.provider, options.codexWsRuntimeIdentity, {
-              dispatchOverride: oauthDispatch(builtContinuationRequest, nextParsed),
+                dispatchOverride: oauthDispatch(builtContinuationRequest, nextParsed, "adapter", true),
+                onPhysicalDispatch: () => {
+                  if (deferredContinuation && !deferredContinuation.beforeDispatch()) throw new SendBudgetExhaustedError(errorDestinationLabel(builtContinuationRequest.url));
+                  commit(recovery);
+                },
                 providerName: route.providerName,
                 modelId: nextParsed.modelId,
               }),
@@ -299,14 +335,20 @@ export function createAdapterContinuations(
             // Same request-scoped budget as the initial send and the 429/rotation refetches:
             // a terminal-guard continuation is another leg of ONE request, so handing it a
             // fresh `attempts` would let one request exceed the configured total-send ceiling.
-            ...(continuationTransientPolicy || sendBudgetState.adapterSendBudget?.spendEnforced
+            ...(countsContinuationSends
               ? {
-                attempts: remainingTransientSendBudget(continuationTransientPolicy?.attempts ?? 1),
-                onSendsConsumed: transientSendReporter(),
+                attempts: Math.min(continuationTransientPolicy?.attempts ?? 1,
+                  remainingTransientSendBudget(continuationTransientPolicy?.attempts ?? 1)
+                    + (sendBudgetState.pendingHopPermit ? 1 : 0)),
+                onSendsConsumed: deferredContinuation?.report ?? continuationReporter,
               }
               : {}),
           },
-          );
+        );
+        if (nextParsed._anthropicImageOwner && sendBudgetState.adapterSendBudget?.spendEnforced) {
+          bindAdapterResponseSpend(continuationResponse, continuationReporter.recordUsage);
+        }
+        return continuationResponse;
       } finally {
         builtContinuationRequest.releaseBodyObservation?.();
       }
@@ -324,20 +366,34 @@ export function createAdapterContinuations(
           invalidateSameTargetRequest();
           response = await fetchContinuation("opaque-blob-rejection");
         }
-        if (kiroRefusalPendingReplay) {
-          try { void kiroRefusalPendingReplay.body?.cancel().catch(() => {}); } catch { /* already closed */ }
-          kiroRefusalPendingReplay = undefined;
+        if (refusalPendingReplay) {
+          try { void refusalPendingReplay.body?.cancel().catch(() => {}); } catch { /* already closed */ }
+          refusalPendingReplay = undefined;
           sendBudgetState.pendingHopPermit = undefined;
         }
       } catch (error) {
-        if (kiroRefusalPendingReplay && !options.abortSignal?.aborted && !upstream.signal.aborted) {
+        if (refusalPendingReplay && !options.abortSignal?.aborted && !upstream.signal.aborted) {
           sendBudgetState.pendingHopPermit?.release();
           sendBudgetState.pendingHopPermit = undefined;
-          response = kiroRefusalPendingReplay;
-          kiroRefusalPendingReplay = undefined;
-          kiroReplaySetupFailed = true;
+          response = refusalPendingReplay;
+          refusalPendingReplay = undefined;
+          replaySetupFailed = true;
+          const attempt = logCtx.activeAttempt;
+          // Same attempt and send count: the replacement never dispatched, so the refusal stays the refused account's.
+          if (attempt && refusalAttribution && attempt.ordinal === refusalAttribution.ordinal && attempt.sendCount === refusalAttribution.sends) {
+            logCtx.provider = refusalAttribution.provider;
+            if (refusalAttribution.label === undefined) delete logCtx.accountLogLabel;
+            else logCtx.accountLogLabel = refusalAttribution.label;
+            if (refusalAttribution.attemptLabel === undefined) delete attempt.accountLogLabel;
+            else attempt.accountLogLabel = refusalAttribution.attemptLabel;
+          }
         } else {
-        yield continuationFailureEvent(error); return;
+          if (refusalPendingReplay) {
+            sendBudgetState.pendingHopPermit?.release();
+            sendBudgetState.pendingHopPermit = undefined;
+            try { void refusalPendingReplay.body?.cancel().catch(() => {}); } catch { /* closed */ }
+          }
+          yield continuationFailureEvent(error); return;
         }
       }
 
@@ -346,11 +402,12 @@ export function createAdapterContinuations(
       // loop; only after the attempts are exhausted does the continuation fail over.
      while (
        response.status === 429
-        && !kiroReplaySetupFailed
+        && transportState.isCurrentInferenceResponse(response)
+        && !replaySetupFailed
         // A synthesized replay refusal is not a rate limit; replaying the continuation on
         // it would re-send a turn whose first send may already have been processed.
-        && !isNonReplayableResponse(response)
-       && rateLimitPolicy !== null
+        && !isNonReplayableResponse(response) && !isSameTargetRetryHold(response)
+       && rateLimitPolicy !== null && providerAffinityGenerationIsCurrent(config, route.providerName, route.provider)
         && adapterExchange.rateLimitRetries < rateLimitPolicy.attempts
         // The main recovery loop and the passthrough ladder both consult the shared remainder
         // here; this loop did not, so a request whose budget was already spent could still
@@ -392,6 +449,7 @@ export function createAdapterContinuations(
         }
       }
 
+      if (response.status === 429 && !transportState.isCurrentInferenceResponse(response)) break;
       if (response.status === 429 && !isNonReplayableResponse(response) && hasKeyPoolFailover(route.provider)) {
         const rotated = rotateProviderTransportOn429(config, route.providerName, route.provider, {
           retryAfter: response.headers.get("retry-after"),
@@ -400,6 +458,7 @@ export function createAdapterContinuations(
           promptCacheKey: nextParsed.options.promptCacheKey,
         });
         if (rotated) {
+          sealCredentialRefusal(logCtx, response.status, "key-429");
           try { void response.body?.cancel().catch(() => {}); } catch { /* already closed */ }
           route.provider = rotated;
           try { await transportState.resolveCopilotSelection(nextParsed); }
@@ -433,19 +492,30 @@ export function createAdapterContinuations(
        (response.status === 429 || response.status === 403 || response.status === 401)
        && anthropicInstance
        && transportState.anthropicPoolAccountId
-        && !isNonReplayableResponse(response)
+        && !replaySetupFailed && !isNonReplayableResponse(response)
       ) {
-        const nextAccountId = await rotateAnthropicAccountOnResponseForInstance(anthropicInstance, response, {
-          config, accountId: transportState.anthropicPoolAccountId, sessionKey: anthropicSessionKey,
-          model: route.modelId, requestKey: transportState, decision: transportState.anthropicRouteDecision, currentDecision: currentAnthropicRouteDecision, signal: upstream.signal,
-          canRetry: !sendBudgetExhausted() && transportState.anthropicPoolFailovers < ANTHROPIC_POOL_MAX_FAILOVERS_PER_REQUEST,
-          allowAccountRefusal, allow429Recovery: allowAccountRefusal,
-        });
+        const adapterOwnsDispatch = transportState.activeAdapter.fetchResponse !== undefined;
+        const hop = reserveCredentialHop("auth-recovery", `${route.providerName}|${route.modelId}|continuation-anthropic-429`,
+          !adapterOwnsDispatch);
+        let nextAccountId: string | null;
+        try {
+          nextAccountId = await rotateAnthropicAccountOnResponseForInstance(anthropicInstance, response, {
+            config, accountId: transportState.anthropicPoolAccountId, sessionKey: anthropicSessionKey,
+            model: route.modelId, requestKey: transportState, decision: transportState.anthropicRouteDecision, currentDecision: currentAnthropicRouteDecision, signal: upstream.signal,
+            canRetry: hop.allowed && transportState.anthropicPoolFailovers < transportState.anthropicFailoverLimit,
+            allowAccountRefusal, allow429Recovery: allowAccountRefusal,
+          });
+        } catch (error) { hop.permit?.release(); throw error; }
+        if (!nextAccountId) hop.permit?.release();
         if (nextAccountId) {
+          captureRefusalAttribution();
+          const recovery = response.status === 401 ? "oauth-401"
+            : response.status === 403 ? "oauth-account-403" : "anthropic-oauth-429";
           try {
             const admitted = await commitResolvedOAuthSelection(await anthropicRoutingFor(anthropicInstance).getAnthropicPoolAccessSnapshot(nextAccountId));
             if (!admitted) throw new Error("OAuth selection changed during recovery");
-            try { void response.body?.cancel().catch(() => {}); } catch { /* already consumed/closed */ }
+            const changed = anthropicRefusalCredentialChanged(response, admitted);
+            if (changed) sealCredentialRefusal(logCtx, response.status, recovery);
             transportState.anthropicPoolAccountId = admitted.accountId;
             transportState.anthropicPoolFailovers += 1;
             route.provider = { ...route.provider, apiKey: admitted.accessToken };
@@ -465,12 +535,13 @@ export function createAdapterContinuations(
                 oauthCredentialSnapshot: transportState.replayOAuthCredentialSnapshot,
               });
             }
-            sealRequestAttemptIdentity(logCtx.activeAttempt, logCtx.provider, transportState.activeAdapter.name, logCtx.accountLogLabel);
-            recordAttemptCredentialSource(logCtx.activeAttempt, route.providerName, route.provider, transportState.activeAdapter.name);
-            nextContinuationRecoveryKind = response.status === 401 ? "oauth-401"
-              : response.status === 403 ? "oauth-account-403" : "anthropic-oauth-429";
+
+            nextContinuationRecoveryKind = changed ? recovery : "rate-limit-429";
+            sendBudgetState.pendingHopPermit = hop.permit;
+            refusalPendingReplay = response;
             continue;
           } catch {
+            hop.permit?.release();
             // fall through to emit continuation error below
           }
         }
@@ -485,7 +556,7 @@ export function createAdapterContinuations(
        (response.status === 429 || response.status === 400 || response.status === 403)
        && transportState.genericFailoverAccountId
         && !isNonReplayableResponse(response)
-        && !kiroReplaySetupFailed
+        && !replaySetupFailed
       ) {
         const refusal = classifyKiroRefusal(response.status,
           await readDisplaySafeErrorText(response.clone(), upstream.signal, ""));
@@ -530,12 +601,14 @@ export function createAdapterContinuations(
         )) noteAttemptRecoveryWithheld(logCtx.activeAttempt, "rotation-send-budget");
         if (!nextAccountId) hop.permit?.release();
         if (nextAccountId) {
+          sealCredentialRefusal(logCtx, response.status, "oauth-account-429");
           try {
             // The FULL snapshot through the shared helper, never a bare bearer: Antigravity
             // pairs an account-matched projectId with its token and Kiro carries routing
             // metadata, so a token-only swap would mix one account's credential with another's
             // routing data.
             const snapshot = await failoverAccountSnapshot(route.providerName, nextAccountId);
+            captureRefusalAttribution();
             const applied = await applyFailoverSnapshot(snapshot, nextParsed);
             if (!applied) hop.permit?.release();
             if (applied) {
@@ -561,15 +634,14 @@ export function createAdapterContinuations(
                 adapterName: transportState.activeAdapter.name,
                 oauthCredentialSnapshot: transportState.replayOAuthCredentialSnapshot,
               });
-              sealRequestAttemptIdentity(logCtx.activeAttempt, logCtx.provider, transportState.activeAdapter.name, logCtx.accountLogLabel);
-              recordAttemptCredentialSource(logCtx.activeAttempt, route.providerName, route.provider, transportState.activeAdapter.name);
+
               // The replay goes out on the next iteration. An adapter that owns its ladder
               // reserves for that send itself, so hand this reservation down rather than let it
               // take a second one for the same replay. A helper-routed replay carries the
               // same permit so its reporter settles only this booking.
               sendBudgetState.pendingHopPermit = hop.permit;
               nextContinuationRecoveryKind = "oauth-account-429";
-              kiroRefusalPendingReplay = response;
+              refusalPendingReplay = response;
               continue;
             }
           } catch {
@@ -620,6 +692,7 @@ export function createAdapterContinuations(
         )) noteAttemptRecoveryWithheld(logCtx.activeAttempt, "rotation-send-budget");
         if (!nextAccountId) hop.permit?.release();
         if (nextAccountId) {
+          sealCredentialRefusal(logCtx, response.status, "oauth-account-429");
           try { void response.body?.cancel().catch(() => {}); } catch { /* already closed */ }
           try {
             // The FULL snapshot through the shared helper, never a bare bearer: Antigravity
@@ -652,8 +725,7 @@ export function createAdapterContinuations(
                 adapterName: transportState.activeAdapter.name,
                 oauthCredentialSnapshot: transportState.replayOAuthCredentialSnapshot,
               });
-              sealRequestAttemptIdentity(logCtx.activeAttempt, logCtx.provider, transportState.activeAdapter.name, logCtx.accountLogLabel);
-              recordAttemptCredentialSource(logCtx.activeAttempt, route.providerName, route.provider, transportState.activeAdapter.name);
+
               // The replay goes out on the next iteration. An adapter that owns its ladder
               // reserves for that send itself, so hand this reservation down rather than let it
               // take a second one for the same replay. A helper-routed replay carries the
@@ -693,16 +765,18 @@ export function createAdapterContinuations(
     }
 
     if (!response.ok) {
-      if (route.providerName === "kiro") response = await normalizeFinalKiroHttpError(response, upstream.signal);
+      if (route.providerName === "kiro") response = carryProxyError(response, await normalizeFinalKiroHttpError(response, upstream.signal));
       const errorText = await readDisplaySafeErrorText(response, upstream.signal, "unknown error");
       const normalized = normalizeUpstreamErrorText(errorText, "unknown error");
+      const message = normalized.cyberPolicy
+        ? normalized.message ?? (isCyberPolicyCode(normalized.code) ? CYBER_POLICY_FALLBACK_MESSAGE : normalized.safeText)
+        : `Provider continuation error ${response.status}: ${normalized.safeText}`;
+      if (isProxyError(response)) rememberProxyErrorMessage(logCtx, message, { status: normalized.cyberPolicy ? 400 : response.status,
+        type: normalized.cyberPolicy ? normalized.type ?? CYBER_POLICY_ERROR_CODE : undefined, code: normalized.cyberPolicy ? CYBER_POLICY_ERROR_CODE : undefined, presentation: proxyErrorPresentation(response) });
       yield {
         type: "error",
         status: normalized.cyberPolicy ? 400 : response.status,
-        message: normalized.cyberPolicy
-          ? normalized.message
-            ?? (isCyberPolicyCode(normalized.code) ? CYBER_POLICY_FALLBACK_MESSAGE : normalized.safeText)
-          : `Provider continuation error ${response.status}: ${normalized.safeText}`,
+        message,
         ...(normalized.cyberPolicy
           ? {
             errorType: normalized.type ?? CYBER_POLICY_ERROR_CODE,
@@ -720,17 +794,25 @@ export function createAdapterContinuations(
       // The shared signal is not aborted on timeout: this generator must still emit
       // the error that the already-live Responses bridge turns into a terminal.
       const parse = async function* (current: Response): AsyncGenerator<AdapterEvent> {
+        const bodyInactivityMs = resolveStallTimeoutMs(providerStallTimeoutSec(config, responsesTimeoutProvider(options, route.provider)), { localUpstream: isLocalUpstream(transportState.sameTargetRequest?.url ?? route.provider.baseUrl) });
         if (!current.ok) {
           yield await adapterExchange.thinkingSignatureRecovery.projectHttpFailure(current, upstream.signal);
-        } else if (nextParsed.stream) {
-          yield* readResponseStreamWithInactivity(current, upstream.signal, bodyInactivityMs,
-            guarded => transportState.activeAdapter.parseStream(guarded, translatorBudget, logCtx.activeTierMetadata));
-        } else if (transportState.activeAdapter.parseResponse) {
-          yield* await readResponseBodyWithInactivity(current, upstream.signal, bodyInactivityMs,
-            guarded => transportState.activeAdapter.parseResponse!(guarded, translatorBudget, logCtx.activeTierMetadata));
-        } else {
+          return;
+        }
+        if (!nextParsed.stream && !transportState.activeAdapter.parseResponse) {
           try { void current.body?.cancel().catch(() => {}); } catch { /* closed */ }
           yield { type: "error", message: "Provider continuation does not support response parsing" };
+          return;
+        }
+        const observeSpend = adapterResponseSpendObserver(current);
+        const events = nextParsed.stream
+          ? readResponseStreamWithInactivity(current, upstream.signal, bodyInactivityMs,
+            guarded => transportState.activeAdapter.parseStream(guarded, translatorBudget, logCtx.activeTierMetadata))
+          : await readResponseBodyWithInactivity(current, upstream.signal, bodyInactivityMs,
+            guarded => transportState.activeAdapter.parseResponse!(guarded, translatorBudget, logCtx.activeTierMetadata));
+        for await (const event of events) {
+          observeSpend?.(event);
+          yield event;
         }
       };
       yield* adapterExchange.thinkingSignatureRecovery.wrap(parse(response), async function* () {
@@ -743,7 +825,10 @@ export function createAdapterContinuations(
       // source can synchronously abort the shared signal, which would otherwise report
       // this timeout as a client cancellation.
       if (error instanceof ResponseBodyInactivityError) {
-        yield { type: "error", message: "Provider continuation response body stalled before completing", status: 504 };
+        const event: AdapterEvent = { type: "error", message: error.message, status: 504,
+          errorType: "upstream_error", code: "upstream_stall_timeout" };
+        Object.defineProperty(event, continuationBodyStall, { value: true, enumerable: true });
+        yield event;
       } else if (options.abortSignal?.aborted || upstream.signal.aborted) {
         yield { type: "error", message: "client closed request during terminal continuation", status: 499 };
       } else {
@@ -752,7 +837,8 @@ export function createAdapterContinuations(
     }
   };
 
-  const fetchGuardedEmptyCompletionRetry = (): AsyncIterable<AdapterEvent> => {
+  // The delivery's onHiddenUsage, so a re-ask inside the retry keeps its legs off the client terminal (#8877).
+  const fetchGuardedEmptyCompletionRetry = (onHiddenUsage?: (usage: OcxUsage) => void): AsyncIterable<AdapterEvent> => {
     const retryEvents = fetchTerminalGuardContinuation(parsed, "empty-completion", true);
     const terminalGuardedRetry = terminalGuardEnabled
       ? guardTerminalEventStream({
@@ -761,6 +847,7 @@ export function createAdapterContinuations(
           adapterName: transportState.activeAdapter.name,
           maxAutoContinuations: 1,
           continuation: next => fetchTerminalGuardContinuation(next, undefined, !parsed.stream),
+          onHiddenUsage,
         })
       : retryEvents;
     return parsed._advisorGuard
@@ -777,6 +864,7 @@ export function createAdapterContinuations(
     terminalGuardEnabled,
     fetchTerminalGuardContinuation,
     fetchGuardedEmptyCompletionRetry,
+    isContinuationBodyStall: (event: AdapterEvent): boolean => continuationBodyStall in event,
   };
 }
 

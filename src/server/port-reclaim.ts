@@ -8,9 +8,11 @@
  */
 import { execFile, execFileSync } from "node:child_process";
 import { readFile, readdir, readlink } from "node:fs/promises";
+import { join } from "node:path";
 import { promisify } from "node:util";
 import { verifyPidIdentity } from "../config/process-state";
 import { isProcessAlive, killProxy } from "../lib/process-control";
+import { resolveTrustedWindowsSystemDirectory } from "../lib/windows-elevation";
 import { isPortAvailable, type WaitForPortOptions } from "./ports";
 import { dropWindowsTcpRowsForLocalPort } from "./windows-tcp-drop";
 
@@ -64,9 +66,16 @@ export type ReclaimListenPortOptions = WaitForPortOptions & {
   listListenPidsFn?: (port: number) => ListenPidScan | number[];
   isAliveFn?: (pid: number) => boolean;
   verifyOcxFn?: (pid: number) => number | null;
-  killFn?: (pid: number) => void;
-  dropTcpFn?: (port: number) => number | { dropped: number; skippedIpv6: number };
+  killFn?: (pid: number, mayMutate?: () => boolean) => void;
+  dropTcpFn?: (port: number, mayMutate?: () => boolean) => number | { dropped: number; skippedIpv6: number };
   isAvailableFn?: (port: number, hostname?: string) => Promise<boolean>;
+  /**
+   * Synchronous authority gate re-checked after each availability await and
+   * immediately before every destructive action (killFn / dropTcpFn). Returning
+   * false denies the mutation and ends the reclaim: the port is reported
+   * not-freed without touching processes or TCP rows. A throwing gate denies too.
+   */
+  mayMutateFn?: () => boolean;
   sleepMs?: (ms: number) => Promise<void>;
 };
 
@@ -353,6 +362,30 @@ export function scanListenPidsForAddress(port: number, address = "127.0.0.1"): L
   return { ok: true, pids: [...pids] };
 }
 
+/** Bind a stamp-less runtime to a unique listener at its recorded address and port. */
+export async function ownsLegacyStopBind(port: number, pid: number, address: string): Promise<boolean> {
+  const want = bareListenAddress(address);
+  const wildcard = want === "0.0.0.0" || want === "::";
+  if (process.platform === "linux" && wildcard) {
+    return (await inspectListener(port, pid, {}, want)).kind === "match";
+  }
+  try {
+    const scan = process.platform === "win32"
+      ? { ok: true as const, listeners: parseListenEntriesFromNetstat(execFileSync(
+        join(resolveTrustedWindowsSystemDirectory(), "netstat.exe"), ["-ano"], {
+          encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: OWNER_LOOKUP_TIMEOUT_MS,
+          maxBuffer: MAX_PROC_NET_BYTES, windowsHide: true,
+        }), port) }
+      : scanListenEntries(port);
+    if (!scan.ok) return false;
+    const pids = new Set(scan.listeners.filter(entry => entry.address === want || (wildcard && entry.address === "*"))
+      .map(entry => entry.pid));
+    return pids.size === 1 && pids.has(pid);
+  } catch {
+    return false;
+  }
+}
+
 /** Best-effort PIDs currently LISTENing on `port`. Empty on probe failure. */
 export function listListenPids(port: number): number[] {
   const scan = scanListenPids(port);
@@ -366,12 +399,21 @@ const MAX_PROCESS_FDS = 4_096;
 
 /** The exact IPv4 listener the Child relay contacts; ::1 and wildcard binds are not proof. */
 export function parseProcLoopbackListenInodes(tcp: string, tcp6: string, port: number): string[] {
+  return parseProcListenInodes(tcp, tcp6, port, "127.0.0.1");
+}
+
+type ProcBind = "127.0.0.1" | "0.0.0.0" | "::";
+
+function parseProcListenInodes(tcp: string, tcp6: string, port: number, bind: ProcBind): string[] {
   const wantedPort = port.toString(16).toUpperCase().padStart(4, "0");
   const inodes = new Set<string>();
+  // Linux reports IPv4-mapped addresses in native word order.
   for (const [content, wantedAddress] of [
-    [tcp, "0100007F"],
-    [tcp6, "0000000000000000FFFF00000100007F"], // ::ffff:127.0.0.1 in proc word order
+    [tcp, bind === "127.0.0.1" ? "0100007F" : bind === "0.0.0.0" ? "00000000" : ""],
+    [tcp6, bind === "127.0.0.1" ? "0000000000000000FFFF00000100007F"
+      : bind === "::" ? "00000000000000000000000000000000" : ""],
   ] as const) {
+    if (!wantedAddress) continue;
     for (const line of content.split(/\r?\n/).slice(1)) {
       const fields = line.trim().split(/\s+/);
       const [address, hexPort] = (fields[1] ?? "").toUpperCase().split(":");
@@ -405,22 +447,46 @@ async function runOwnerLookup(file: string, args: string[], timeoutMs: number): 
   return stdout;
 }
 
+export type LoopbackOwnerLookupResult = {
+  kind: "match" | "mismatch" | "lookup_error" | "deadline";
+  elapsedMs: number;
+};
+
 export interface LoopbackOwnerLookupIo {
   platform?: NodeJS.Platform;
+  nowMs?: () => number;
+  scheduleDeadline?: (callback: () => void, timeoutMs: number) => () => void;
   readProc?: (path: string) => Promise<string>;
   listFds?: (path: string) => Promise<string[]>;
   readFdLink?: (path: string) => Promise<string>;
   run?: (file: string, args: string[], timeoutMs: number) => Promise<string>;
 }
 
-/** Async, bounded proof that this PID owns the IPv4 loopback LISTEN socket used by the relay. */
-export async function ownsIpv4LoopbackListener(
+/**
+ * Classify fresh IPv4 loopback LISTEN ownership within the bounded lookup deadline.
+ * Only match proves the expected PID; mismatch, inspection failure and timeout remain distinct.
+ * elapsedMs uses a monotonic clock by default, and no raw OS output is returned.
+ */
+export function inspectIpv4LoopbackListener(
   port: number,
   expectedPid: number,
   io: LoopbackOwnerLookupIo = {},
-): Promise<boolean> {
+): Promise<LoopbackOwnerLookupResult> {
+  return inspectListener(port, expectedPid, io, "127.0.0.1");
+}
+
+async function inspectListener(
+  port: number,
+  expectedPid: number,
+  io: LoopbackOwnerLookupIo,
+  procBind: ProcBind,
+): Promise<LoopbackOwnerLookupResult> {
+  const now = io.nowMs ?? (() => performance.now());
+  const startedAt = now();
+  const result = (kind: LoopbackOwnerLookupResult["kind"]): LoopbackOwnerLookupResult =>
+    ({ kind, elapsedMs: Math.max(0, now() - startedAt) });
   if (!Number.isInteger(port) || port < 1 || port > 65535
-    || !Number.isSafeInteger(expectedPid) || expectedPid < 1) return false;
+    || !Number.isSafeInteger(expectedPid) || expectedPid < 1) return result("mismatch");
   const platform = io.platform ?? process.platform;
   const lookup = async (): Promise<boolean> => {
     if (platform === "linux") {
@@ -431,7 +497,7 @@ export async function ownsIpv4LoopbackListener(
         throw error;
       });
       if (tcp.length > MAX_PROC_NET_BYTES || tcp6.length > MAX_PROC_NET_BYTES) return false;
-      const inodes = parseProcLoopbackListenInodes(tcp, tcp6, port);
+      const inodes = parseProcListenInodes(tcp, tcp6, port, procBind);
       if (inodes.length !== 1) return false;
       const fdDir = `/proc/${expectedPid}/fd`;
       const fds = await (io.listFds ?? readdir)(fdDir);
@@ -458,13 +524,40 @@ export async function ownsIpv4LoopbackListener(
     }
     return false;
   };
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const deadline = new Promise<false>(resolve => {
-    timer = setTimeout(() => resolve(false), OWNER_LOOKUP_TIMEOUT_MS);
+  const scheduleDeadline = io.scheduleDeadline ?? ((callback, timeoutMs) => {
+    const timer = setTimeout(callback, timeoutMs);
     timer.unref?.();
+    return () => clearTimeout(timer);
   });
-  try { return await Promise.race([lookup().catch(() => false), deadline]); }
-  finally { if (timer) clearTimeout(timer); }
+  let cancelDeadline: (() => void) | undefined;
+  const deadline = new Promise<LoopbackOwnerLookupResult["kind"]>(resolve => {
+    cancelDeadline = scheduleDeadline(() => resolve("deadline"), OWNER_LOOKUP_TIMEOUT_MS);
+  });
+  const inspected = lookup().then(
+    matches => matches ? "match" as const : "mismatch" as const,
+    error => {
+      const failure = error as {
+        killed?: boolean; signal?: string | null; code?: unknown; stdout?: unknown; stderr?: unknown;
+      } | null;
+      // lsof exits 1 with no output when no socket matches its selectors.
+      if (platform === "darwin" && failure?.code === 1 && !failure.killed
+        && failure.signal == null && failure.stdout === "" && failure.stderr === "") return "mismatch" as const;
+      // execFile's timeout kills with SIGTERM; other spawn/exit/buffer errors are lookup failures.
+      return failure?.killed === true && failure.signal === "SIGTERM" && failure.code === null
+        ? "deadline" as const : "lookup_error" as const;
+    },
+  );
+  try { return result(await Promise.race([inspected, deadline])); }
+  finally { cancelDeadline?.(); }
+}
+
+/** Boolean compatibility API: only a proven match admits the listener. */
+export async function ownsIpv4LoopbackListener(
+  port: number,
+  expectedPid: number,
+  io: LoopbackOwnerLookupIo = {},
+): Promise<boolean> {
+  return (await inspectIpv4LoopbackListener(port, expectedPid, io)).kind === "match";
 }
 
 /**
@@ -474,6 +567,8 @@ export async function ownsIpv4LoopbackListener(
  * revalidates immediately before each kill.
  * Never overrides a rejected ocx verifier result. Never drops TCP rows while a
  * rejected live or protected ocx listener owns the port, or when the scan failed.
+ * A denied `mayMutateFn` ends the wait: no kill or TCP-row drop may run under
+ * an authority that no longer holds.
  */
 export async function reclaimListenPort(
   port: number,
@@ -497,13 +592,21 @@ export async function reclaimListenPort(
   const dropTcpFn = opts.dropTcpFn ?? dropWindowsTcpRowsForLocalPort;
   const isAvailableFn = opts.isAvailableFn ?? isPortAvailable;
   const sleep = opts.sleepMs ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)));
+  let denied = false;
+  const mayMutate = (): boolean => {
+    try { denied ||= opts.mayMutateFn !== undefined && opts.mayMutateFn() !== true; } catch { denied = true; }
+    return !denied;
+  };
 
   const deadline = Date.now() + timeoutMs;
   let lastScan = 0;
   const killed = new Set<number>();
 
   for (;;) {
-    if (await isAvailableFn(port, hostname)) return true;
+    const available = await isAvailableFn(port, hostname);
+    // The authority may have changed while the availability probe was in flight.
+    if (!mayMutate()) return false;
+    if (available) return true;
     if (Date.now() >= deadline) return false;
 
     if (Date.now() - lastScan >= scanIntervalMs) {
@@ -544,10 +647,13 @@ export async function reclaimListenPort(
         if (!killed.has(pid)) {
           // Revalidate immediately before termination.
           if (isAliveFn(pid) && verifyOcxFn(pid) === pid && mayKillThis) {
+            if (!mayMutate()) return false;
             try {
-              killFn(pid);
+              if (opts.mayMutateFn) killFn(pid, mayMutate);
+              else killFn(pid);
               killed.add(pid);
             } catch {
+              if (denied) return false;
               // Kill failed: keep waiting and never reset this listener's TCP rows.
               protectedOcxListener = true;
             }
@@ -577,9 +683,13 @@ export async function reclaimListenPort(
       // Reset those IPv4 TCBs (and ghost LISTEN rows) so the configured port can bind again —
       // without killing the browser process. Only safe when no live foreign/protected listener remains.
       if (dropTcpRows) {
+        // Same gate as the kill path: denied authority never runs SetTcpEntry.
+        if (!mayMutate()) return false;
         try {
-          dropTcpFn(port);
+          if (opts.mayMutateFn) dropTcpFn(port, mayMutate);
+          else dropTcpFn(port);
         } catch {
+          if (denied) return false;
           /* access denied / unsupported — keep waiting */
         }
       }

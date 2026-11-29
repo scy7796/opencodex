@@ -50,10 +50,10 @@ ocx claude
 | `CLAUDE_CODE_AUTO_COMPACT_WINDOW` | 自動コンテキスト圧縮のしきい値(デフォルト `829800`)。自動コンテキストがオンのときのみ注入します |
 | `ANTHROPIC_MODEL` | `claudeCode.model` (任意) |
 | `ANTHROPIC_DEFAULT_HAIKU_MODEL` | `claudeCode.tierModels.haiku ?? claudeCode.smallFastModel` (任意、従来の `ANTHROPIC_SMALL_FAST_MODEL` もサポート) |
-| `ANTHROPIC_DEFAULT_{OPUS,SONNET,FABLE}_MODEL` | `claudeCode.tierModels.*`（サブスクリプション起動で未設定の場合はネイティブの `claude-opus-5-5[1m]` / `claude-sonnet-5-5[1m]` / `claude-fable-5-1[1m]`） |
+| `ANTHROPIC_DEFAULT_{OPUS,SONNET,FABLE}_MODEL` | `claudeCode.tierModels.*`。ローカルでサブスクリプションを使って起動し、`nativePassthrough` が有効でコンテキストの計算モードが 1M（既定）の場合、自動マーキングの対象となる未設定スロットにはネイティブの `claude-opus-5-5[1m]` / `claude-sonnet-5-5[1m]` が入ります。Fable には Claude Code 2.1.290 以降で `claude-fable-5-2[1m]`、それより古い場合やバージョンが不明な場合は `claude-fable-5-1[1m]` が入ります。`claudeCode.contextAccounting` を `200k` に設定すると、`[1m]` は自動付与されず、未設定スロットは空のままです。 ダッシュボードの手動設定用コマンドは、Fable スロットが設定されている場合にのみ Fable をエクスポートします。未設定の場合、コマンドを貼り付けたシェルの Claude Code がモデルを選びます。 |
 | `ANTHROPIC_DEFAULT_{OPUS,SONNET,FABLE,HAIKU}_MODEL_NAME` | OpenCodex がルーティングエイリアスを設定した Tier スロットの `/model` ラベル（例: `ocx-claude-native--gpt-6.1-sol` → `gpt-6.1-sol (native)`）。launchd のシステム環境とシェルフックにも同じ組で書き込みます。モデル ID はエイリアスのままです。自分で設定したスロットやラベルは変更しません |
 | `CLAUDE_CODE_ALWAYS_ENABLE_EFFORT` | `alwaysEnableEffort` がオンなら `1` (条件付き) |
-| `ENABLE_TOOL_SEARCH` | `claudeCode.toolSearch` が設定されている場合 (条件付き、既定はオフ) |
+| `ENABLE_TOOL_SEARCH` | `claudeCode.toolSearch` が設定されている場合 (条件付き、既定では注入せず Claude Code 自身の既定値に従う) |
 | `CLAUDE_CODE_MAX_CONTEXT_TOKENS` | `maxContextTokens` が設定された場合の従来コンテキスト上書き値 (条件付き) |
 直接 export した変数が常に優先します。追加引数はそのまま渡されます: `ocx claude -p "hello"`。
 
@@ -124,8 +124,21 @@ hook を削除します。Claude Desktop は独立した profile を使用し、
 
 プロキシが保存済み OAuth 認証情報を使う管理対象のネイティブリクエストでは、宣言されたカスタムツール名も遅延参照とインライン追加・削除で揃えます。引数、スキーマ、キャッシュマーカーは保持します。システムメッセージ内のインライン変更には `inline-tools-2026-09-15` を指定してください。対応する型付きブロックがある場合、ファーストパーティ宛てのビルダーはこのヘッダーを保持します。
 
-`claudeCode.nativePassthrough: false` でオフにでき、`claudeCode.anthropicBaseUrl` で別のアドレスを
-指定できます。
+`claudeCode.nativePassthrough: false`、`ocx claude config set --native-passthrough off`、または
+ダッシュボードの Providers → Anthropic Claude → Accounts にある Claude アカウントプールの下の
+**Claude ネイティブパススルー** トグルでオフにでき、
+`claudeCode.anthropicBaseUrl` で別のアドレスを指定できます。Claude のモデル選択画面と Claude Desktop の受信時エイリアスは、`modelMap` より先に解決されます。
+エイリアスではないモデル ID をキーにした `modelMap` エントリは、パススルーのオン・オフにかかわらず、
+指定された別のプロバイダーのモデルへリクエストを送ります。パススルーをオフにすると、マッピングのない
+Claude のモデル ID はルーターに渡されます。ルーターはまずルーティングポリシーのエイリアスを確認し、次にコンボのエイリアスを確認します。
+どちらにも一致しない場合は、その ID を `defaultModel` にした有効なプロバイダー、
+有効な `anthropic` または `anthropic-*` プロバイダー、その ID をモデル一覧に含むプロバイダー、
+プロバイダー側のモデルエイリアス、最後に既定のプロバイダーの順に確認します。
+ルートが Anthropic OAuth プロバイダーの場合は OpenCodex に保存した Anthropic アカウントが処理し、2 つ目の
+アカウントを保存していれば 429 時のフェイルオーバーが加わります。能動的な
+Claude OAuth アカウントプールは `anthropicAccountPool.enabled` を有効にすると適用されます。
+ルーティングは次のリクエストから切り替わります。実行中の Claude Code セッションは、モデルスロットと
+コンテキストウィンドウを合わせるために再起動してください。
 
 ## Claude Desktop のモード: ゲートウェイ（デフォルト）と 1P
 
@@ -166,7 +179,7 @@ unknown は設定がまだ opencodex のプロキシを指すか判断できな�
 
 ### Picker モード: 1P の Code タブで opencodex モデルを表示する
 
-Picker モードは 1P モードの一部です。macOS と Windows で 1P を選ぶとデフォルトで有効になりますが、
+Picker モードは 1P モードの一部です。macOS、Windows、Linux で 1P を選ぶとデフォルトで有効になりますが、
 `claudeCode.intercept.picker: false` を設定した場合は無効です。1P の Desktop の Code タブにある
 モデルピッカーを書き換え、利用できる opencodex モデルを名前付きで表示します。初回の有効化時は、
 macOS がログインキーチェーン内、Windows が現在のユーザーのルートストアでローカル証明書認証局を信頼するよう求めることがあります。この認証局の
@@ -180,9 +193,8 @@ macOS がログインキーチェーン内、Windows が現在のユーザーの
 旧 ID からの一度限りの移行では、以前の信頼を削除するために同意が必要になる場合があります。
 削除が完了するまでは Picker は利用できず、適用済みプロファイルは復号しない中継を使います。
 キーチェーンのロック解除やアプリの資格情報へのアクセス許可は macOS 独自の動作で、再起動や更新時にも
-表示される場合があります。Windows では `on` や `trust` の明示的な実行時にルート追加の確認が表示されることがあります。Linux は Picker 非対応で、Picker の CA、資格情報ストア、
-プロキシの処理を開始しません。通常の Claude インターセプトは利用でき、ローカル CA ファイルには
-所有者、シンボリックリンク、ファイル権限、Windows ACL の検査が適用されます。
+表示される場合があります。Windows では `on` や `trust` の明示的な実行時にルート追加の確認が表示されることがあります。
+Linux で Picker を明示的に有効にすると、`certutil` がユーザーの NSS データベースに制約付き Picker CA を信頼済みとして登録します。
 
 Picker モードが有効な間、Claude Desktop のネットワークは OpenCodex を経由します。OpenCodex が停止
 すると、Picker モードをオフにするか Desktop を完全に再起動するまで Desktop はオフラインになります。
@@ -191,6 +203,8 @@ Picker モードが有効な間、Claude Desktop のネットワークは OpenCo
 Picker プロファイルを選択した後は、Claude Desktop を完全に終了して開き直してください。
 
 Picker モードは 1P の一部なので、[1P のアカウントリスク](#1pオプトイン)も同じように適用されます。
+
+上流サーバーの最初の応答前に、60 秒間転送が進まない Picker アップロードは終了します。タイムアウトしたアップロードに成功応答は返しません。HTTP/2 では対象のストリームだけをリセットします。上流のバックプレッシャーで転送が一時停止している間は、このタイマーも停止します。アップロード完了時または上流の最初の応答時にタイマーを解除します。このアイドル監視はアップロード全体の所要時間に追加の上限を設けません。既存のランタイムやプロトコルの制限は引き続き適用されます。応答ストリームはこのタイマーの対象外です。
 
 ### Code タブで opencodex モデルを使う（1P バインディング）
 
@@ -349,7 +363,15 @@ Claude Code は未知モデルのコンテキストを 200k トークンとし�
    `[1m]` 標識が付きます。ディスカバリーと Desktop のピッカー行はこのしきい値に従わず、固定の 829,800 トークン下限
    （Anthropic 経路の Claude モデルは実際の 1M）を使います。
 2. `CLAUDE_CODE_AUTO_COMPACT_WINDOW`(デフォルト `829800`、範囲 `100000`–`1000000`)を注入し、該当
-   地点で会話を自動要約します。
+   地点で会話を自動要約します。プロキシ経由の `ocx claude` では、カタログにより小さいウィンドウが
+   ある場合に `--settings` でモデル別のしきい値を設定できます。引数がランチャーの上限を超えると、
+   環境変数が使われます。
+
+生成された JSON は Claude Code のコマンドライン設定として適用されます。優先順位はローカル、プロジェクト、ユーザーの設定ファイルより上で、管理設定より下です。`--settings <file>` または `--autocompact` を指定すると、JSON の生成をスキップします。ランチャーは明示された `--settings` の引数をそのまま渡し、ファイルの処理は Claude Code に任せます。
+
+いずれかのオプションで JSON の生成をスキップしても、自動コンテキストが設定した `CLAUDE_CODE_AUTO_COMPACT_WINDOW` はそのまま引き継がれます。この変数を明示的にエクスポートした場合も、JSON は生成されず、その値が引き継がれます。Claude Code では、この変数の有効な値が `--autocompact` や保存済みの圧縮設定より優先されます。ファイルの圧縮設定を使うには、`claudeCode.autoContext` を `false` にして自動注入を止め、エクスポート済みの `CLAUDE_CODE_AUTO_COMPACT_WINDOW` を解除し、`--settings <file>` を指定します。[Claude Code の自動圧縮設定の優先順位](https://code.claude.com/docs/en/model-config#set-the-auto-compact-window)を参照してください。
+
+オプションの値や `--` より後の引数も含め、いずれかの引数が Remote Control のコマンドまたは別名（`remote-control`、`rc`、`bridge`、`remote`、`sync`）と完全に一致する場合、ランチャーは生成した設定を適用せず、元の引数と起動環境をそのまま渡します。
 
 設定状態は 3 つです。
 
@@ -360,9 +382,7 @@ Claude Code は未知モデルのコンテキストを 200k トークンとし�
 **接続 → Claude** で圧縮値を調整できます。**警告:** モデルの実際のコンテキストウィンドウより大きく上げると
 要約を開始する前にチャットエラーが発生します。
 
-コンテキスト超過エラーの正規化では、プロバイダーのエラーメッセージの先頭 65,536 UTF-16 コード単位だけを使います。
-末尾の診断情報やトークン数は、省略を示す印なしで失われることがあります。
-詳しい制限とトークン数の扱いは[英語ガイド](/guides/claude-code/#auto-context-big-context-models-without-the-200k-ceiling)を参照してください。
+Messages のエラー応答の正規化では、プロバイダーの文章やトークン数ではなく固定文を使います。認識したコンテキスト超過は `prompt is too long: The request exceeds the model's context window.` として返します。最初のフィールドが error イベントのストリームブロックは 1 MiB まで保持し、超過時は圧縮を促さない固定エラーにします。対象範囲と二つの例外は[英語ガイド](/guides/claude-code/#auto-context-big-context-models-without-the-200k-ceiling)を参照してください。
 
 1M 未満のネイティブ Anthropic モデルには自動で標識を付けません。自分で export した圧縮値は起動スロットの標識に優先し、プロキシは**ユーザーが指定した**値を基準にどのモデルに安全に標識を付けるか決定します。ディスカバリー行はその export を無視し、固定の下限を保ちます。
 直接編集した設定値が不正な場合は 829,800 に戻ります。
@@ -528,14 +548,14 @@ Messages → Responses に変換されるリクエストでは、Claude Code の
 
 | Messages 入力 | Responses 出力 |
  --- | --- |
-| 最上位 `system` | `instructions`(テキストブロックを `\n\n` で連結) |
-| `messages[].role: "system"` | `instructions` にもマージ |
+| 最上位 `system` | `instructions`(テキストブロックを `\n\n` で連結)。Codex ログイン経由の GPT-6.2 Sol と Astra では、キャッシュできるよう最初の `developer` メッセージとして送信 |
+| `messages[].role: "system"` | 元の位置で `developer` メッセージに変換 |
 | ユーザーテキスト / 画像 | `input_text` / `input_image`(base64 → data URL) |
 | Assistant テキスト | `output_text` |
 | Assistant `tool_use` | `function_call`(`input` → JSON 文字列に変換した `arguments`) |
 | ユーザー `tool_result` | `function_call_output`(`is_error` → `[tool error]` 接頭辞) |
 | `thinking` / `redacted_thinking` 再生 | シグネチャと秘匿ペイロードを境界付き `ocxr1` エンベロープに保持した `reasoning` 項目 |
-| Function ツール | `{type: "function"}`(`web_search*` → `{type: "web_search"}`). `api.anthropic.com` への翻訳ルートでは、型付き `web_search_*` と `web_fetch_*` 宣言も Anthropic に送信され、サーバー側で実行されます。ただし Web 検索サイドカーが `web_search` を提供する場合はそちらが優先されます。検索と取得の結果は `server_tool_use` と対応する `web_search_tool_result` / `web_fetch_tool_result` としてクライアントに返されます |
+| Function ツール | `{type: "function"}`(`web_search*` → `{type: "web_search"}`). `api.anthropic.com` への翻訳ルートでは、型付き `web_search_*` と `web_fetch_*` 宣言も Anthropic に送信され、サーバー側で実行されます。ただし Web 検索サイドカーが `web_search` を提供する場合はそちらが優先されます。検索と取得の結果は `server_tool_use` と対応する `web_search_tool_result` / `web_fetch_tool_result` としてクライアントに返されます `allowed_domains`、`blocked_domains`、`user_location` を指定したホスト検索は翻訳された Responses/Chat ルートから除外され、強制すると 400 を返します。有効な `defer_loading` 関数定義は通常の関数として呼び出せます。[翻訳の制限](/guides/claude-code/#search-restrictions-and-deferred-tools-on-translated-routes)を参照してください。 |
 | `tool_choice` | `auto`→`auto`、`none`→`none`、`any`→`required`、名前指定関数→`{type:"function",name}`、ホスト型 WebSearch/web_search→`{type:"web_search"}` |
 | `max_tokens` | `max_output_tokens` |
 | `stop_sequences` | `stop` |
@@ -566,7 +586,7 @@ role、`tool_use_id` のない `tool_result`、id/name のない `tool_use`、na
 **エラー分類:** 400 `invalid_request_error`、401 `authentication_error`、
 402 `billing_error`、403 `permission_error`、404 `not_found_error`、409 `conflict_error`、
 413 `request_too_large`、429 `rate_limit_error`、504 `timeout_error`、529 `overloaded_error`、
-それ以外の 5xx は `api_error` です。`Retry-After` はそのまま維持します。
+それ以外の 5xx は `api_error` です。`Retry-After` は整数の秒数で送信し（HTTP 日付は残り秒数に変換）、上限は 8 日です。
 
 ## プロンプトキャッシュとトークン使用量
 
@@ -574,9 +594,9 @@ role、`tool_use_id` のない `tool_result`、id/name のない `tool_use`、na
 分岐点と最上位自動 `cache_control` を管理します。安定した会話では通常キャッシュヒット率が約
 99.9% です。
 
-**ネイティブ OpenAI/ChatGPT ルーティング:** セッションスコープ `prompt_cache_key`(`metadata.user_id` があれば
-使用、なければシステム内容ハッシュ使用)とキャッシュ選好のための `session_id` ヘッダーを作ります。
-キャッシュキーにはモデルと全体ツールスキーマが含まれます。
+**ネイティブ OpenAI/ChatGPT ルーティング:** `prompt_cache_key`(`metadata.user_id` が文字列であれば
+使用、なければシステム内容ハッシュ使用)と、セッション識別子がある場合のみキャッシュ選好のための `session_id` ヘッダーを作ります(共有フォールバックキーからは作りません)。
+システム内容ハッシュから作るフォールバックキー(システム内容がある場合のみ)には、モデルと全体ツールスキーマも含まれます。
 
 **トークン計算:** Anthropic 出力は `input_tokens` から `cached_tokens` と `cache_write_tokens` を引き、
 それぞれ `cache_read_input_tokens` と `cache_creation_input_tokens` として公開します。リクエストログはこれを再び

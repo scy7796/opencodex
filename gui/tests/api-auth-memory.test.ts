@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { Window } from "happy-dom";
-import { configureApiTargets, fetchAudioUpload, installApiAuthFetch, installApiSessionFromHtml, resetApiAuthFetchForTests } from "../src/api";
+import { bootstrapApiSession, configureApiTargets, fetchAudioUpload, fetchDesktopSession, installApiAuthFetch, installApiSessionFromHtml, resetApiAuthFetchForTests } from "../src/api";
 import { targetsFromMachineStatus, type MachineStatusV1 } from "../src/api-targets";
 
 const LEGACY_TOKEN_KEY = "opencodex-api-token";
@@ -52,6 +52,16 @@ async function installMockAuthFetch(handler: typeof fetch): Promise<void> {
   // installApiAuthFetch replaces window.fetch — keep globalThis in sync for bare `fetch()`.
   Object.defineProperty(globalThis, "fetch", { configurable: true, value: window.fetch });
 }
+
+test("Desktop POST receives a single 401 without bootstrap, admin prompt or replay", async () => {
+  const requests: string[] = []; let prompts = 0;
+  resetApiAuthFetchForTests(async () => { prompts++; return "fixture-admin"; });
+  await installMockAuthFetch((async input => { requests.push(String(input)); return Response.json({ error: "unauthorized" }, { status: 401 }); }) as typeof fetch);
+  const response = await fetchDesktopSession("/api/codex/desktop-compatibility/runtime", { method: "POST", body: "{}" });
+  expect(response.status).toBe(401); expect(requests).toEqual(["/api/codex/desktop-compatibility/runtime"]); expect(prompts).toBe(0);
+  await expect(fetchDesktopSession("http://other.example.test/api/codex/desktop-compatibility/runtime", { method: "POST" })).rejects.toThrow("desktop_target_changed");
+  expect(requests).toHaveLength(1);
+});
 
 /**
  * Declare a bind that requires a typed credential, as `serveGuiFile` does from
@@ -511,6 +521,7 @@ test("a session minted for another origin is rejected and the prompt fallback st
 });
 
 test("a renewed two-origin session attaches only to its bound server and carries browser origin plus CSRF", async () => {
+  window.localStorage.setItem("opencodex.dashboard-device-proof", `ocx_proof_${"A".repeat(43)}`);
   injectSessionMeta("ocx_session_stale", "stale-csrf", "http://localhost");
   const status: MachineStatusV1 = {
     mode: "client", connected: true, machineBase: "http://localhost",
@@ -530,6 +541,7 @@ test("a renewed two-origin session attaches only to its bound server and carries
     const url = new URL(input instanceof Request ? input.url : String(input), "http://localhost/");
     const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
     if (url.origin === "https://hub.example.test" && url.pathname === "/opencodex-session") {
+      expect(headers.has("X-OpenCodex-Device-Proof")).toBe(false);
       return htmlResponseAt(
         sessionDocumentHtml("ocx_session_remote", "remote-csrf", "http://localhost", "https://hub.example.test"),
         "https://hub.example.test/opencodex-session",
@@ -555,9 +567,14 @@ test("a renewed two-origin session attaches only to its bound server and carries
   const evilHeaders = seen.get("https://evil.example.test")?.[0];
   expect(evilHeaders?.get("X-OpenCodex-API-Key")).toBeNull();
   expect(evilHeaders?.get("X-OpenCodex-GUI-Origin")).toBeNull();
+  for (const entries of seen.values()) for (const headers of entries) expect(headers.has("X-OpenCodex-Device-Proof")).toBe(false);
 });
 
 test("relay requests carry independent shared and machine sessions without cross-target leakage", async () => {
+  window.localStorage.setItem("opencodex.dashboard-device-proof", `ocx_proof_${"A".repeat(43)}`);
+  let proofReads = 0;
+  const storageGet = window.localStorage.getItem.bind(window.localStorage);
+  Object.defineProperty(window.localStorage, "getItem", { configurable: true, value: (key: string) => { if (key === "opencodex.dashboard-device-proof") proofReads++; return storageGet(key); } });
   injectSessionMeta("ocx_session_machine", "machine-csrf", "http://localhost");
   const seen = new Map<string, Headers>();
   const mockFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -573,6 +590,7 @@ test("relay requests carry independent shared and machine sessions without cross
     connectedAt: "2026-08-28T00:00:00.000Z", hubReachability: "unknown",
   };
   configureApiTargets(targetsFromMachineStatus("", relayStatus));
+  expect(await bootstrapApiSession("shared")).toBe(false);
   expect(installApiSessionFromHtml("shared", sessionDocumentHtml(
     "ocx_session_hub", "hub-csrf", "http://localhost", "https://hub.example.test",
   ))).toBe(true);
@@ -592,6 +610,8 @@ test("relay requests carry independent shared and machine sessions without cross
   const unknown = seen.get("/api/config")!;
   expect(unknown.get("x-opencodex-api-key")).toBeNull();
   expect(unknown.get("x-opencodex-machine-session")).toBeNull();
+  for (const headers of seen.values()) expect(headers.has("X-OpenCodex-Device-Proof")).toBe(false);
+  expect(proofReads).toBe(0);
 });
 
 test("a mismatched bootstrap response/server origin clears every in-memory session field", async () => {
@@ -618,4 +638,60 @@ test("a mismatched bootstrap response/server origin clears every in-memory sessi
   expect((await fetch("https://hub.example.test/api/config")).status).toBe(401);
   expect(seenKeys).toEqual(["ocx_session_stale", null]);
   expect(sessionStorage.getItem(LEGACY_TOKEN_KEY)).toBeNull();
+});
+
+test("only successful key and link inventory mutations emit a source inventory event", async () => {
+  let events = 0;
+  window.addEventListener("opencodex:usage-source-inventory-changed", () => { events++; });
+  await installMockAuthFetch((async (input: RequestInfo | URL) => {
+    const url = String(input);
+    return new Response(null, { status: url.includes("fail=1") ? 403 : 200 });
+  }) as typeof fetch);
+  for (const [path, method] of [["/api/keys", "POST"], ["/api/keys/rotate/commit", "POST"], ["/api/link/apply", "POST"], ["/api/link/lnk_a", "DELETE"]]) {
+    await fetch(path!, { method });
+  }
+  expect(events).toBe(4);
+  await fetch("/api/keys?fail=1", { method: "DELETE" });
+  await fetch("/api/keys/reveal", { method: "POST" });
+  await fetch("/api/link/probe", { method: "POST" });
+  await fetch("/api/keys", { method: "GET" });
+  expect(events).toBe(4);
+});
+
+test("a missing event constructor does not turn a successful key mutation into failure", async () => {
+  await installMockAuthFetch((async () => new Response(null, { status: 200 })) as typeof fetch);
+  const descriptor = Object.getOwnPropertyDescriptor(window, "CustomEvent");
+  try {
+    Object.defineProperty(window, "CustomEvent", { configurable: true, value: undefined });
+    expect((await fetch("/api/keys", { method: "POST" })).status).toBe(200);
+  } finally {
+    if (descriptor) Object.defineProperty(window, "CustomEvent", descriptor);
+    else Reflect.deleteProperty(window, "CustomEvent");
+  }
+});
+
+test("a Remote Link Child sends its own link status and diagnostics reads with its machine session (#8985)", async () => {
+  injectSessionMeta("ocx_session_child", "child-csrf", "http://localhost");
+  const childStatus = (link: boolean): MachineStatusV1 => ({
+    mode: "client", connected: true, machineBase: "http://localhost", sharedBase: "http://localhost/api/machine/hub-relay",
+    sharedServerOrigin: "http://localhost", managementTransport: "relay", apiKeyId: "child-key", protocolVersion: 1,
+    connectedAt: "2026-11-21T00:00:00.000Z", hubReachability: "online",
+    ...(link ? { link: { linkId: "lnk_0123456789abcdef", home: "studio", readOnly: true as const } } : {}),
+  });
+  configureApiTargets(targetsFromMachineStatus("", childStatus(true)));
+  const seen: [string, string | null][] = [];
+  await installMockAuthFetch((async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : String(input), "http://localhost/");
+    const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+    seen.push([url.pathname, headers.get("X-OpenCodex-API-Key")]);
+    return Response.json({});
+  }) as typeof fetch);
+  await fetch("/api/link/status?children=1");
+  await fetch("/api/link/diagnostics?limit=100");
+  expect(seen).toEqual([["/api/link/status", "ocx_session_child"], ["/api/link/diagnostics", "ocx_session_child"]]);
+  // A hub client has no link of its own on this listener; its classification is unchanged.
+  configureApiTargets(targetsFromMachineStatus("", childStatus(false)));
+  seen.length = 0;
+  await fetch("/api/link/status");
+  expect(seen).toEqual([["/api/link/status", null]]);
 });

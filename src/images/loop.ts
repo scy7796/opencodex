@@ -1,4 +1,9 @@
+import { getProviderRegistryEntry } from "../providers/registry";
+import { resolveVideoImageInput } from "./video-image-input";
+import type { AnthropicImageRecovery } from "../server/responses/image-context-recovery";
 import type { createAnthropicThinkingRecovery } from "../server/responses/anthropic-thinking-recovery";
+import { markSidecarContextOverflow, sidecarLoopTerminalEvent, upstreamErrorCode, type SidecarLoopFailure } from "../server/responses/context-overflow";
+import { markVerifiedModelNotInPlanResponse, MODEL_NOT_IN_PLAN_CODE, verifiedPlanRefusalMessage } from "../lib/errors";
 import { bindAnthropicRejectionResponse } from "../adapters/anthropic-rejection-memo";
 /**
  * Media bridge agentic loop — supports both image and video generation sidecars.
@@ -21,13 +26,16 @@ import { namespacedToolName, toolChoiceToolPredicate } from "../types";
 import { isAnthropicInstanceId } from "../providers/anthropic-instance-id";
 import { cloneProviderOpaqueToolCallMetadata } from "../responses/provider-opaque-metadata";
 import type { AttemptRecoveryKind } from "../usage/log";
+import { sumCreditReadings, withMissingCreditReading } from "../usage/credit-billing";
 import { bridgeToResponsesSSE } from "../bridge";
-import { isTerminalRefusalIncomplete } from "../bridge/terminal-refusal";
+import { isTruncatedStopReason } from "../responses/truncated-stop-reason";
 import { clearableDeadline, idleDeadline } from "../lib/abort";
 import { readBoundedResponseBody } from "../lib/bounded-body";
-import { applyUpstreamRecoveryInit, fetchWithResetRetry, prepareSameTarget429Wait, isNonReplayableResponse, SendBudgetExhaustedError } from "../lib/upstream-retry";
+import { applyUpstreamRecoveryInit, fetchWithResetRetry, prepareSameTarget429Wait, isNonReplayableResponse, isSameTargetRetryHold, RESET_RETRY_MAX_ATTEMPTS, SendBudgetExhaustedError } from "../lib/upstream-retry";
+import { unwrapUpstreamRetryEvidenceError } from "../codex/auth-context";
+import { HostedAdvisorSpendRefusal } from "../server/responses/policy-request-scope";
 import { rateLimitRetryDelayMs } from "../providers/key-failover";
-import { releaseProviderRequestSlot, sendTrackingRequestSlot, type ProviderRequestSlot } from "../providers/request-pacing";
+import { releaseProviderRequestSlot, RequestPacingQueueOverloadError, sendTrackingRequestSlot, type ProviderRequestSlot } from "../providers/request-pacing";
 import {
   createTranslatorBudget,
   isTranslatorBudgetExceededError,
@@ -35,11 +43,11 @@ import {
   TRANSLATOR_MAX_TURN_BYTES,
   TranslatorBudgetExceededError,
 } from "../lib/translator-budget";
-import { parseStreamWithProgress, RoutedModelInactivityError, WebSearchStreamProtocolError, WebSearchAdapterEventError } from "../web-search/progress-stream";
+import { parseStreamWithProgress, withHeartbeats, RoutedModelInactivityError, WebSearchConsumerInactivityError, WebSearchStreamProtocolError, WebSearchAdapterEventError } from "../web-search/progress-stream";
 import { fulfillImageCall } from "./fulfill";
 import { parseVideoCallArgs, pollVideoWithHeartbeats, buildVideoResult, createVideoBudget } from "./fulfill-video";
-import { submitVideoJob } from "./xai-video-client";
-import { downloadVideoToArtifact, createImageBudget, pruneArtifacts } from "./artifacts";
+import { videoWireFor } from "./video-wire";
+import { createImageBudget, pruneArtifacts } from "./artifacts";
 import { IMAGE_GEN_TOOL_NAME, VIDEO_GEN_TOOL_NAME } from "./synthetic-tool";
 import type { ImageBridgePlan, VideoBridgePlan } from "./types";
 import { guardEmptyToolCatalogStream, type ClientToolCatalogRestriction } from "../lib/empty-tool-catalog";
@@ -170,10 +178,12 @@ function scanEventsForImageCall(events: AdapterEvent[], toolNames: Set<string>):
   calls: ImageCall[];
   passthrough: AdapterEvent[];
   hasRealToolCall: boolean;
+  hasIncompleteToolCall: boolean;
 } {
   const calls: ImageCall[] = [];
   const passthrough: AdapterEvent[] = [];
   let hasRealToolCall = false;
+  let hasIncompleteToolCall = false;
   let pending: { name: string; id: string; argsBuf: string; events: AdapterEvent[]; providerMetadata?: OcxProviderOpaqueToolCallMetadata } | null = null;
   const flushPending = (): void => {
     if (!pending) return;
@@ -196,7 +206,10 @@ function scanEventsForImageCall(events: AdapterEvent[], toolNames: Set<string>):
       pending.events.push(e);
     } else if (e.type === "tool_call_end" && pending) {
       pending.events.push(e);
-      if (toolNames.has(pending.name)) {
+      if (e.incomplete) {
+        hasIncompleteToolCall = true;
+        passthrough.push(...pending.events);
+      } else if (toolNames.has(pending.name)) {
         calls.push({ id: pending.id, name: pending.name, args: pending.argsBuf, providerMetadata: pending.providerMetadata });
       } else {
         passthrough.push(...pending.events);
@@ -209,7 +222,7 @@ function scanEventsForImageCall(events: AdapterEvent[], toolNames: Set<string>):
     }
   }
   flushPending();
-  return { calls, passthrough, hasRealToolCall };
+  return { calls, passthrough, hasRealToolCall, hasIncompleteToolCall };
 }
 
 async function* replay(events: AdapterEvent[]): AsyncGenerator<AdapterEvent> {
@@ -283,10 +296,19 @@ function jsonError(status: number, message: string, event?: Extract<AdapterEvent
 /** Hard provider/parse failure inside an iteration. The eager first iteration converts it to a
  *  non-2xx jsonError; later (already-streaming) iterations surface it as an in-stream error event. */
 class LoopError extends Error {
-  constructor(readonly status: number, message: string, readonly event?: Extract<AdapterEvent, { type: "error" }>) {
+  constructor(
+    readonly status: number,
+    message: string,
+    readonly event?: Extract<AdapterEvent, { type: "error" }>,
+    readonly detail?: Pick<SidecarLoopFailure, "upstreamCode" | "nonReplayable" | "verifiedPlanRefusal">,
+  ) {
     super(message);
     this.name = "LoopError";
   }
+}
+
+function loopFailure(e: LoopError): SidecarLoopFailure {
+  return { status: e.status, message: e.message, ...(e.event ? { event: e.event } : {}), ...e.detail };
 }
 
 /**
@@ -294,8 +316,12 @@ class LoopError extends Error {
  * metadata, and the optional image/video bridge plans.
  */
 export interface ImageBridgeDeps {
+  configureModelSendAllowance?: (baseSends: number) => void;
   thinkingRecovery?: ReturnType<typeof createAnthropicThinkingRecovery>;
+  imageRecovery?: AnthropicImageRecovery;
   parsed: OcxParsedRequest;
+  /** Chat delivery only; never copied into parsed generation options. */
+  chatRawReasoningVisible?: boolean;
   clientToolCatalogRestriction?: ClientToolCatalogRestriction;
   adapter: ProviderAdapter;
   incomingMeta: IncomingMeta;
@@ -318,9 +344,9 @@ export interface ImageBridgeDeps {
   onIterationEnd?: () => void;
   /** Max image-generation rounds before forcing a final answer. Defaults to 3; clamped to [0, 10]. */
   maxRounds?: number;
-  /** Connect / response-header budget for non-runTurn iterations. */
+  /** Response-header budget for HTTP iterations. Zero disables the timer. */
   connectTimeoutMs?: number;
-  /** Stall budget (seconds) forwarded to bridgeToResponsesSSE; also bounds runTurn collect. */
+  /** Inactivity budget (seconds) for HTTP bodies, runTurn collection, and downstream SSE. Zero disables it. */
   stallTimeoutSec?: number;
   /** Provider-specific fetch (e.g. xAI transport wrapper). Falls back to global fetch. */
   fetchImpl?: typeof globalThis.fetch;
@@ -330,12 +356,14 @@ export interface ImageBridgeDeps {
   waitForRequestSlot?: (signal?: AbortSignal) => Promise<ProviderRequestSlot | void>;
   /** Raw adapter usage at the terminal event, pre wire-normalization (see bridgeToResponsesSSE onUsage). */
   onUsage?: (usage: OcxUsage | undefined) => void;
+  proxyErrorContext?: object;
   /**
    * After an `on429` rotation, offered the usage of the hidden iterations the left credential
-   * served. Returning true means it was billed to that credential's attempt, so `onUsage` will not
+   * served, including undefined when no usage arrived. Returning true hands off the old attempt,
+   * so `onUsage` will not
    * report it again; the client terminal still includes it.
    */
-  onRotatedUsage?: (usage: OcxUsage) => boolean;
+  onRotatedUsage?: (usage: OcxUsage | undefined) => boolean;
   /**
    * Optional 429 failover for the routed (non-xAI) model. Return a rebuilt adapter for the
    * rotated credential, or null when the pool is exhausted. Async hooks support OAuth refresh;
@@ -372,6 +400,8 @@ export interface ImageBridgeDeps {
   forceEmptyResponseId?: boolean;
   /** Responses inbound only: deliver a non-retryable upstream refusal as `response.failed`. */
   terminalRefusalAsFailed?: boolean;
+  /** False for Chat/Messages inbound: their clients never parse `<oai-mem-citation>`, so text stays raw. */
+  escapeMemoryCitationTags?: boolean;
 }
 
 /**
@@ -386,25 +416,28 @@ export async function runWithImageBridge(deps: ImageBridgeDeps): Promise<Respons
   let adapter = deps.adapter;
   const maxRounds = clampImageMaxRounds(deps.maxRounds ?? DEFAULT_MAX_ROUNDS);
   const HARD_CAP = maxRounds + 1;
-  const connectTimeoutMs = typeof deps.connectTimeoutMs === "number" && Number.isFinite(deps.connectTimeoutMs) && deps.connectTimeoutMs > 0
+  const connectTimeoutMs = typeof deps.connectTimeoutMs === "number" && Number.isFinite(deps.connectTimeoutMs) && deps.connectTimeoutMs >= 0
     ? Math.floor(deps.connectTimeoutMs)
     : CONNECT_TIMEOUT_MS;
-  const stallTimeoutMs = typeof deps.stallTimeoutSec === "number" && Number.isFinite(deps.stallTimeoutSec) && deps.stallTimeoutSec > 0
+  const stallTimeoutMs = typeof deps.stallTimeoutSec === "number" && Number.isFinite(deps.stallTimeoutSec) && deps.stallTimeoutSec >= 0
     ? Math.floor(deps.stallTimeoutSec * 1000)
     : STALL_TIMEOUT_MS;
   const fetchImpl = deps.fetchImpl ?? globalThis.fetch;
   let paidImageCalls = 0;
   let paidVideoCalls = 0;
   let hiddenUsage: OcxUsage | undefined;
+  let hiddenLegs = 0;
+  let pendingLegs = 0;
   // Hidden usage already billed through onRotatedUsage: still on the client terminal, not in
   // ledgerUsage, which is what onUsage reports once a rotation has moved some.
   let rotatedUsage: OcxUsage | undefined;
+  let rotatedLegs = 0;
   let ledgerUsage: OcxUsage | undefined;
   let activeProducers = 0;
 
-  const addUsage = (a: OcxUsage | undefined, b: OcxUsage | undefined): OcxUsage | undefined => {
-    if (!a) return b;
-    if (!b) return a;
+  const addUsage = (a: OcxUsage | undefined, b: OcxUsage | undefined, bothDispatched: boolean): OcxUsage | undefined => {
+    if (!a || !b) return bothDispatched ? withMissingCreditReading(a ?? b) : a ?? b;
+    const providerCredits = sumCreditReadings([a.providerCredits, b.providerCredits]);
     return {
       inputTokens: a.inputTokens + b.inputTokens,
       outputTokens: a.outputTokens + b.outputTokens,
@@ -420,18 +453,24 @@ export async function runWithImageBridge(deps: ImageBridgeDeps): Promise<Respons
       ...(a.cacheCreationInputTokens !== undefined || b.cacheCreationInputTokens !== undefined
         ? { cacheCreationInputTokens: (a.cacheCreationInputTokens ?? 0) + (b.cacheCreationInputTokens ?? 0) }
         : {}),
+      ...(a.cacheCreation1hInputTokens !== undefined || b.cacheCreation1hInputTokens !== undefined
+        ? { cacheCreation1hInputTokens: (a.cacheCreation1hInputTokens ?? 0) + (b.cacheCreation1hInputTokens ?? 0) }
+        : {}),
       ...(a.reasoningOutputTokens !== undefined || b.reasoningOutputTokens !== undefined
         ? { reasoningOutputTokens: (a.reasoningOutputTokens ?? 0) + (b.reasoningOutputTokens ?? 0) }
         : {}),
+      ...(providerCredits !== undefined ? { providerCredits } : {}),
       ...(a.estimated || b.estimated ? { estimated: true } : {}),
     };
   };
-  const takeUsageFrom = (events: AdapterEvent[]): void => {
-    for (const e of events) {
-      if ((e.type === "done" || e.type === "incomplete") && e.usage) {
-        hiddenUsage = addUsage(hiddenUsage, e.usage);
-      }
-    }
+  // A missing usage object still counts for a dispatched leg. A send replay without a
+  // terminal reading also counts, even if the replacement supplies its own reading.
+  const takeUsage = (usage: OcxUsage | undefined): void => {
+    if (pendingLegs === 0) return;
+    const reading = pendingLegs > 1 ? withMissingCreditReading(usage) : usage;
+    hiddenUsage = addUsage(hiddenUsage, reading, hiddenLegs > 0);
+    hiddenLegs += pendingLegs;
+    pendingLegs = 0;
   };
 
   const messages: OcxMessage[] = [...parsed.context.messages];
@@ -479,6 +518,8 @@ export async function runWithImageBridge(deps: ImageBridgeDeps): Promise<Respons
   // what earlier rounds left of `attempts`, so a bounded multi-round turn can never exceed the
   // configured replay count in total (a per-round reset would multiply it by maxRounds).
   const rateLimitRetryPolicy = deps.retryOn429Policy ?? null;
+  deps.configureModelSendAllowance?.((adapter.hostedIterationSendLimit ?? RESET_RETRY_MAX_ATTEMPTS)
+    * (HARD_CAP + (rateLimitRetryPolicy?.attempts ?? 0)));
   let rateLimitRetries = 0;
 
   // Acquire one iteration's final response headers. The first call is drained eagerly so an initial
@@ -545,6 +586,7 @@ export async function runWithImageBridge(deps: ImageBridgeDeps): Promise<Respons
       try {
         // Attempt telemetry must fire at dispatch time, not after collection.
         deps.onAttemptSend?.();
+        pendingLegs++;
         activeProducers++;
         let producer: Promise<void>;
         try {
@@ -594,11 +636,12 @@ export async function runWithImageBridge(deps: ImageBridgeDeps): Promise<Respons
       // runTurn adapters signal errors via {type:"error"} events, not HTTP status codes.
       const errorEvent = events.find(e => e.type === "error");
       if (errorEvent && errorEvent.type === "error") {
-        hiddenUsage = addUsage(hiddenUsage, errorEvent.usage);
+        takeUsage(errorEvent.usage);
         if (errorEvent.code === "translation_buffer_limit") {
           throw new TranslatorBudgetExceededError("retained_collectors", TRANSLATOR_MAX_TURN_BYTES);
         }
-        throw new LoopError(502, errorEvent.message);
+        // Keep a runTurn adapter's own overflow verdict; every other error stays a generic 502.
+        throw new LoopError(502, errorEvent.message, errorEvent.code === "context_length_exceeded" ? errorEvent : undefined);
       }
       if (signal.aborted) throw new LoopError(499, "client closed request during image-bridge");
 
@@ -642,11 +685,11 @@ export async function runWithImageBridge(deps: ImageBridgeDeps): Promise<Respons
         }
         const requestFetch = deps.fetchForRequest?.(request, iterParsed, requestAdapter, recovery) ?? fetchImpl;
         let response: Response;
+        let awaitingHeaders = true;
         try {
           if (requestAdapter.fetchResponse) {
             const slot = await paceThenResetHeaderDeadline();
             try {
-              deps.onAttemptSend?.(recovery);
               response = await sendTrackingRequestSlot(slot, () => requestAdapter.fetchResponse!(request, {
                 abortSignal: headerDeadline.signal,
                 timeoutMs: connectTimeoutMs,
@@ -654,7 +697,15 @@ export async function runWithImageBridge(deps: ImageBridgeDeps): Promise<Respons
                 stream: true,
                 executor: requestFetch,
                 sendBudget: deps.incomingMeta.sendBudget,
-                onPhysicalSend: deps.incomingMeta.onPhysicalSend,
+                onPhysicalSend: send => {
+                  // Adapter-owned stream retries meter themselves. Only header-time sends
+                  // can leave a missing reading for this iteration's terminal.
+                  if (awaitingHeaders) {
+                    if (send.ordinal === 1) deps.onAttemptSend?.(recovery);
+                    pendingLegs++;
+                  }
+                  deps.incomingMeta.onPhysicalSend?.(send);
+                },
                 onRecoveryWithheld: deps.incomingMeta.onRecoveryWithheld,
               }));
             } finally {
@@ -669,6 +720,7 @@ export async function runWithImageBridge(deps: ImageBridgeDeps): Promise<Respons
                   // each connection-reset replay); preserve the caller's recovery kind
                   // (rate-limit-429 / key-429) when the retry layer supplies none.
                   deps.onAttemptSend?.(retryRecovery ?? recovery);
+                  pendingLegs++;
                   const h = new Headers(request.headers);
                   if (!h.has("accept-encoding")) h.set("accept-encoding", "identity");
                   // Same reset-recovery parity as the web-search loop: the replay needs
@@ -689,6 +741,7 @@ export async function runWithImageBridge(deps: ImageBridgeDeps): Promise<Respons
             );
           }
         } finally {
+          awaitingHeaders = false;
           request.releaseBodyObservation?.();
         }
         bindAnthropicRejectionResponse(request, response);
@@ -699,7 +752,7 @@ export async function runWithImageBridge(deps: ImageBridgeDeps): Promise<Respons
       // Same-target 429 wait-and-retry (opt-in `retryOn429`) BEFORE key rotation: a primary-key
       // rate-limit blip replays on the SAME key; rotation only runs after attempts exhaust.
       while (
-        prepared.response.status === 429
+        prepared.response.status === 429 && !isSameTargetRetryHold(prepared.response)
         && rateLimitRetryPolicy !== null
         && rateLimitRetries < rateLimitRetryPolicy.attempts
       ) {
@@ -714,7 +767,7 @@ export async function runWithImageBridge(deps: ImageBridgeDeps): Promise<Respons
             body: prepared.response.body,
             signal,
             delayMs: rateLimitRetryDelayMs(rateLimitRetryPolicy, retryAfterHeader, Date.now()),
-            heartbeatIntervalMs: Math.min(10_000, Math.max(250, stallTimeoutMs / 2)),
+            heartbeatIntervalMs: stallTimeoutMs === 0 ? 10_000 : Math.min(10_000, Math.max(250, stallTimeoutMs / 2)),
           });
         } catch {
           throw new LoopError(499, "client closed request during image-bridge");
@@ -736,9 +789,12 @@ export async function runWithImageBridge(deps: ImageBridgeDeps): Promise<Respons
         const rotated = await deps.on429(prepared.response.headers.get("retry-after"), prepared.response.headers,
           iterParsed, prepared.response);
         if (!rotated) break;
-        if (hiddenUsage && deps.onRotatedUsage?.(hiddenUsage)) {
-          rotatedUsage = addUsage(rotatedUsage, hiddenUsage);
+        takeUsage(undefined);
+        if (hiddenLegs > 0 && deps.onRotatedUsage?.(hiddenUsage)) {
+          rotatedUsage = addUsage(rotatedUsage, hiddenUsage, rotatedLegs > 0);
+          rotatedLegs += hiddenLegs;
           hiddenUsage = undefined;
+          hiddenLegs = 0;
         }
         try { void prepared.response.body?.cancel().catch(() => {}); } catch { /* already closed */ }
         adapter = rotated.adapter;
@@ -746,7 +802,19 @@ export async function runWithImageBridge(deps: ImageBridgeDeps): Promise<Respons
         prepared = await fetchOnce(adapter, rotated.recoveryKind);
       }
 
-      if (await deps.thinkingRecovery?.prepareHttp(prepared.response, prepared.responseAdapter.name, iterParsed)) {
+      let imageReplacement: AdapterRequest | undefined;
+      if (deps.imageRecovery && prepared.response.status === 413) {
+        headerDeadline.clear();
+        const recovered = yield* withHeartbeats(deps.imageRecovery(prepared.response, iterParsed, prepared.responseAdapter, signal), signal);
+        prepared.response = recovered.response;
+        imageReplacement = recovered.request;
+        if (recovered.response.ok && imageReplacement) {
+          messages.splice(0, messages.length, ...iterParsed.context.messages);
+          parsed._anthropicImageOwner = iterParsed._anthropicImageOwner;
+          cachedRequest = imageReplacement;
+        }
+      }
+      if (!imageReplacement && await deps.thinkingRecovery?.prepareHttp(prepared.response, prepared.responseAdapter.name, iterParsed)) {
         try { void prepared.response.body?.cancel().catch(() => {}); } catch { /* closed */ }
         cachedRequest = undefined;
         prepared = await fetchOnce(adapter, "opaque-blob-rejection");
@@ -763,9 +831,11 @@ export async function runWithImageBridge(deps: ImageBridgeDeps): Promise<Respons
           body = await readBoundedResponseBody(prepared.response, { signal });
         } catch {
           if (signal.aborted) throw new LoopError(499, "client closed request during image-bridge");
-          throw new LoopError(prepared.response.status, `Provider error ${prepared.response.status}`);
+          throw new LoopError(prepared.response.status, `Provider error ${prepared.response.status}`, undefined,
+            { nonReplayable: isNonReplayableResponse(prepared.response) });
         }
         let formatted = "";
+        let upstreamCode: string | undefined;
         if (body.displaySafe && !body.truncated && body.text.trim() && prepared.responseAdapter.formatErrorBody) {
           try {
             formatted = prepared.responseAdapter.formatErrorBody(
@@ -775,8 +845,18 @@ export async function runWithImageBridge(deps: ImageBridgeDeps): Promise<Respons
             ).trim();
           } catch { /* formatter hooks are best-effort */ }
         }
+        if (body.displaySafe && !body.truncated) upstreamCode = upstreamErrorCode(body.text);
+        // A verified plan refusal keeps its fixed copy, code and provenance through this envelope, so a
+        // combo or policy can still move past it; an unverified echo of the code stays an ordinary failure.
+        const planMessage = body.displaySafe && !body.truncated ? verifiedPlanRefusalMessage(prepared.response, body.text) : undefined;
+        if (planMessage !== undefined) {
+          throw new LoopError(400, `Provider error 400: ${planMessage}`,
+            { type: "error", status: 400, message: planMessage, errorType: "invalid_request_error", code: MODEL_NOT_IN_PLAN_CODE },
+            { upstreamCode: MODEL_NOT_IN_PLAN_CODE, nonReplayable: isNonReplayableResponse(prepared.response), verifiedPlanRefusal: true });
+        }
         const suffix = formatted ? `: ${formatted.slice(0, 400)}` : "";
-        throw new LoopError(prepared.response.status, `Provider error ${prepared.response.status}${suffix}`);
+        throw new LoopError(prepared.response.status, `Provider error ${prepared.response.status}${suffix}`, undefined,
+          { upstreamCode, nonReplayable: isNonReplayableResponse(prepared.response) });
       }
       return { ...prepared, retryThinking: async () => {
         cachedRequest = undefined;
@@ -797,7 +877,9 @@ export async function runWithImageBridge(deps: ImageBridgeDeps): Promise<Respons
         throw new LoopError(504, `Provider response-header timeout after ${connectTimeoutMs}ms during image-bridge`);
       }
       if (signal.aborted) throw new LoopError(499, "client closed request during image-bridge");
-      if (error instanceof LoopError) throw error;
+      const refusal = unwrapUpstreamRetryEvidenceError(error);
+      if (refusal instanceof HostedAdvisorSpendRefusal) throw new LoopError(400, refusal.message, refusal.event());
+      if (error instanceof LoopError || error instanceof RequestPacingQueueOverloadError) throw error;
       throw new LoopError(502, `Provider unreachable: ${error instanceof Error ? error.message : String(error)}`);
     } finally {
       headerDeadline.clear();
@@ -828,7 +910,7 @@ export async function runWithImageBridge(deps: ImageBridgeDeps): Promise<Respons
             yield* parseStreamWithProgress(current.response, current.responseAdapter.parseStream.bind(current.responseAdapter), {
               signal, inactivityTimeoutMs: stallTimeoutMs, translatorBudget,
               preserveAdapterError: deps.thinkingRecovery !== undefined,
-              onErrorUsage: usage => { hiddenUsage = addUsage(hiddenUsage, usage); },
+              onErrorUsage: takeUsage,
             });
           } catch (error) {
             if (!(error instanceof WebSearchAdapterEventError)) throw error;
@@ -860,7 +942,7 @@ export async function runWithImageBridge(deps: ImageBridgeDeps): Promise<Respons
       if (error instanceof LoopError) throw error;
       if (error instanceof SendBudgetExhaustedError) throw new LoopError(429, error.message,
         { type: "error", status: 429, errorType: "rate_limit_error", code: error.code, message: error.message, retryable: false });
-      if (error instanceof RoutedModelInactivityError) throw new LoopError(504, error.message);
+      if (error instanceof RoutedModelInactivityError || error instanceof WebSearchConsumerInactivityError) throw new LoopError(504, error.message);
       if (error instanceof WebSearchStreamProtocolError) throw new LoopError(502, error.message);
       throw new LoopError(502, `Provider stream error: ${error instanceof Error ? error.message : String(error)}`);
     } finally {
@@ -894,7 +976,12 @@ export async function runWithImageBridge(deps: ImageBridgeDeps): Promise<Respons
       firstPrepared = await prepareIterationDrained(maxRounds <= 0);
     } catch (e) {
       if (abortSignal) abortSignal.removeEventListener("abort", linkAbort);
-      if (e instanceof LoopError) return jsonError(e.status, e.message, e.event);
+      if (e instanceof LoopError) {
+        const failure = loopFailure(e);
+        const failed = markSidecarContextOverflow(jsonError(e.status, e.message, e.event), failure);
+        if (failure.verifiedPlanRefusal) markVerifiedModelNotInPlanResponse(failed);
+        return failed;
+      }
       if (e instanceof SendBudgetExhaustedError) return jsonError(429, e.message,
         { type: "error", status: 429, errorType: "rate_limit_error", code: e.code, message: e.message, retryable: false });
       throw e;
@@ -942,25 +1029,21 @@ export async function runWithImageBridge(deps: ImageBridgeDeps): Promise<Respons
           // Codex. forceFinal also finalizes.
           // A refused iteration also finalizes: fulfilling its media call would re-ask the model
           // with the refused context (#7148).
-          const shouldLoop = split.calls.length > 0 && !split.hasRealToolCall && !forceFinal
-            && !split.passthrough.some(isTerminalRefusalIncomplete);
+          const shouldLoop = split.calls.length > 0 && !split.hasRealToolCall && !split.hasIncompleteToolCall && !forceFinal
+            && !split.passthrough.some(event => event.type === "incomplete" || event.type === "error"
+              || (event.type === "done" && isTruncatedStopReason(event.stopReason)));
+          const terminalIndex = split.passthrough.findLastIndex(e => e.type === "done" || e.type === "incomplete");
+          const terminal = split.passthrough[terminalIndex];
+          if (terminal?.type === "done" || terminal?.type === "incomplete") takeUsage(terminal.usage);
           if (!shouldLoop) {
-            if (hiddenUsage || rotatedUsage) {
-              for (let i = split.passthrough.length - 1; i >= 0; i--) {
-                const e = split.passthrough[i];
-                if (e?.type === "done" || e?.type === "incomplete") {
-                  ledgerUsage = addUsage(hiddenUsage, e.usage);
-                  split.passthrough[i] = { ...e, usage: addUsage(rotatedUsage, ledgerUsage) };
-                  break;
-                }
-              }
+            ledgerUsage = hiddenUsage;
+            if (terminal?.type === "done" || terminal?.type === "incomplete") {
+              const usage = addUsage(rotatedUsage, ledgerUsage, rotatedLegs > 0 && hiddenLegs > 0);
+              split.passthrough[terminalIndex] = { ...terminal, usage };
             }
             yield* replay(split.passthrough);
             return;
           }
-
-          // Discarded iteration still contributed tokens — accumulate for the final onUsage.
-          takeUsageFrom(split.passthrough);
 
           for (const event of split.passthrough) {
             if (event.type === "text_delta" && event.anthropicThinkingSignature) yield event;
@@ -984,12 +1067,15 @@ export async function runWithImageBridge(deps: ImageBridgeDeps): Promise<Respons
                 fulfilled.push({ call, result: vResult, args: pArgs });
                 continue;
               }
-              const vArgs = parseVideoCallArgs(call.args);
+              const vArgs = parseVideoCallArgs(call.args, videoPlan!.model);
+              const videoAuth = videoPlan!.auth;
               let vResult;
               if (!vArgs.ok) {
                 vResult = { ok: false, model: videoPlan!.model, prompt: "", files: [], count: 0, error: vArgs.error };
+              } else if (!videoAuth) {
+                // An unusable images.videoProvider answers the call; it never reaches any upstream.
+                vResult = { ok: false, model: videoPlan!.model, prompt: vArgs.prompt, files: [], count: 0, error: videoPlan!.unavailable };
               } else {
-                paidVideoCalls += 1;
                 const videoTimeout = videoTimeoutMs ?? 300_000;
                 const deadlineSignal = AbortSignal.timeout(videoTimeout);
                 try {
@@ -998,21 +1084,33 @@ export async function runWithImageBridge(deps: ImageBridgeDeps): Promise<Respons
                   const linkedDeadline = signal
                     ? AbortSignal.any([signal, deadlineSignal])
                     : deadlineSignal;
-                  const { requestId } = await submitVideoJob(
+                  const allowArtifacts = videoAuth.providerName === "xai" && videoAuth.baseUrl === (getProviderRegistryEntry("xai")?.baseUrl ?? "https://api.x.ai/v1").replace(/\/+$/, "");
+                  const resolveInput = (value: string) => resolveVideoImageInput(value, Date.now(), allowArtifacts);
+                  const image = vArgs.image === undefined ? undefined : resolveInput(vArgs.image);
+                  const lastFrame = vArgs.lastFrame === undefined ? undefined : resolveInput(vArgs.lastFrame);
+                  const keyframes = vArgs.keyframes?.map(frame => ({ ...frame, image: resolveInput(frame.image) }));
+                  const referenceImages = vArgs.referenceImages?.map(resolveInput);
+                  const wire = videoWireFor(videoAuth);
+                  paidVideoCalls += 1;
+                  const { requestId } = await wire.submit(
                     {
                       prompt: vArgs.prompt, model: videoPlan!.model,
+                      ...(image !== undefined ? { image } : {}),
+                      ...(lastFrame !== undefined ? { lastFrame } : {}),
+                      ...(keyframes !== undefined ? { keyframes } : {}),
+                      ...(referenceImages !== undefined ? { referenceImages } : {}),
                       ...(vArgs.duration != null ? { duration: vArgs.duration } : {}),
                       ...(vArgs.resolution != null ? { resolution: vArgs.resolution } : {}),
                       ...(vArgs.aspectRatio != null ? { aspectRatio: vArgs.aspectRatio } : {}),
                     },
-                    videoPlan!.auth, linkedDeadline,
+                    videoAuth, linkedDeadline,
                   );
                   const remainingMs = videoDeadline - Date.now();
                   if (remainingMs <= 0) {
                     vResult = { ok: false, model: videoPlan!.model, prompt: vArgs.prompt, files: [], count: 0, error: `video generation timed out after ${Math.floor(videoTimeout / 1000)}s` };
                   } else {
-                  const pollGen = pollVideoWithHeartbeats(requestId, videoPlan!.auth, linkedDeadline, remainingMs);
-                  let pollResult: { ok: true; videoUrl: string } | { ok: false; error: string };
+                  const pollGen = pollVideoWithHeartbeats(requestId, videoAuth, linkedDeadline, remainingMs, undefined, wire.poll, wire.requireUrl);
+                  let pollResult: { ok: true; videoUrl?: string } | { ok: false; error: string };
                   try {
                     for (;;) {
                       const { value, done } = await pollGen.next();
@@ -1024,7 +1122,7 @@ export async function runWithImageBridge(deps: ImageBridgeDeps): Promise<Respons
                   }
                   if (signal.aborted) throw new LoopError(499, "client closed request during video-bridge");
                   if (pollResult.ok) {
-                    const dlPath = await downloadVideoToArtifact(pollResult.videoUrl, vBudget, signal);
+                    const dlPath = await wire.download(requestId, pollResult.videoUrl, videoAuth, vBudget, signal);
                     vResult = buildVideoResult(dlPath, vArgs.prompt, videoPlan!.model);
                   } else {
                     vResult = { ok: false, model: videoPlan!.model, prompt: vArgs.prompt, files: [], count: 0, error: pollResult.error };
@@ -1137,8 +1235,9 @@ export async function runWithImageBridge(deps: ImageBridgeDeps): Promise<Respons
             });
           }
         } catch (e) {
+          takeUsage(e instanceof LoopError ? e.event?.usage : undefined);
           ledgerUsage = hiddenUsage;
-          const usage = addUsage(rotatedUsage, hiddenUsage);
+          const usage = addUsage(rotatedUsage, hiddenUsage, rotatedLegs > 0 && hiddenLegs > 0);
           if (isTranslatorBudgetExceededError(e)) {
             yield {
               type: "error",
@@ -1149,10 +1248,15 @@ export async function runWithImageBridge(deps: ImageBridgeDeps): Promise<Respons
               ...(usage ? { usage } : {}),
             };
           } else {
+            // A later iteration's overflow ends the turn as the main path's terminal
+            // context_length_exceeded, so Codex compacts instead of resending (#7316).
+            const terminal = e instanceof LoopError ? sidecarLoopTerminalEvent(loopFailure(e)) : undefined;
             yield {
               type: "error",
-              message: e instanceof LoopError ? e.message : (e instanceof Error ? e.message : String(e)),
-              ...(e instanceof LoopError ? { status: e.status, ...(e.event ?? {}) } : {}),
+              ...(terminal ?? {
+                message: e instanceof LoopError ? e.message : (e instanceof Error ? e.message : String(e)),
+                ...(e instanceof LoopError ? { status: e.status, ...(e.event ?? {}) } : {}),
+              }),
               ...(usage ? { usage } : {}),
             };
           }
@@ -1170,19 +1274,22 @@ export async function runWithImageBridge(deps: ImageBridgeDeps): Promise<Respons
       internalAbort.abort("client closed responses stream");
     }, 2_000,
     {
-      translatorBudget,
+      translatorBudget, proxyErrorContext: deps.proxyErrorContext,
       replayCacheScope: parsed._reasoningReplayScope,
       ...(deps.clientToolCatalogRestriction ? { ...deps.clientToolCatalogRestriction, enforceDeclaredToolNames: false } : {}),
       ...(deps.forceEmptyResponseId ? { responseId: "" } : {}),
       ...(deps.terminalRefusalAsFailed ? { terminalRefusalAsFailed: true } : {}),
+      ...(deps.escapeMemoryCitationTags === false ? { escapeMemoryCitationTags: false } : {}),
       hideThinkingSummary: parsed.options.hideThinkingSummary,
+      chatRawReasoningVisible: deps.chatRawReasoningVisible,
       hideRawReasoning: parsed.options.hideRawReasoning,
+      rawReasoningAsSummary: parsed.options.rawReasoningAsSummary,
       stallTimeoutSec: deps.stallTimeoutSec,
       ...(deps.onFirstOutput ? { onFirstOutput: deps.onFirstOutput } : {}),
       ...(deps.onUsage ? {
         // Terminal done/incomplete already includes hiddenUsage (merged above). Do not
         // add it again here or request logs double-count multi-iteration image turns.
-        onUsage: (usage: OcxUsage | undefined) => deps.onUsage?.(rotatedUsage ? ledgerUsage : usage),
+        onUsage: (usage: OcxUsage | undefined) => deps.onUsage?.(rotatedLegs > 0 ? ledgerUsage : usage),
       } : {}),
       ...(deps.onCompletedResponse ? { onCompletedResponse: deps.onCompletedResponse } : {}),
     },

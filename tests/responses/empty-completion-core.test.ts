@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, jest, mock, test } from "bun:test";
 import type { ProviderAdapter } from "../../src/adapters/base";
 import {
   providerRequestPacingStatus,
@@ -501,4 +501,588 @@ describe("empty-completion core integration", () => {
     expect(body).toContain("exec_command");
     expect(body.match(/event: response\.completed/g)).toHaveLength(1);
   });
+});
+
+describe("OpenGateway native empty completion", () => {
+  const endpoint = "https://apis.opengateway.ai/v1/responses";
+  const empty = (tokens = 1) => ({
+    id: "resp_empty", object: "response", status: "completed",
+    output: [{ id: "msg_1", type: "message", role: "assistant", status: "completed",
+      content: [{ type: "output_text", text: "", annotations: [] }] }],
+    usage: { input_tokens: 3, output_tokens: tokens, output_tokens_details: { reasoning_tokens: tokens } },
+  });
+  const answer = () => ({ ...empty(2), id: "resp_answer", output: [
+    { id: "msg_1", type: "message", role: "assistant", status: "completed",
+      content: [{ type: "output_text", text: "정상 답변", annotations: [] }] },
+  ] });
+  const sse = (snapshot: unknown, prefix: unknown[] = []) => new Response(
+    [...prefix, { type: "response.completed", response: snapshot }]
+      .map(event => `data: ${JSON.stringify(event)}\n\n`).join(""),
+    { headers: { "content-type": "text/event-stream" } },
+  );
+  function fixture(replies: (() => Response)[], url = endpoint, providerExtra: Partial<OcxProviderConfig> = {}) {
+    const sends: { url: string; body: unknown }[] = [];
+    const provider: OcxProviderConfig & { fetch?: typeof globalThis.fetch } = {
+      adapter: "openai-responses", baseUrl: url.replace(/\/responses$/, ""),
+      apiKey: "fixture-key", authMode: "key", models: ["model"], ...providerExtra,
+      fetch: async (input, init) => {
+        sends.push({ url: String(input), body: init?.body });
+        return replies[Math.min(sends.length - 1, replies.length - 1)]?.() ?? Response.error();
+      },
+    };
+    const cfg = { port: 0, defaultProvider: "fixture", providers: { fixture: provider } } satisfies OcxConfig;
+    return { cfg, sends };
+  }
+
+  test("direct non-gateway reset selection bounds upstream silence (replayable=true)", async () => {
+    takeSpendHome();
+    jest.useFakeTimers();
+    const firstRead = Promise.withResolvers<void>();
+    let cancelled = 0;
+    const f = fixture([() => new Response(new ReadableStream<Uint8Array>({
+      pull() { firstRead.resolve(); },
+      cancel() { cancelled++; },
+    }, { highWaterMark: 0 }), { headers: { "content-type": "text/event-stream" } })],
+    "https://fixture.test/v1/responses", { retryOnReset: { enabled: true, replacements: 1 } });
+    const client = new AbortController();
+    const pending = handleResponses(new Request(request(true, "question", { store: false }),
+      { signal: client.signal }), { ...f.cfg, stallTimeoutSec: 20 }, { model: "", provider: "" });
+    let returned = false;
+    void pending.then(() => { returned = true; });
+    try {
+      await firstRead.promise;
+      for (let i = 0; i < 50; i++) await Promise.resolve();
+      jest.advanceTimersByTime(199);
+      for (let i = 0; i < 50; i++) await Promise.resolve();
+      expect(returned).toBe(false);
+      // The quiet original's inspection window ends; its head is returned with a comment to carry it.
+      jest.advanceTimersByTime(1);
+      const response = await pending;
+      const reader = response.body!.getReader();
+      expect(new TextDecoder().decode((await reader.read()).value)).toContain(": keepalive");
+      jest.advanceTimersByTime(19_799);
+      for (let i = 0; i < 100; i++) await Promise.resolve();
+      expect(cancelled).toBe(0);
+      jest.advanceTimersByTime(1);
+      for (let i = 0; i < 100; i++) await Promise.resolve();
+      expect(cancelled).toBe(1);
+      expect(f.sends).toHaveLength(1);
+      await reader.cancel();
+    } finally {
+      client.abort();
+      await pending.catch(() => undefined);
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
+  });
+
+  test("a direct request that cannot be replaced is relayed without reset selection", async () => {
+    takeSpendHome();
+    jest.useFakeTimers();
+    let source!: ReadableStreamDefaultController<Uint8Array>;
+    const f = fixture([() => new Response(new ReadableStream<Uint8Array>({
+      start(controller) { source = controller; },
+    }, { highWaterMark: 0 }), { headers: { "content-type": "text/event-stream" } })],
+    "https://fixture.test/v1/responses", { retryOnReset: { enabled: true, replacements: 1 } });
+    const client = new AbortController();
+    // store defaults to true, so the resend gate could never fund a replacement for this turn.
+    const pending = handleResponses(new Request(request(true, "question"), { signal: client.signal }),
+      { ...f.cfg, stallTimeoutSec: 20 }, { model: "", provider: "" });
+    try {
+      // No timer has run: nothing held the head.
+      const response = await pending;
+      const reader = response.body!.getReader();
+      source.enqueue(new TextEncoder().encode('data: {"type":"response.created","response":{"id":"resp_open","status":"in_progress","output":[]}}\n\n'));
+      // Nor the prelude, which a reset preflight would retain until output.
+      expect(new TextDecoder().decode((await reader.read()).value)).toContain("resp_open");
+      // From here it is an ordinary native SSE relay; its silence belongs to the client's own clock.
+      source.enqueue(new TextEncoder().encode('data: {"type":"response.output_text.delta","delta":"open"}\n\n'));
+      expect(new TextDecoder().decode((await reader.read()).value)).toContain('"delta":"open"');
+      expect(f.sends).toHaveLength(1);
+      await reader.cancel();
+    } finally {
+      client.abort();
+      await pending.catch(() => undefined);
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
+  });
+
+  test("direct reset selection resets its deadline on real upstream bytes", async () => {
+    takeSpendHome();
+    jest.useFakeTimers();
+    const firstRead = Promise.withResolvers<void>();
+    let source!: ReadableStreamDefaultController<Uint8Array>;
+    let cancelled = 0;
+    const f = fixture([() => new Response(new ReadableStream<Uint8Array>({
+      start(controller) { source = controller; },
+      pull() { firstRead.resolve(); },
+      cancel() { cancelled++; },
+    }, { highWaterMark: 0 }), { headers: { "content-type": "text/event-stream" } })],
+    "https://fixture.test/v1/responses", { retryOnReset: { enabled: true, replacements: 1 } });
+    const client = new AbortController();
+    const pending = handleResponses(new Request(request(true, "question", { store: false }), { signal: client.signal }),
+      { ...f.cfg, stallTimeoutSec: 20 }, { model: "", provider: "" });
+    try {
+      await firstRead.promise;
+      for (let i = 0; i < 50; i++) await Promise.resolve();
+      jest.advanceTimersByTime(10_000);
+      source.enqueue(new TextEncoder().encode('data: {"type":"response.created","response":{"status":"in_progress","output":[]}}\n\n'));
+      for (let i = 0; i < 50; i++) await Promise.resolve();
+      jest.advanceTimersByTime(5_000);
+      const response = await pending;
+      const reader = response.body!.getReader();
+      expect(new TextDecoder().decode((await reader.read()).value)).toContain(": keepalive");
+      jest.advanceTimersByTime(14_999);
+      for (let i = 0; i < 50; i++) await Promise.resolve();
+      expect(cancelled).toBe(0);
+      jest.advanceTimersByTime(1);
+      for (let i = 0; i < 100; i++) await Promise.resolve();
+      expect(cancelled).toBe(1);
+      expect(f.sends).toHaveLength(1);
+      await reader.cancel();
+    } finally {
+      client.abort();
+      await pending.catch(() => undefined);
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
+  });
+
+  test("direct reset replacement has its own silence deadline", async () => {
+    takeSpendHome();
+    jest.useFakeTimers();
+    const replacementRead = Promise.withResolvers<void>();
+    let cancelled = 0;
+    const f = fixture([
+      () => new Response('data: {"type":"response.created","response":{"status":"in_progress","output":[]}}\n\n',
+        { headers: { "content-type": "text/event-stream" } }),
+      () => new Response(new ReadableStream<Uint8Array>({
+        pull() { replacementRead.resolve(); },
+        cancel() { cancelled++; },
+      }, { highWaterMark: 0 }), { headers: { "content-type": "text/event-stream" } }),
+    ], "https://fixture.test/v1/responses", { retryOnReset: { enabled: true, replacements: 1 } });
+    const client = new AbortController();
+    const pending = handleResponses(new Request(request(true, "question", { store: false }), { signal: client.signal }),
+      { ...f.cfg, stallTimeoutSec: 20 }, { model: "", provider: "" });
+    try {
+      const response = await pending;
+      const reader = response.body!.getReader();
+      const read = reader.read();
+      await replacementRead.promise;
+      for (let i = 0; i < 50; i++) await Promise.resolve();
+      expect(f.sends).toHaveLength(2);
+      jest.advanceTimersByTime(15_000);
+      jest.advanceTimersByTime(5_000);
+      for (let i = 0; i < 100; i++) await Promise.resolve();
+      expect(cancelled).toBe(1);
+      expect(f.sends).toHaveLength(2);
+      await read.catch(() => undefined);
+      await reader.cancel();
+    } finally {
+      client.abort();
+      await pending.catch(() => undefined);
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
+  });
+
+  test("direct committed output remains visible when its source later stalls", async () => {
+    takeSpendHome();
+    jest.useFakeTimers();
+    let cancelled = 0;
+    let sent = false;
+    const nextRead = Promise.withResolvers<void>();
+    const f = fixture([() => new Response(new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (!sent) {
+          sent = true;
+          controller.enqueue(new TextEncoder().encode('data: {"type":"response.output_text.delta","delta":"visible"}\n\n'));
+        } else nextRead.resolve();
+      },
+      cancel() { cancelled++; },
+    }, { highWaterMark: 0 }), { headers: { "content-type": "text/event-stream" } })],
+    "https://fixture.test/v1/responses", { retryOnReset: { enabled: true, replacements: 1 } });
+    const client = new AbortController();
+    const pending = handleResponses(new Request(request(true, "question", { store: false }), { signal: client.signal }),
+      { ...f.cfg, stallTimeoutSec: 20 }, { model: "", provider: "" });
+    try {
+      const response = await pending;
+      const reader = response.body!.getReader();
+      expect(new TextDecoder().decode((await reader.read()).value)).toContain("visible");
+      const read = reader.read();
+      await nextRead.promise;
+      for (let i = 0; i < 50; i++) await Promise.resolve();
+      jest.advanceTimersByTime(20_000);
+      for (let i = 0; i < 100; i++) await Promise.resolve();
+      expect(cancelled).toBe(1);
+      expect(f.sends).toHaveLength(1);
+      await read.catch(() => undefined);
+      await reader.cancel();
+    } finally {
+      client.abort();
+      await pending.catch(() => undefined);
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
+  });
+
+  for (const policy of ["explicit-off", "local-default"] as const) {
+    test(`direct reset selection honors ${policy} and cancels on downstream abort`, async () => {
+      takeSpendHome();
+      jest.useFakeTimers();
+      const firstRead = Promise.withResolvers<void>();
+      let cancelled = 0;
+      const f = fixture([() => new Response(new ReadableStream<Uint8Array>({
+        pull() { firstRead.resolve(); },
+        cancel() { cancelled++; return new Promise<void>(() => {}); },
+      }, { highWaterMark: 0 }), { headers: { "content-type": "text/event-stream" } })],
+      policy === "local-default" ? "http://127.0.0.1:7777/v1/responses" : "https://fixture.test/v1/responses",
+      { retryOnReset: { enabled: true, replacements: 1 }, ...(policy === "local-default" ? { allowPrivateNetwork: true } : {}) });
+      const client = new AbortController();
+      const pending = handleResponses(new Request(request(true, "question", { store: false }), { signal: client.signal }),
+        { ...f.cfg, ...(policy === "explicit-off" ? { stallTimeoutSec: 0 } : {}) }, { model: "", provider: "" });
+      try {
+        await firstRead.promise;
+        for (let i = 0; i < 50; i++) await Promise.resolve();
+        jest.advanceTimersByTime(15_000);
+        const response = await pending;
+        const reader = response.body!.getReader();
+        expect(new TextDecoder().decode((await reader.read()).value)).toContain(": keepalive");
+        jest.advanceTimersByTime(300_000);
+        for (let i = 0; i < 50; i++) await Promise.resolve();
+        expect(cancelled).toBe(0);
+        client.abort();
+        for (let i = 0; i < 100; i++) await Promise.resolve();
+        expect(cancelled).toBe(1);
+        expect(f.sends).toHaveLength(1);
+        await reader.cancel().catch(() => {});
+      } finally {
+        client.abort();
+        await pending.catch(() => undefined);
+        jest.clearAllTimers();
+        jest.useRealTimers();
+      }
+    });
+  }
+
+  test("reset preflight heartbeats cannot hide a silent OpenGateway upstream", async () => {
+    takeSpendHome();
+    jest.useFakeTimers();
+    const firstRead = Promise.withResolvers<void>();
+    let cancelled = 0;
+    const f = fixture([() => new Response(new ReadableStream<Uint8Array>({
+      pull() { firstRead.resolve(); },
+      cancel() { cancelled++; },
+    }, { highWaterMark: 0 }), { headers: { "content-type": "text/event-stream" } })],
+    endpoint, { retryOnReset: { enabled: true, replacements: 1 } });
+    const client = new AbortController();
+    const req = request(true, "question", { store: false });
+    const pending = handleResponses(new Request(req, { signal: client.signal }),
+      { ...f.cfg, stallTimeoutSec: 20 }, { model: "", provider: "" });
+    try {
+      await firstRead.promise;
+      for (let i = 0; i < 50; i++) await Promise.resolve();
+      jest.advanceTimersByTime(15_000);
+      for (let i = 0; i < 50; i++) await Promise.resolve();
+      expect(cancelled).toBe(0);
+      jest.advanceTimersByTime(5_000);
+      for (let i = 0; i < 50; i++) await Promise.resolve();
+      expect(cancelled).toBe(1);
+      expect(f.sends).toHaveLength(1);
+    } finally {
+      client.abort();
+      const response = await pending;
+      await response.body?.cancel().catch(() => {});
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
+  });
+
+  test("combo preflight respects real OpenGateway activity before failover", async () => {
+    takeSpendHome();
+    jest.useFakeTimers();
+    const firstRead = Promise.withResolvers<void>();
+    let source!: ReadableStreamDefaultController<Uint8Array>;
+    let cancelled = 0;
+    const f = fixture([() => new Response(new ReadableStream<Uint8Array>({
+      start(controller) { source = controller; },
+      pull() { firstRead.resolve(); },
+      cancel() { cancelled++; },
+    }, { highWaterMark: 0 }), { headers: { "content-type": "text/event-stream" } })],
+    endpoint, { retryOnReset: { enabled: true, replacements: 1 } });
+    let backupSends = 0;
+    const backup = { ...f.cfg.providers.fixture!, baseUrl: "https://backup.example/v1", fetch: async () => {
+      backupSends++;
+      return sse(answer());
+    } };
+    const combo: OcxConfig = { ...f.cfg, stallTimeoutSec: 20,
+      providers: { ...f.cfg.providers, backup },
+      combos: { clock: { strategy: "failover", targets: [
+        { provider: "fixture", model: "model" }, { provider: "backup", model: "model" },
+      ] } },
+    };
+    const client = new AbortController();
+    const req = request(true, "question", { model: "combo/clock", store: false });
+    const pending = handleResponses(new Request(req, { signal: client.signal }), combo, { model: "", provider: "" });
+    try {
+      await firstRead.promise;
+      for (let i = 0; i < 50; i++) await Promise.resolve();
+      jest.advanceTimersByTime(10_000);
+      source.enqueue(new TextEncoder().encode('data: {"type":"response.created","response":{"status":"in_progress","output":[]}}\n\n'));
+      for (let i = 0; i < 50; i++) await Promise.resolve();
+      jest.advanceTimersByTime(10_000);
+      for (let i = 0; i < 50; i++) await Promise.resolve();
+      expect(cancelled).toBe(0);
+      expect(backupSends).toBe(0);
+      jest.advanceTimersByTime(5_000);
+      source.enqueue(new TextEncoder().encode('data: {"type":"response.failed","response":{"status":"failed","error":{"type":"server_error","message":"busy"}}}\n\n'));
+      source.close();
+      const response = await pending;
+      expect(await response.text()).toContain("resp_answer");
+      expect(f.sends).toHaveLength(1);
+      expect(backupSends).toBe(1);
+    } finally {
+      client.abort();
+      await pending.catch(() => undefined);
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
+  });
+
+  test("direct OpenGateway streaming retains keepalives before its upstream stall deadline", async () => {
+    takeSpendHome();
+    jest.useFakeTimers();
+    const firstRead = Promise.withResolvers<void>();
+    let cancelled = 0;
+    const f = fixture([() => new Response(new ReadableStream<Uint8Array>({
+      pull() { firstRead.resolve(); },
+      cancel() { cancelled++; },
+    }, { highWaterMark: 0 }), { headers: { "content-type": "text/event-stream" } })],
+    endpoint, { retryOnReset: { enabled: true, replacements: 1 } });
+    const client = new AbortController();
+    const req = request(true, "question", { store: false });
+    const pending = handleResponses(new Request(req, { signal: client.signal }),
+      { ...f.cfg, stallTimeoutSec: 40 }, { model: "", provider: "" });
+    try {
+      await firstRead.promise;
+      for (let i = 0; i < 50; i++) await Promise.resolve();
+      jest.advanceTimersByTime(15_000);
+      for (let i = 0; i < 50; i++) await Promise.resolve();
+      jest.advanceTimersByTime(15_000);
+      for (let i = 0; i < 50; i++) await Promise.resolve();
+      const response = await pending;
+      const reader = response.body!.getReader();
+      const first = await reader.read();
+      expect(new TextDecoder().decode(first.value)).toContain(": keepalive");
+      expect(cancelled).toBe(0);
+      expect(f.sends).toHaveLength(1);
+      await reader.cancel();
+    } finally {
+      client.abort();
+      await pending.catch(() => undefined);
+      jest.clearAllTimers();
+      jest.useRealTimers();
+    }
+  });
+
+  for (const recovery of ["reset", "empty-completion"] as const) {
+    test(`OpenGateway ${recovery} replacement keeps its own inactivity deadline`, async () => {
+      takeSpendHome();
+      jest.useFakeTimers();
+      const replacementRead = Promise.withResolvers<void>();
+      let cancelled = 0;
+      const first = recovery === "reset"
+        ? () => new Response('data: {"type":"response.created","response":{"status":"in_progress","output":[]}}\n\n',
+          { headers: { "content-type": "text/event-stream" } })
+        : () => sse(empty());
+      const f = fixture([first, () => new Response(new ReadableStream<Uint8Array>({
+        pull() { replacementRead.resolve(); },
+        cancel() { cancelled++; },
+      }, { highWaterMark: 0 }), { headers: { "content-type": "text/event-stream" } })],
+      endpoint, { retryOnReset: { enabled: true, replacements: 1 } });
+      const client = new AbortController();
+      const req = request(true, "question", { store: false });
+      const pending = handleResponses(new Request(req, { signal: client.signal }),
+        { ...f.cfg, stallTimeoutSec: 20 }, { model: "", provider: "" });
+      try {
+        await replacementRead.promise;
+        for (let i = 0; i < 50; i++) await Promise.resolve();
+        expect(f.sends).toHaveLength(2);
+        jest.advanceTimersByTime(20_000);
+        for (let i = 0; i < 50; i++) await Promise.resolve();
+        expect(cancelled).toBe(1);
+        expect(f.sends).toHaveLength(2);
+      } finally {
+        client.abort();
+        const response = await pending;
+        await response.body?.cancel().catch(() => {});
+        jest.clearAllTimers();
+        jest.useRealTimers();
+      }
+    });
+  }
+
+  test("OpenGateway reset replacement can complete with its original output", async () => {
+    takeSpendHome();
+    const f = fixture([
+      () => new Response('data: {"type":"response.created","response":{"status":"in_progress","output":[]}}\n\n',
+        { headers: { "content-type": "text/event-stream" } }),
+      () => sse(answer()),
+    ], endpoint, { retryOnReset: { enabled: true, replacements: 1 } });
+    const response = await handleResponses(request(true, "question", { store: false }), f.cfg, { model: "", provider: "" });
+    expect(await response.text()).toContain("resp_answer");
+    expect(f.sends).toHaveLength(2);
+  });
+
+  for (const streaming of [false, true]) {
+    test(`native ${streaming ? "SSE" : "JSON"} exhausted reasoning becomes incomplete without replay`, async () => {
+      const f = fixture([() => streaming ? sse(empty(16)) : Response.json(empty(16))]);
+      takeSpendHome();
+      const response = await handleResponses(request(streaming, "질문", { store: false, max_output_tokens: 16 }), f.cfg, { model: "", provider: "" });
+      const text = await response.text();
+      expect(text).toContain('"status":"incomplete"');
+      expect(text).toContain('"reason":"max_output_tokens"');
+      expect(text).not.toContain('"type":"response.completed"');
+      expect(f.sends).toHaveLength(1);
+    });
+
+    test(`native ${streaming ? "SSE" : "JSON"} safe empty retries once and preserves first usage`, async () => {
+      const f = fixture([
+        () => streaming ? sse(empty(), [
+          { type: "response.created", response: { id: "resp_empty", status: "in_progress", output: [] } },
+          { type: "response.output_item.added", output_index: 0, item: { id: "msg_1", type: "message", role: "assistant", content: [] } },
+          { type: "response.content_part.added", output_index: 0, content_index: 0, item_id: "msg_1", part: { type: "output_text", text: "", annotations: [] } },
+          { type: "response.output_text.done", output_index: 0, content_index: 0, item_id: "msg_1", text: "" },
+          { type: "response.content_part.done", output_index: 0, content_index: 0, item_id: "msg_1", part: { type: "output_text", text: "", annotations: [] } },
+          { type: "response.output_item.done", output_index: 0, item: empty().output[0] },
+        ]) : Response.json(empty()),
+        () => streaming ? sse(answer()) : Response.json(answer()),
+      ]);
+      const logCtx: RequestLogContext = { model: "", provider: "" };
+      takeSpendHome();
+      const response = await handleResponses(request(streaming, "질문", { store: false, max_output_tokens: 1024 }), f.cfg, logCtx);
+      expect(await response.text()).toContain("정상 답변");
+      expect(f.sends).toHaveLength(2);
+      expect(f.sends[1]).toEqual(f.sends[0]);
+      expect(logCtx.activeAttempt).toMatchObject({ sendCount: 2, recoveryKinds: ["empty-completion"],
+        usage: { inputTokens: 6, outputTokens: 3 } });
+    });
+
+    test(`native ${streaming ? "SSE" : "JSON"} second empty is an explicit failure`, async () => {
+      const f = fixture([() => streaming ? sse(empty()) : Response.json(empty())]);
+      takeSpendHome();
+      const response = await handleResponses(request(streaming, "질문", { store: false }), f.cfg, { model: "", provider: "" });
+      const text = await response.text();
+      expect(text).toContain("empty_completion_retry_failed");
+      if (streaming) expect(text).not.toContain('"type":"response.completed"');
+      else expect(JSON.parse(text).status).toBe("failed");
+      expect(f.sends).toHaveLength(2);
+    });
+  }
+
+  test("native SSE leaves empty terminal snapshots untouched after the first text", async () => {
+    const f = fixture([() => sse(empty(), [
+      { type: "response.output_item.added", output_index: 0, item: { id: "msg_1", type: "message", role: "assistant", content: [] } },
+      { type: "response.output_text.delta", output_index: 0, content_index: 0, item_id: "msg_1", delta: "남아야 할 답변" },
+      { type: "response.output_text.done", output_index: 0, content_index: 0, item_id: "msg_1", text: "" },
+      { type: "response.output_item.done", output_index: 0, item: empty().output[0] },
+    ])]);
+    takeSpendHome();
+    const response = await handleResponses(request(true, "질문", { store: false }), f.cfg, { model: "", provider: "" });
+    const text = await response.text();
+    const events = text.split("\n").filter(line => line.startsWith("data: {")).map(line => JSON.parse(line.slice(6)));
+    expect(events.find(event => event.type === "response.output_text.delta")?.delta).toBe("남아야 할 답변");
+    expect(events.find(event => event.type === "response.output_text.done")?.text).toBe("");
+    expect(events.find(event => event.type === "response.completed")?.response.output[0].content[0].text).toBe("");
+    expect(f.sends).toHaveLength(1);
+  });
+
+  test("native retry failure consumes only one replacement even on HTTP 503", async () => {
+    const f = fixture([() => sse(empty()), () => new Response("unavailable", { status: 503 })]);
+    takeSpendHome();
+    const response = await handleResponses(request(true, "질문", { store: false }), f.cfg, { model: "", provider: "" });
+    expect(response.status).toBe(503);
+    expect(await response.text()).not.toContain("empty_completion_retry_failed");
+    expect(f.sends).toHaveLength(2);
+  });
+
+  test("an empty recovery reset cannot claim another physical send", async () => {
+    const f = fixture([
+      () => sse(empty()),
+      () => { throw Object.assign(new Error("fixture reset"), { code: "ECONNRESET" }); },
+    ], endpoint, { retryOnReset: { enabled: true, replacements: 3 } });
+    takeSpendHome();
+    const response = await handleResponses(request(true, "question", { store: false }), f.cfg, { model: "", provider: "" });
+    expect(response.status).toBeGreaterThanOrEqual(400);
+    await response.text();
+    expect(f.sends).toHaveLength(2);
+  });
+
+  test("unsupported tool-result parts return 400 without an upstream send", async () => {
+    const f = fixture([() => Response.json(answer())]);
+    takeSpendHome();
+    const response = await handleResponses(request(false, [
+      { type: "function_call", call_id: "a", name: "echo", arguments: "{}" },
+      { type: "function_call_output", call_id: "a", output: [
+        { type: "input_text", text: "keep" }, { type: "input_file", file_id: "file_fixture" },
+      ] },
+    ], { store: false }), f.cfg, { model: "", provider: "" });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: {
+      type: "invalid_request_error", message: expect.stringContaining("OpenGateway cannot preserve this tool result"),
+    } });
+    expect(f.sends).toHaveLength(0);
+  });
+
+  test("native recovery cannot exceed a provider's explicit one-send budget", async () => {
+    const f = fixture([() => sse(empty())], endpoint, { transientRetryOn5xx: { enabled: true, attempts: 1 } });
+    takeSpendHome();
+    const response = await handleResponses(request(true, "질문", { store: false }), f.cfg, { model: "", provider: "" });
+    expect(response.status).toBeGreaterThanOrEqual(400);
+    expect(await response.text()).not.toContain("empty_completion_retry_failed");
+    expect(f.sends).toHaveLength(1);
+  });
+
+  test("native JSON retry HTTP failure retains first usage exactly once", async () => {
+    const f = fixture([() => Response.json(empty()), () => new Response("unavailable", { status: 503 })]);
+    const logCtx: RequestLogContext = { model: "", provider: "" };
+    takeSpendHome();
+    const response = await handleResponses(request(false, "질문", { store: false }), f.cfg, logCtx);
+    expect(response.status).toBe(503);
+    expect(await response.text()).not.toContain("empty_completion_retry_failed");
+    expect(f.sends).toHaveLength(2);
+    expect(logCtx.activeAttempt?.usage).toMatchObject({ inputTokens: 3, outputTokens: 1 });
+  });
+
+  test("native recovery preserves upstream SSE even when the caller requested JSON", async () => {
+    const f = fixture([() => sse(empty()), () => sse(answer())]);
+    takeSpendHome();
+    const response = await handleResponses(request(false, "질문", { store: false }), f.cfg, { model: "", provider: "" });
+    expect(response.headers.get("content-type")).toContain("text/event-stream");
+    expect(await response.text()).toContain("정상 답변");
+    expect(f.sends).toHaveLength(2);
+  });
+
+  for (const optOut of ["config", "environment"]) {
+    test(`native ${optOut} opt-out prevents replay but still rejects empty success`, async () => {
+      const f = fixture([() => sse(empty())]);
+      if (optOut === "environment") process.env.OCX_EMPTY_COMPLETION_RETRY = "0";
+      takeSpendHome();
+      const response = await handleResponses(request(true, "질문", { store: false }),
+        { ...f.cfg, ...(optOut === "config" ? { emptyCompletionRetry: false } : {}) }, { model: "", provider: "" });
+      expect(await response.text()).toContain('"type":"response.failed"');
+      expect(f.sends).toHaveLength(1);
+    });
+  }
+
+  for (const url of ["https://other.test/v1/responses", "http://apis.opengateway.ai/v1/responses", "https://apis.opengateway.ai/other/responses"]) {
+    test(`native empty guard does not expand to ${url}`, async () => {
+      const f = fixture([() => Response.json(empty())], url);
+      takeSpendHome();
+      const response = await handleResponses(request(false, "질문", { store: false }), f.cfg, { model: "", provider: "" });
+      expect(await response.text()).toContain('"status":"completed"');
+      expect(f.sends).toHaveLength(1);
+    });
+  }
 });

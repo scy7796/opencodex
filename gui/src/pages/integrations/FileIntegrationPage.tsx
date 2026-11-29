@@ -3,6 +3,8 @@ import { useDataSurface } from "../../data-surface";
 import { DataSurfaceSkeleton } from "../../components/data-surface";
 import { useT, type TKey } from "../../i18n/shared";
 import { Notice, Switch } from "../../ui";
+import type { AdvisorDto } from "../Advisor";
+import type { AdvisorMcpClientStatusDto } from "../advisor/AdvisorClientMcpPanel";
 import ClientMark from "../../components/ClientMark";
 import { markFor } from "../../components/integration-marks";
 import IntegrationStateBadge from "./IntegrationStateBadge";
@@ -12,6 +14,7 @@ import RaycastPlanNotice from "./RaycastPlanNotice";
 import DroidReasoningDefaultsPanel from "./DroidReasoningDefaultsPanel";
 import { RollbackHistory } from "./RollbackHistory";
 import { describeRefusal } from "./refusal-copy";
+import { previewRecoveryFor, type PreviewRecovery } from "./preview-recovery";
 import {
   loadIntegrationJournal,
   loadIntegrationState,
@@ -21,7 +24,6 @@ import {
   bindingFor,
   IntegrationApiError,
   deleteJournalEntry,
-  isIntegrationPreviewUnavailable,
   isMissingJournalEntry,
   type FileIntegrationClientId,
   type IntegrationJournalRow,
@@ -90,6 +92,10 @@ const SEMANTICS_KEY: Record<FileIntegrationClientId, TKey> = {
   kilo: "integrations.semantics.kilo",
   droid: "integrations.semantics.droid",
   qoder: "integrations.semantics.qoder",
+  "qoder-cn": "integrations.semantics.qoderCn",
+  "workbuddy": "integrations.semantics.workbuddy",
+  "workbuddy-ai": "integrations.semantics.workbuddyAi",
+  t3code: "integrations.semantics.t3code",
 };
 
 const TAB_LABEL_KEY: Record<FileIntegrationClientId, TKey> = {
@@ -113,6 +119,10 @@ const TAB_LABEL_KEY: Record<FileIntegrationClientId, TKey> = {
   kilo: "integrations.tab.kilo",
   droid: "integrations.tab.droid",
   qoder: "integrations.tab.qoder",
+  "qoder-cn": "integrations.tab.qoderCn",
+  "workbuddy": "integrations.tab.workbuddy",
+  "workbuddy-ai": "integrations.tab.workbuddyAi",
+  t3code: "integrations.tab.t3code",
 };
 
 type FileIntegrationPageProps = {
@@ -121,10 +131,14 @@ type FileIntegrationPageProps = {
   active?: boolean;
   profileId?: number;
   profileLabel?: string;
+  /** A named Hermes profile (#7674); omitted for the default profile. */
+  hermesProfile?: string;
+  /** Called whenever this page re-reads its state, so a surrounding list can follow. */
+  onRefresh?: () => void;
 };
 
 export default function FileIntegrationPage(props: FileIntegrationPageProps) {
-  return <FileIntegrationControls key={JSON.stringify([props.apiBase, props.client, props.profileId])} {...props} />;
+  return <FileIntegrationControls key={JSON.stringify([props.apiBase, props.client, props.profileId, props.hermesProfile])} {...props} />;
 }
 
 function FileIntegrationControls({
@@ -133,15 +147,58 @@ function FileIntegrationControls({
   active = true,
   profileId,
   profileLabel,
+  hermesProfile,
+  onRefresh,
 }: FileIntegrationPageProps) {
   const t = useT();
-  const scopeKey = profileId === undefined ? client : `${client}:${profileId}`;
+  const scopeKey = profileId !== undefined ? `${client}:${profileId}`
+    : hermesProfile !== undefined ? `${client}/${hermesProfile}` : client;
   const [pending, setPending] = useState(false);
   const [droidReasoningDraft, setDroidReasoningDraft] = useState<{
     scopeKey: string;
     values: Record<string, string>;
   } | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
+  const isAdvisorMcpCapable = client === "workbuddy" || client === "workbuddy-ai"
+    || client === "qoder" || client === "qoder-cn" || client === "commandcode"
+    || client === "cline" || client === "opencode";
+  const fetchAdvisorMcp = useCallback(async (signal: AbortSignal): Promise<AdvisorDto | null> => {
+    try {
+      const res = await fetch(`${apiBase}/api/advisor/settings`, { signal });
+      if (!res.ok) return null;
+      return (await res.json()) as AdvisorDto;
+    } catch {
+      // Optional advisory hint: never break integration controls when offline or unmocked.
+      return null;
+    }
+  }, [apiBase]);
+  const advisorMcpResource = useDataSurface<AdvisorDto | null>(
+    `integration-advisor-mcp:${apiBase}:${client}`,
+    [apiBase, client],
+    fetchAdvisorMcp,
+    {
+      isEmpty: data => data === null,
+      enabled: active && isAdvisorMcpCapable,
+    },
+  );
+  const advisorDto = active && isAdvisorMcpCapable ? advisorMcpResource.state.data ?? null : null;
+  const visibleAdvisorMcpInfo: {
+    client: FileIntegrationClientId;
+    enabled: boolean;
+    runnable: boolean;
+    autoMountMcp: boolean;
+    mcpClients?: readonly string[] | null;
+    entry?: AdvisorMcpClientStatusDto;
+  } | null = advisorDto
+    ? {
+        client,
+        enabled: advisorDto.settings.enabled,
+        runnable: advisorDto.runnable,
+        autoMountMcp: advisorDto.settings.autoMountMcp ?? false,
+        mcpClients: advisorDto.settings.mcpClients,
+        entry: advisorDto.mcpClients?.find(item => item.clientId === client),
+      }
+    : null;
   const [restoring, setRestoring] = useState<IntegrationJournalRow | null>(null);
   /* The row awaiting delete confirmation. */
   const [deleting, setDeleting] = useState<IntegrationJournalRow | null>(null);
@@ -150,6 +207,7 @@ function FileIntegrationControls({
     plan: IntegrationMutationPlan | null;
     loading: boolean;
     failure: string | null;
+    recovery: PreviewRecovery | null;
     droidReasoningDefaults?: Record<string, string>;
   } | null>(null);
   const previewAbortRef = useRef<AbortController | null>(null);
@@ -161,17 +219,17 @@ function FileIntegrationControls({
   }, []);
 
   const fetchState = useCallback(
-    (signal: AbortSignal) => loadIntegrationState(apiBase, client, signal, profileId),
-    [apiBase, client, profileId],
+    (signal: AbortSignal) => loadIntegrationState(apiBase, client, signal, profileId, hermesProfile),
+    [apiBase, client, profileId, hermesProfile],
   );
   const fetchHistory = useCallback(
-    async (signal: AbortSignal) => (await loadIntegrationJournal(apiBase, client, signal, profileId)).operations,
-    [apiBase, client, profileId],
+    async (signal: AbortSignal) => (await loadIntegrationJournal(apiBase, client, signal, profileId, hermesProfile)).operations,
+    [apiBase, client, profileId, hermesProfile],
   );
 
   const stateResource = useDataSurface<IntegrationStatus>(
     `integration-state:${apiBase}:${scopeKey}`,
-    [apiBase, client, profileId],
+    [apiBase, client, profileId, hermesProfile],
     fetchState,
     {
       isEmpty: () => false,
@@ -181,7 +239,7 @@ function FileIntegrationControls({
   );
   const historyResource = useDataSurface<IntegrationJournalRow[]>(
     `integration-journal:${apiBase}:${scopeKey}`,
-    [apiBase, client, profileId],
+    [apiBase, client, profileId, hermesProfile],
     fetchHistory,
     {
       isEmpty: rows => rows.length === 0,
@@ -192,12 +250,14 @@ function FileIntegrationControls({
 
   const candidate = stateResource.state.data ?? null;
   const status = candidate && (profileId === undefined
-    || (candidate.profileId === profileId && typeof candidate.enabled === "boolean")) ? candidate : null;
+    || (candidate.profileId === profileId && typeof candidate.enabled === "boolean"))
+    && candidate.hermesProfile === hermesProfile ? candidate : null;
   const history = historyResource.state.data ?? [];
 
   const refresh = () => {
     void stateResource.refresh();
     void historyResource.refresh();
+    onRefresh?.();
   };
 
   const resetDroidDraft = () => {
@@ -212,30 +272,65 @@ function FileIntegrationControls({
         ? droidReasoningDraft.values
         : undefined)
       : undefined,
+    /** Recovery replaces the failed plan it is retrying; the first request never does. */
+    replacing = false,
   ) => {
-    if (!status || pending || plannedMutation) return;
+    if (!status || pending || (plannedMutation && !replacing)) return;
     const defaultsSnapshot = reasoningDefaults === undefined ? undefined : { ...reasoningDefaults };
     const controller = new AbortController();
     const generation = previewGenerationRef.current + 1;
     previewGenerationRef.current = generation;
     previewAbortRef.current?.abort();
     previewAbortRef.current = controller;
-    setPlannedMutation({ operation, plan: null, loading: true, failure: null });
+    setPlannedMutation({ operation, plan: null, loading: true, failure: null, recovery: null });
     try {
-      const plan = await previewIntegrationMutation(apiBase, client, operation, controller.signal, profileId, defaultsSnapshot);
+      const plan = await previewIntegrationMutation(apiBase, client, operation, controller.signal, profileId, defaultsSnapshot, hermesProfile);
       if (controller.signal.aborted || generation !== previewGenerationRef.current) return;
       previewAbortRef.current = null;
-      setPlannedMutation({ operation, plan, loading: false, failure: null, droidReasoningDefaults: defaultsSnapshot });
+      setPlannedMutation({ operation, plan, loading: false, failure: null, recovery: null, droidReasoningDefaults: defaultsSnapshot });
     } catch (error) {
       if (controller.signal.aborted || generation !== previewGenerationRef.current) return;
       previewAbortRef.current = null;
-      if (isIntegrationPreviewUnavailable(error)) {
-        setPlannedMutation(null);
-        refresh();
-        return;
-      }
-      setPlannedMutation({ operation, plan: null, loading: false, failure: t("integrations.preview.failed") });
+      // A missing retained roster is recoverable from this dialog. Closing it,
+      // as this used to, left the user with a button that appeared to do
+      // nothing at all; the preview itself never gathers models.
+      const recovery = previewRecoveryFor(error);
+      setPlannedMutation({
+        operation, plan: null, loading: false, recovery,
+        failure: recovery === null ? t("integrations.preview.failed") : null,
+      });
     }
+  };
+
+  /*
+   * Re-read this surface's own data, then ask for the plan again.
+   *
+   * The state resource refreshes through the ordinary profile/client read, and the
+   * server's integration reads are the loads that retain an export roster. No new
+   * endpoint and no write: the preview stays a read, and the retry only repeats
+   * the question now that an answer exists.
+   */
+  const recoverPlannedMutation = async () => {
+    const pendingOperation = plannedMutation;
+    if (!pendingOperation) return;
+    // Close and any newer preview move the generation; a stale recovery must not revive it.
+    const generation = previewGenerationRef.current;
+    const defaults = pendingOperation.droidReasoningDefaults;
+    /*
+     * This read IS the recovery: the server retains its export roster from an
+     * ordinary integration load, so waiting for this one is what makes the
+     * next preview answerable. The resource refresh below only repaints the
+     * surface with the same data; it cannot be awaited for the answer.
+     */
+    try {
+      await loadIntegrationState(apiBase, client, undefined, profileId, hermesProfile);
+    } catch {
+      // A failed read is not a plan; fall through and let the preview say so
+      // again rather than reporting a second, unrelated error.
+    }
+    if (generation !== previewGenerationRef.current) return;
+    refresh();
+    await requestMutation(pendingOperation.operation, defaults, true);
   };
 
   const closePlannedMutation = () => {
@@ -254,6 +349,7 @@ function FileIntegrationControls({
         enabled: plan.operation !== "disable",
         overwriteConflict: plan.operation === "overwrite",
         profileId,
+        hermesProfile,
         binding: bindingFor(plan),
         ...(plan.operation !== "disable" && plannedMutation?.droidReasoningDefaults !== undefined
           ? { droidReasoningDefaults: plannedMutation.droidReasoningDefaults }
@@ -261,6 +357,7 @@ function FileIntegrationControls({
       });
       setPlannedMutation(null);
       if (client === "droid") setDroidReasoningDraft(null);
+      if (isAdvisorMcpCapable) void advisorMcpResource.refresh();
     } catch (error) {
       refresh();
       if (error instanceof IntegrationApiError && error.stalePlan) throw error;
@@ -322,7 +419,7 @@ function FileIntegrationControls({
         <IntegrationStateBadge
           state={status.state}
           installed={status.installed}
-          id={`integration-state-${client}${profileId === undefined ? "" : `-${profileId}`}`}
+          id={`integration-state-${client}${profileId === undefined ? "" : `-${profileId}`}${hermesProfile === undefined ? "" : `-${hermesProfile}`}`}
         />
         <Switch
           on={enabled}
@@ -385,6 +482,31 @@ function FileIntegrationControls({
 
       <p className="page-sub">{t(SEMANTICS_KEY[client])}</p>
       <p className="integration-path">{status.configPath}</p>
+      {visibleAdvisorMcpInfo?.enabled && (() => {
+        const entry = visibleAdvisorMcpInfo.entry;
+        const path = entry?.configPath ?? "";
+        const manualList = Array.isArray(visibleAdvisorMcpInfo.mcpClients) ? visibleAdvisorMcpInfo.mcpClients : null;
+        const note = entry ? t(`advisor.mcp.note.${entry.clientId}` as TKey) : "";
+        if (entry?.mounted) {
+          return (
+            <Notice tone={entry.trustStatus === "action_required" ? "warn" : "ok"}>
+              {t("advisor.mcp.routeNoticeMounted", { path })}{note ? ` ${note}` : ""}
+            </Notice>
+          );
+        }
+        if (manualList && !manualList.includes(client)) {
+          return <Notice tone="warn">{t("advisor.mcp.routeNoticeManual")}</Notice>;
+        }
+        if (visibleAdvisorMcpInfo.runnable && visibleAdvisorMcpInfo.autoMountMcp
+          && (entry?.defaultAutoMount !== false || manualList?.includes(client))) {
+          return (
+            <Notice tone="warn">
+              {t("advisor.mcp.routeNoticeWillMount", { path })}
+            </Notice>
+          );
+        }
+        return null;
+      })()}
       {status.reason === "candidate-conflict" && status.conflictPaths?.map(path => (
         <Notice key={path} tone="err">{t("integrations.status.candidateConflict", { path })}</Notice>
       ))}
@@ -439,6 +561,7 @@ function FileIntegrationControls({
           apiBase={apiBase}
           row={restoring}
           profileId={profileId}
+          hermesProfile={hermesProfile}
           onClose={() => setRestoring(null)}
           onRestored={() => { if (client === "droid") resetDroidDraft(); else refresh(); }}
           onReconcile={refresh}
@@ -457,7 +580,7 @@ function FileIntegrationControls({
           onClose={() => setDeleting(null)}
           onConfirm={async () => {
             try {
-              await deleteJournalEntry(apiBase, deleting.opId, undefined, profileId);
+              await deleteJournalEntry(apiBase, deleting.opId, undefined, profileId, hermesProfile);
             } catch (error) {
               // The requested end state is already true when another tab
               // removed this row. Reconcile the view instead of keeping a
@@ -484,6 +607,8 @@ function FileIntegrationControls({
           plan={plannedMutation.plan}
           planLoading={plannedMutation.loading}
           planFailure={plannedMutation.failure}
+          previewRecovery={plannedMutation.recovery}
+          onPreviewRecovery={recoverPlannedMutation}
           missingStorePath={status.supersededReason === "missing-store" ? status.supersededBy : undefined}
           onClose={closePlannedMutation}
           onConfirm={async plan => { if (plan) await mutate(plan); }}

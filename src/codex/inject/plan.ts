@@ -9,20 +9,24 @@
  * post-transition bytes is what keeps the committed file from re-enabling the
  * flag the reconcile just turned off.
  */
+import { existsSync, readFileSync } from "node:fs";
 import { websocketsEnabled } from "../../config";
 import {
+  hasPaginatedOpenaiThreads,
+  HISTORY_PAGINATED_OPENAI_NEEDS_ROOT_OVERRIDE,
   HISTORY_RELABEL_STANDS_DOWN,
   preflightCodexHistoryInjection,
 } from "../history-provider";
 import {
-  journaledInjectedOpenaiBaseUrl,
-  journaledInjectedRealtimeWsBaseUrl,
+  journaledInjectedRootValues,
   journaledInjectedRootWebSearch,
+  journaledInjectedSubagentDefaults,
+  journaledOwnedCatalogBinding,
   journaledReplacedRootWebSearch,
 } from "../journal";
-import { stripJournaledOpenaiBaseUrl } from "../injected-marker";
-import { CODEX_CONFIG_PATH, resolveCodexStateDbPath } from "../paths";
-import { transformManagedSubagentDefaults } from "../subagent-defaults";
+import { REALTIME_WS_BASE_URL_KEY, stripJournaledOpenaiBaseUrl } from "../injected-marker";
+import { CODEX_CONFIG_PATH, CODEX_PROFILE_PATH, codexCatalogBindingForPath, resolveCodexStateDbPath } from "../paths";
+import { transformManagedSubagentDefaults, type WrittenSubagentDefaults } from "../subagent-defaults";
 import type { OcxConfig } from "../../types";
 import type { CodexWriteCandidate } from "../write-coordination";
 import {
@@ -34,15 +38,14 @@ import {
   ensureFastModeFeature,
   ensureRootWebSearchDisabled,
   normalizeServiceTier,
+  preserveUnmanagedProfileKeys,
   removeProfileSection,
-  setRootModelCatalogPath,
   setRootModelProvider,
   setRootOpenaiBaseUrlForTarget,
   setRootRealtimeWsBaseUrl,
   stripExistingModelProvider,
   stripInjectedOpenaiBaseUrl,
-  stripOpencodexCatalogPath,
-  stripRootContextWindowOverrides,
+  updateRootModelCatalogPath,
 } from "./config-toml";
 import { hasOcxProviderTable, removeOcxSection } from "./remove";
 import {
@@ -50,7 +53,7 @@ import {
   usesProviderTable,
   type CodexRoutingTarget,
 } from "./routing-target";
-import { applyPaginatedOpenaiCompat } from "./paginated-openai-compat";
+import { applyPaginatedOpenaiCompat, codexLocksResumeProvider } from "./paginated-openai-compat";
 
 /** Everything the plan needs that is not the config.toml input text. */
 export interface CodexInjectionPlanContext {
@@ -60,6 +63,12 @@ export interface CodexInjectionPlanContext {
   readonly catalogPathOption: string | null | undefined;
   /** Journal reads stay read-only while a client guard owns the write channel. */
   readonly journalReadOnly: boolean;
+  /**
+   * The resolved Codex version from a passive read, or null when unknown. From 0.166 a paginated
+   * openai-tagged row can no longer resume under opencodex, so the table transition is refused
+   * instead of retaining the root override (#8191).
+   */
+  readonly codexVersion?: string | null;
 }
 
 /** The ok-variant of the plan: every derived artifact and reportable warning. */
@@ -71,8 +80,14 @@ export interface CodexInjectionPlanOk {
   content: string;
   /** The exact string about to replace the profile file. */
   profileContent: string;
+  /**
+   * The profile bytes `profileContent` preserved keys from (null when absent).
+   * Re-checked under the write lock so an edit landing meanwhile is not overwritten.
+   */
+  profileSource: string | null;
   /** The resolved catalog path, never the raw option. */
   catalogPath: string | null;
+  injectedCatalogBinding: string | null;
   providerTableMode: boolean;
   keepRootOverrideAlongsideTable: boolean;
   keptUserBaseUrl: boolean;
@@ -81,6 +96,8 @@ export interface CodexInjectionPlanOk {
   injectedRootWebSearch: string | null;
   /** The user-owned root `web_search` line this plan removed, for the journal to carry. */
   replacedRootWebSearch: string | null;
+  /** The marker-owned `[agents]` defaults this plan writes, for the journal to carry; null when none. */
+  injectedSubagentDefaults: WrittenSubagentDefaults | null;
   nativeSubagentDefaultsWarning: string | undefined;
   managedDefaultsMessage: string;
   /**
@@ -130,9 +147,12 @@ export function deriveCodexInjectionPlan(
   // root routing key: inserting that key ahead of a marker-owned first table
   // would otherwise separate the table marker from its header. Ambiguous
   // markers fail closed without writing config, profile, or journal state.
+  // A marked value that no longer matches the journaled write was edited by the
+  // user (#7425); it is adopted into the baseline instead of being cleaned.
   const nativeDefaultsBaseline = transformManagedSubagentDefaults(
     source,
     null,
+    journaledInjectedSubagentDefaults({ readOnly: ctx.journalReadOnly }),
   );
   if (!nativeDefaultsBaseline.ok) {
     return {
@@ -173,11 +193,14 @@ export function deriveCodexInjectionPlan(
   // Design B -> provider-table transition (hostname change, authless opt-in) cannot leave our
   // own root URLs behind as if they were the user's, and so re-inject never journals them as
   // not-ours (which would make them unrestorable).
-  content = stripJournaledOpenaiBaseUrl(
-    content,
-    journaledInjectedOpenaiBaseUrl({ readOnly: ctx.journalReadOnly }),
-    journaledInjectedRealtimeWsBaseUrl({ readOnly: ctx.journalReadOnly }),
-  );
+  // Every URL an injection under this journal wrote counts, not only the latest: the Codex app can
+  // write back an earlier one from its own copy of the file.
+  for (const url of journaledInjectedRootValues("openai_base_url", { readOnly: ctx.journalReadOnly })) {
+    content = stripJournaledOpenaiBaseUrl(content, url, null);
+  }
+  for (const url of journaledInjectedRootValues(REALTIME_WS_BASE_URL_KEY, { readOnly: ctx.journalReadOnly })) {
+    content = stripJournaledOpenaiBaseUrl(content, null, url);
+  }
   // Whether this home already published the provider id that its thread rows may reference.
   // Design B strips the table below; it may only stay stripped if those rows can be relabeled.
   const hadOcxProviderTableOnDisk = hasOcxProviderTable(content);
@@ -186,7 +209,8 @@ export function deriveCodexInjectionPlan(
   }
   content = removeProfileSection(content);
   content = stripExistingModelProvider(content);
-  content = stripRootContextWindowOverrides(content);
+  // A root `model_context_window` is never written by OpenCodex, so it is the user's choice and
+  // survives injection (#7425). Codex applies it to every model ahead of the catalog's windows.
   content = normalizeServiceTier(content);
   content = ensureFastModeFeature(content, config?.fastMode);
   // Codex's own web-search switch follows the sidecar's master switch. While the sidecar is off,
@@ -204,13 +228,12 @@ export function deriveCodexInjectionPlan(
   );
   content = webSearch.content;
 
-  const catalogPath = chooseCatalogPathForInjection(
-    content,
-    ctx.catalogPathOption,
+  const catalogOwner = { journaledPath: journaledOwnedCatalogBinding({ readOnly: ctx.journalReadOnly }) };
+  const catalogPath = chooseCatalogPathForInjection(content, ctx.catalogPathOption, catalogOwner);
+  const catalog = updateRootModelCatalogPath(
+    content, catalogPath && codexCatalogBindingForPath(CODEX_CONFIG_PATH, catalogPath), catalogOwner,
   );
-  content = catalogPath
-    ? setRootModelCatalogPath(content, catalogPath)
-    : stripOpencodexCatalogPath(content);
+  content = catalog.content;
 
   // Provider-table form: non-loopback admission or an explicit Desktop policy.
   const providerTableMode = usesProviderTable(routingTarget);
@@ -291,6 +314,7 @@ export function deriveCodexInjectionPlan(
   let managedDefaultsMessage = routingOwnershipWarning
     ? `  ⚠️ ${routingOwnershipWarning}\n`
     : "";
+  let injectedSubagentDefaults: WrittenSubagentDefaults | null = null;
   if (managedDefaults.ok) {
     content = managedDefaults.content;
     if (desiredSubagentDefaults && managedDefaults.conflicts.length > 0) {
@@ -299,6 +323,13 @@ export function deriveCodexInjectionPlan(
         .join(", ");
       nativeSubagentDefaultsWarning = `Native Codex sub-agent defaults were not injected: user-owned ${keys} preserved.`;
       managedDefaultsMessage = `  ⚠️ ${nativeSubagentDefaultsWarning}\n`;
+    } else if (desiredSubagentDefaults && !keptUserBaseUrl) {
+      injectedSubagentDefaults = {
+        default_subagent_model: desiredSubagentDefaults.model,
+        ...(desiredSubagentDefaults.reasoningEffort !== undefined
+          ? { default_subagent_reasoning_effort: desiredSubagentDefaults.reasoningEffort }
+          : {}),
+      };
     }
   } else {
     const action =
@@ -309,12 +340,16 @@ export function deriveCodexInjectionPlan(
     managedDefaultsMessage = `  ⚠️ ${nativeSubagentDefaultsWarning}\n`;
   }
 
-  const profileContent = buildProfileFileForTarget(
-    routingTarget,
-    catalogPath,
-    websocketsForRoutingTarget(config, routingTarget),
-    config?.fastMode,
-    config?.codexProviderDisplayName,
+  const profileSource = readCodexProfileSource();
+  const profileContent = preserveUnmanagedProfileKeys(
+    profileSource,
+    buildProfileFileForTarget(
+      routingTarget,
+      catalogPath && codexCatalogBindingForPath(CODEX_PROFILE_PATH, catalogPath),
+      websocketsForRoutingTarget(config, routingTarget),
+      config?.fastMode,
+      config?.codexProviderDisplayName,
+    ),
   );
   content = applyEol(content, eol);
 
@@ -350,7 +385,17 @@ export function deriveCodexInjectionPlan(
    * existing provider references resolvable. Existing provider definitions are retained
    * before the witness; no post-commit compensation may overwrite a newer native write.
    */
-  const compat = applyPaginatedOpenaiCompat(historyPreflight(), routingTarget, content, eol);
+  // Client compaction relabels nothing, so its preflight scans no rows, yet it still makes
+  // `opencodex` the default provider. On a Codex that locks resume to the creating provider
+  // (#8191), probe the store read-only so the same refusal applies; older or unknown versions
+  // keep the retained override and add no read.
+  let preflight = historyPreflight();
+  if (preflight === null && compactionOnly && preflightTableMode && config?.syncResumeHistory !== false
+    && codexLocksResumeProvider(ctx.codexVersion)
+    && hasPaginatedOpenaiThreads(resolveCodexStateDbPath({ readConfig: () => content })) === true) {
+    preflight = HISTORY_PAGINATED_OPENAI_NEEDS_ROOT_OVERRIDE;
+  }
+  const compat = applyPaginatedOpenaiCompat(preflight, routingTarget, content, eol, ctx.codexVersion);
   content = compat.content;
   keepRootOverrideAlongsideTable ||= compat.retainedRootOverride;
   const observedHistoryRefusal = compat.refusal;
@@ -381,13 +426,16 @@ export function deriveCodexInjectionPlan(
     baselineContent,
     content,
     profileContent,
+    profileSource,
     catalogPath,
+    injectedCatalogBinding: catalog.injectedBinding,
     providerTableMode,
     keepRootOverrideAlongsideTable,
     keptUserBaseUrl,
     keptUserRealtimeWsBaseUrl,
     injectedRootWebSearch: webSearch.wroteValue,
     replacedRootWebSearch: webSearch.replacedUserLine,
+    injectedSubagentDefaults,
     nativeSubagentDefaultsWarning,
     managedDefaultsMessage,
     historyRelabelRefusal: observedHistoryRefusal,
@@ -398,4 +446,19 @@ export function deriveCodexInjectionPlan(
       catalogPath,
     },
   };
+}
+
+
+/**
+ * Current profile bytes, or null when absent. Read directly: a profile removed between an
+ * existence check and the read is simply absent. If it reappears before the write lock, the
+ * lock-time comparison refuses retryably; other read errors propagate.
+ */
+export function readCodexProfileSource(): string | null {
+  try {
+    return readFileSync(CODEX_PROFILE_PATH, "utf-8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return null;
+  }
 }

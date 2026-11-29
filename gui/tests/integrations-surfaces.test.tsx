@@ -55,6 +55,7 @@ type JournalRow = {
 };
 
 let stateResponse: () => Response;
+let advisorResponse: () => Response;
 let journalRows: JournalRow[];
 let putResponse: (request: RecordedRequest) => Response;
 let codexRoutingResponse: () => Response;
@@ -130,6 +131,7 @@ beforeEach(() => {
   mountCount += 1;
   apiBase = `http://ocx-test-${mountCount}.invalid`;
   stateResponse = () => json(status());
+  advisorResponse = () => json(null, 404);
   putResponse = () => json({ ok: true, clientId: "hermes", changed: true, state: "absent", message: "disabled" });
   codexRoutingResponse = () => json({ routingInjected: false, status: "native", recommendedCommand: null });
   codexDesiredEnabled = true;
@@ -153,6 +155,7 @@ beforeEach(() => {
       body: init?.body ? JSON.parse(String(init.body)) : undefined,
     };
     requests.push(request);
+    if (url.endsWith("/api/advisor/settings")) return advisorResponse();
     if (url.endsWith("/api/client-integrations/restore/preview")) return json(previewPlan("restore"));
     if (url.endsWith("/api/client-integrations/preview")) {
       const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
@@ -242,7 +245,7 @@ afterEach(async () => {
 
 async function mountClient(
   active = true,
-  client: "hermes" | "dsh" | "kilo" | "droid" = "hermes",
+  client: "hermes" | "dsh" | "kilo" | "droid" | "qoder" = "hermes",
 ): Promise<void> {
   const [{ createRoot }, { LanguageProvider }, { default: FileIntegrationPage }] = await Promise.all([
     import("react-dom/client"),
@@ -259,6 +262,23 @@ async function mountClient(
   });
   await act(async () => { await new Promise<void>(resolve => testWindow.setTimeout(resolve, 30)); });
 }
+
+test("Advisor installation notes appear only after Qoder is mounted", async () => {
+  stateResponse = () => json(status({ clientId: "qoder", configPath: "/tmp/qoder/settings.json" }));
+  advisorResponse = () => json({ settings: { enabled: true, autoMountMcp: true, mcpClients: null }, runnable: true,
+    mcpClients: [{ clientId: "qoder", mounted: false, defaultAutoMount: true, configPath: "/tmp/qoder/settings.json" }] });
+  await mountClient(true, "qoder");
+  expect(container.textContent).toContain("will also register");
+  expect(container.textContent).not.toContain("Written to Qoder settings.json");
+});
+
+test("mounted Qoder retains Advisor installation guidance", async () => {
+  stateResponse = () => json(status({ clientId: "qoder", configPath: "/tmp/qoder/settings.json" }));
+  advisorResponse = () => json({ settings: { enabled: true, autoMountMcp: true }, runnable: true,
+    mcpClients: [{ clientId: "qoder", mounted: true, defaultAutoMount: true, configPath: "/tmp/qoder/settings.json" }] });
+  await mountClient(true, "qoder");
+  expect(container.textContent).toContain("Written to Qoder settings.json");
+});
 
 /**
  * Mount again inside ONE test, against a fresh fixture.
@@ -497,7 +517,7 @@ test("turning the switch off disables, even when the block is stale", async () =
   await mountClient();
 
   const sw = toggleSwitch();
-  expect(sw.getAttribute("aria-pressed")).toBe("true");
+  expect(sw.getAttribute("aria-checked")).toBe("true");
   await act(async () => { sw.click(); });
   await confirmDialog("Disable");
 
@@ -607,7 +627,7 @@ test("an owned Kilo candidate conflict still offers Disable", async () => {
   await mountClient(true, "kilo");
   const sw = toggleSwitch();
   expect(sw.disabled).toBe(false);
-  expect(sw.getAttribute("aria-pressed")).toBe("true");
+  expect(sw.getAttribute("aria-checked")).toBe("true");
   await act(async () => { sw.click(); });
   await confirmDialog("Disable");
   expect(requests.find(request => request.method === "PUT")?.body).toEqual({
@@ -621,7 +641,7 @@ test("Kilo can disable past an unsafe later candidate, but not an unsafe selecte
     candidateFailurePath: "/tmp/home/.config/kilo/opencode.jsonc", lastOpId: "owned-operation" }));
   await mountClient(true, "kilo");
   expect(toggleSwitch().disabled).toBe(false);
-  expect(toggleSwitch().getAttribute("aria-pressed")).toBe("true");
+  expect(toggleSwitch().getAttribute("aria-checked")).toBe("true");
 
   stateResponse = () => json(status({ clientId: "kilo", configPath, state: "unsafe", reason: "unparseable",
     candidateFailurePath: configPath, lastOpId: "owned-operation" }));
@@ -885,7 +905,7 @@ test("overview allows disabling an owned Kilo block during candidate conflict", 
   const card = container.querySelector('.integration-card[data-client="kilo"]')!;
   const sw = card.querySelector("button.switch") as HTMLButtonElement;
   expect(sw.disabled).toBe(false);
-  expect(sw.getAttribute("aria-pressed")).toBe("true");
+  expect(sw.getAttribute("aria-checked")).toBe("true");
   await act(async () => { sw.click(); });
   expect(requests.some(request => request.url.endsWith("/api/client-integrations/preview")
     && (request.body as { operation?: string }).operation === "disable")).toBe(true);
@@ -1477,7 +1497,7 @@ test("a card toggles its own client without a trip to the sub-page", async () =>
 
   const sw = switchFor("hermes");
   expect(sw).toBeDefined();
-  expect(sw!.getAttribute("aria-pressed")).toBe("true");
+  expect(sw!.getAttribute("aria-checked")).toBe("true");
   await act(async () => { sw!.click(); });
   await act(async () => { await new Promise<void>(resolve => testWindow.setTimeout(resolve, 20)); });
   await act(async () => { buttonByText("Disable")!.click(); });
@@ -1562,7 +1582,7 @@ test("Codex disable uses Codex consequences and refreshes observed routing", asy
   await mountOverview();
 
   const sw = switchFor("codex");
-  expect(sw?.getAttribute("aria-pressed")).toBe("true");
+  expect(sw?.getAttribute("aria-checked")).toBe("true");
   await act(async () => { sw!.click(); });
 
   // Opening the consequence gate must not mutate anything, and it must name
@@ -1586,7 +1606,7 @@ test("Codex disable uses Codex consequences and refreshes observed routing", asy
   // The mock changes startup-health only after the mutation. This assertion
   // therefore proves the Codex observed resource, not merely the native toggle,
   // was refreshed.
-  expect(switchFor("codex")?.getAttribute("aria-pressed")).toBe("false");
+  expect(switchFor("codex")?.getAttribute("aria-checked")).toBe("false");
   expect(container.querySelector(".integration-card[data-client='codex'] .badge")
     ?.getAttribute("data-integration-state")).toBe("absent");
 });
@@ -1819,7 +1839,7 @@ test("the LazyCodex role section sits on the omo tab and only when LazyCodex is 
     mountCount += 1;
     apiBase = `http://ocx-test-${mountCount}.invalid`;
     lazycodexRoles = { lazycodex: { detected: roles.detected }, omoJsonc: roles.omoJsonc, roles: roles.roles };
-    setClientResourceData(`lazycodex-role-models:${apiBase}`, roles);
+    setClientResourceData(`lazycodex-role-models:${apiBase}`, { history: [], ...roles });
     await act(async () => {
       root?.unmount();
       root = createRoot(container);

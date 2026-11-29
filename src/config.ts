@@ -1,3 +1,4 @@
+import { normalizeAccountAutoPauseRevisions, observeAccountAutoPauseRevisions, observeLoadedAutoPauseConfig } from "./config/account-auto-pause-revisions";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { OcxConfig } from "./types";
@@ -5,9 +6,9 @@ import { configReasoningPinsConfigError } from "./config/provider-validation";
 import { recordOwnedConfigPath } from "./lib/config-ownership";
 import { assertNotRealHomeUnderTest } from "./lib/test-home-guard";
 import {
-  adoptCustomModelCatalogMigration,
-  projectCustomModelCatalogMigration,
-} from "./codex/custom-model-catalog-migration";
+  adoptPersistedConfigMigrations,
+  projectPersistedConfigMigrations,
+} from "./config/persisted-projections";
 import { refreshConfigDerivedRegistries } from "./config/derived-registries";
 import {
   clearPendingConfigDeletions,
@@ -112,6 +113,7 @@ export {
 } from "./config/proxy-env";
 export {
   requestPacingConfigError,
+  providerTimeoutOverrideConfigError,
   providerWebSearchBridgeConfigError,
   providerModelCostsConfigError,
   sanitizeModelCostsForDisplay,
@@ -155,14 +157,15 @@ import {
   mergeConfigDefaults,
   validateConfigCandidate,
 } from "./config/diagnostics";
-
 // replace path — never publishInitialConfigNoReplace
 import { persistConfigUnlocked, readRawConfigJson } from "./config/persist-unlocked";
-
 import { withConfigMutationLockSync, bumpGenerationForCooperatingConfigWrite } from "./config/mutation-lock";
 import { getDefaultConfig } from "./config/proxy-env";
 import { configSchema } from "./config/schema/config-schema";
+import { adoptPersistedTelemetry } from "./config/live-reconcile";
+import { carryPersistedTelemetry } from "./config/telemetry-carry";
 import { sanitizeOpenCodeOverridesForLoad } from "./config/opencode-wire-upgrade";
+import { projectRemovedOpenCodeFreeSnapshot } from "./config/removed-opencode-free-backup";
 import {
   hardenExistingSecret,
   normalizeApiKeyIds,
@@ -174,7 +177,9 @@ import {
   sanitizeAutoReviewForLoad,
   sanitizeRetryOn429ForLoad,
   sanitizeAnthropicSidecarInstanceForLoad,
+  sanitizeAgyAcpForLoad,
   sanitizeModelCostsForLoad,
+  sanitizeCreditPriceForLoad,
   sanitizeCapabilityDeclarationsForLoad,
   warnInheritedFastWireConflicts,
   warnDegradedTopLevelOptIns,
@@ -211,7 +216,7 @@ import {
  * until a valid config or a genuinely missing file is observed. A partially-
  * invalid config is merged with defaults so providers and pool accounts survive.
  */
-export function loadConfig(): OcxConfig {
+function loadConfigUnobserved(): OcxConfig {
   const dir = getConfigDir();
   const configPath = getConfigPath();
   hardenConfigDir();
@@ -221,8 +226,9 @@ export function loadConfig(): OcxConfig {
     return withRefreshedCostOverlays(getDefaultConfig());
   }
   try {
-    const raw = readFileSync(configPath, "utf-8").replace(/^\uFEFF/, "");
-    const parsed = JSON.parse(raw);
+    const bytes = readFileSync(configPath);
+    const parsed = JSON.parse(bytes.toString("utf-8").replace(/^\uFEFF/, ""));
+    projectRemovedOpenCodeFreeSnapshot(parsed, { path: configPath, bytes });
     sanitizeOpenCodeOverridesForLoad(parsed);
     sanitizeAliasesForLoad(parsed);
     sanitizeReasoningPinsForLoad(parsed);
@@ -230,7 +236,9 @@ export function loadConfig(): OcxConfig {
     sanitizeAutoReviewForLoad(parsed);
     sanitizeRetryOn429ForLoad(parsed);
     sanitizeAnthropicSidecarInstanceForLoad(parsed);
+    sanitizeAgyAcpForLoad(parsed);
     sanitizeModelCostsForLoad(parsed);
+    sanitizeCreditPriceForLoad(parsed);
     sanitizeCapabilityDeclarationsForLoad(parsed);
     const result = configSchema.safeParse(parsed);
     if (result.success) {
@@ -267,6 +275,7 @@ export function loadConfig(): OcxConfig {
     // discarding it entirely, so pool accounts and providers survive a missing
     // field like defaultProvider.
     const merged = mergeConfigDefaults(parsed);
+    sanitizeAgyAcpForLoad(merged);
     const retryResult = configSchema.safeParse(merged);
     if (retryResult.success) {
       warnConfigRepaired(configPath, result.error);
@@ -332,6 +341,10 @@ export function loadConfig(): OcxConfig {
   }
 }
 
+export function loadConfig(): OcxConfig {
+  return observeLoadedAutoPauseConfig(loadConfigUnobserved());
+}
+
 export type PersistedConfigInitializationOutcome = "created" | "exists" | "invalid";
 
 /** Initialize only a missing config; ordinary explicit updates still use saveConfig. */
@@ -343,22 +356,30 @@ export function initializePersistedConfigIfMissing(
   const before = observeInitialConfigState();
   if (before !== "missing") return before;
   let published = false;
+  let telemetry: ReturnType<typeof carryPersistedTelemetry> | undefined;
   try {
     const persisted = withConfigMutationLockSync((): OcxConfig | "exists" | "invalid" => {
       const current = observeInitialConfigState();
       if (current !== "missing") return current;
-      const projected = projectCustomModelCatalogMigration(undefined, projectConfigRebaseProvenance(config));
+      const projected = projectPersistedConfigMigrations(undefined, projectConfigRebaseProvenance(config));
+      normalizeAccountAutoPauseRevisions(undefined, projected);
+      // Creating config.json never introduces a telemetry decision: one made before the file existed
+      // is held in telemetry-state.json, where another process may have replaced it (see
+      // carryPersistedTelemetry). Only an in-memory decline survives.
+      telemetry = carryPersistedTelemetry(projected, undefined);
       if (!validateConfigCandidate(projected).ok) throw new Error("Initial configuration is invalid.");
       if (!publishInitialConfigNoReplace(getConfigPath(), JSON.stringify(projected, null, 2) + "\n", io)) {
         return observeInitialConfigState() === "exists" ? "exists" : "invalid";
       }
       published = true;
+      observeAccountAutoPauseRevisions(projected);
       recordOwnedConfigPath(getConfigDir(), getConfigPath());
       bumpGenerationForCooperatingConfigWrite();
       return projected;
     });
     if (typeof persisted === "string") return persisted;
-    adoptCustomModelCatalogMigration(config, persisted);
+    adoptPersistedConfigMigrations(config, persisted);
+    if (telemetry?.carried) adoptPersistedTelemetry(config, telemetry.value);
     if (persisted.configRebaseProvenance === undefined) delete config.configRebaseProvenance;
     else config.configRebaseProvenance = structuredClone(persisted.configRebaseProvenance);
     clearPendingConfigDeletions(config);
@@ -377,12 +398,16 @@ export function saveConfig(config: OcxConfig): void {
   // Keep the real-home assertion ahead of even lock-directory preparation.
   assertNotRealHomeUnderTest(getConfigDir());
   withConfigMutationLockSync(() => {
-    const withProvenance = projectCustomModelCatalogMigration(
-      readRawConfigJson(),
+    const onDisk = readRawConfigJson();
+    const withProvenance = projectPersistedConfigMigrations(
+      onDisk,
       projectConfigRebaseProvenance(config),
     );
+    // Telemetry consent is owned by the file, as in the live save (see carryPersistedTelemetry).
+    const telemetry = carryPersistedTelemetry(withProvenance, onDisk);
     if (persistConfigUnlocked(withProvenance)) bumpGenerationForCooperatingConfigWrite();
-    adoptCustomModelCatalogMigration(config, withProvenance);
+    adoptPersistedConfigMigrations(config, withProvenance);
+    if (telemetry.carried) adoptPersistedTelemetry(config, telemetry.value);
     if (withProvenance.configRebaseProvenance === undefined) delete config.configRebaseProvenance;
     else config.configRebaseProvenance = structuredClone(withProvenance.configRebaseProvenance);
     clearPendingConfigDeletions(config);

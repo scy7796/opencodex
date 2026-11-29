@@ -11,6 +11,7 @@ export {
   isCodeModeMcpDirectName,
   toolChoiceAliases,
   createToolChoiceResolver,
+  isQualifiedToolChoiceName,
   toolChoiceCandidates,
   toolAllowedByChoice,
   resolveToolChoiceWireName,
@@ -24,12 +25,16 @@ export {
 } from "./types/tools";
 
 export type { UpstreamHttpVersion, ReasoningSummaryDelivery, CodexAccountMode } from "./types/wire";
+export type { ThinkingDisplayPolicy } from "./types/wire";
 export type { AnthropicInstanceId } from "./providers/anthropic-instance-id";
 export { ANTHROPIC_INSTANCE_IDS, ANTHROPIC_PRIMARY_INSTANCE, ANTHROPIC_POOL2_INSTANCE, isAnthropicInstanceId } from "./providers/anthropic-instance-id";
 export type { AnthropicAccountPoolConfig, AnthropicModelRoute } from "./types/anthropic-account-pool";
+export type { OcxComboJevEffortMode } from "./types/combo-jev-effort-mode";
+export type { OcxComboCapabilityPolicy, OcxComboOnUnservable } from "./types/combo-capability-policy";
 export {
   UPSTREAM_HTTP_VERSION_VALUES,
   REASONING_SUMMARY_DELIVERY_VALUES,
+  THINKING_DISPLAY_VALUES,
   OPENAI_PROVIDER_TIER_VERSION,
   MODEL_ADAPTER_OVERRIDE_ALLOWED,
   captureWireAdapterHardPins,
@@ -41,6 +46,7 @@ export {
 export type {
   OcxReasoningReplayIdentity,
   OcxReasoningReplayScopeRef,
+  OcxReplayedWebSearchCell,
   OcxParsedRequest,
   OcxContext,
   OcxMessage,
@@ -50,6 +56,7 @@ export type {
   OcxToolResultMessage,
   OcxTextContent,
   OcxImageContent,
+  OcxAudioContent,
   OcxDocumentContent,
   OcxContentPart,
   OcxThinkingContent,
@@ -64,6 +71,7 @@ export type {
   AnthropicServerBlocks,
   OcxUrlCitation,
   OcxUsage,
+  PerMessageEffortTurn,
 } from "./types/request";
 
 export type {
@@ -72,11 +80,13 @@ export type {
   OcxClaudeCodeConfig,
   OcxClaudeDesktopFamily,
   OcxClaudeDesktopAssignment,
+  OcxClaudeDesktopModelVisibility,
   OcxClaudeDesktopProfile,
   StorageCleanupPolicy,
   OcxCustomModel,
   OcxApiKeyEntry,
   OcxClientIntegrationsConfig,
+  OcxOpencodeClientExportConfig,
   OcxConfigRebaseProvenance,
   OcxHubConfig,
   OcxRemoteGuiConfig,
@@ -110,10 +120,15 @@ export type {
   OcxSearchConfig,
   OcxVisionSidecarConfig,
   OcxWebSearchSidecarConfig,
+  OcxClaudeCodeToolLoadingConfig,
 } from "./types/config";
 
 export type {
   RefreshPolicy,
+  CacheAffinityMode,
+  OcxVideoApi,
+  CacheAffinityOutcome,
+  CacheAffinityLogReason,
   OpenRouterProviderRouting,
   VercelGatewayRouting,
   ResponsesItemIdRepairConfig,
@@ -132,12 +147,17 @@ export type {
   TierDecision,
   OcxProviderConfig,
   ModelCapabilities,
+  ReasoningCapabilities,
 } from "./types/provider";
 
-export { PROVIDER_WEB_SEARCH_BRIDGE_BACKENDS } from "./types/provider";
+export { OCX_VIDEO_APIS, PROVIDER_WEB_SEARCH_BRIDGE_BACKENDS } from "./types/provider";
 
 export type {
   CodexAccount,
   CodexAccountCredentials,
   CodexAccountCredentialRecord,
+  CodexAccountLoginConfig,
+  CodexAuthMethod,
 } from "./types/accounts";
+
+export type { OcxTelemetryConfig, OcxTelemetryDecision } from "./types/telemetry";

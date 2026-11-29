@@ -1,4 +1,7 @@
+import type { MessagesSseErrorFilter } from "./messages-sse-error-filter";
+import type { MessagesSseFrameHooks } from "../lib/messages-sse-error-presentation";
 import type { TranslatorBudget } from "../lib/translator-budget";
+import { carryPacedStream, pacedQueuingStrategy } from "../lib/paced-stream";
 import { Buffer } from "node:buffer";
 
 /**
@@ -89,6 +92,7 @@ export function createSseBlockBuffer(
   next(): { block: string; delimiter: string } | null;
   tail(): string;
   isEmpty(): boolean;
+  endsWithLineFeed(): boolean;
   compact(): void;
   clear(): void;
 } {
@@ -96,6 +100,8 @@ export function createSseBlockBuffer(
   let buffer = "";
   let offset = 0;
   let scanOffset = 0;
+  let needsScan = false;
+  let lastCodeUnit = Number.NaN;
   let bufferBytes = 0;
   const delimiterPattern = /(?:\r\n|\r(?!\n)|\n){2}/g;
 
@@ -111,7 +117,7 @@ export function createSseBlockBuffer(
       if (!fragment) return;
       let fragmentBytes = Buffer.byteLength(fragment, "utf8");
       // Decoder output never splits a surrogate pair, but keep the helper exact for string callers.
-      const last = buffer.charCodeAt(buffer.length - 1);
+      const last = lastCodeUnit;
       const first = fragment.charCodeAt(0);
       if (offset < buffer.length && last >= 0xd800 && last <= 0xdbff && first >= 0xdc00 && first <= 0xdfff) {
         fragmentBytes -= 2;
@@ -122,6 +128,8 @@ export function createSseBlockBuffer(
       try {
         compact();
         buffer += fragment;
+        lastCodeUnit = fragment.charCodeAt(fragment.length - 1);
+        needsScan ||= fragment.includes("\r") || fragment.includes("\n");
         reservation.commitRetained();
         budget.releaseRetained(bufferBytes, scope);
         bufferBytes = nextBytes;
@@ -131,11 +139,16 @@ export function createSseBlockBuffer(
       }
     },
     next() {
+      if (!needsScan) {
+        scanOffset = Math.max(offset, buffer.length - 3);
+        return null;
+      }
       delimiterPattern.lastIndex = scanOffset;
       const match = delimiterPattern.exec(buffer);
       if (!match) {
         // A delimiter is at most four code units. Revisit only its possible split prefix.
         scanOffset = Math.max(offset, buffer.length - 3);
+        needsScan = false;
         return null;
       }
       const start = match.index;
@@ -153,17 +166,22 @@ export function createSseBlockBuffer(
         buffer = "";
         offset = 0;
         scanOffset = 0;
+        needsScan = false;
+        lastCodeUnit = Number.NaN;
       }
       return { block, delimiter };
     },
     tail: () => buffer.slice(offset),
     isEmpty: () => offset === buffer.length,
+    endsWithLineFeed: () => lastCodeUnit === 10,
     compact,
     clear() {
       budget.releaseRetained(bufferBytes, scope);
       buffer = "";
       offset = 0;
       scanOffset = 0;
+      needsScan = false;
+      lastCodeUnit = Number.NaN;
       bufferBytes = 0;
     },
   };
@@ -258,8 +276,10 @@ export function relaySseWithPayloadRewrite(
   body: ReadableStream<Uint8Array>,
   rewrite: SsePayloadRewrite,
   translatorBudget: TranslatorBudget,
+  frameHooks?: MessagesSseFrameHooks,
+  clientFilter?: MessagesSseErrorFilter,
 ): ReadableStream<Uint8Array> {
-  return relaySseWithBlockRewrite(body, payloadRewriteAsBlockRewrite(rewrite), translatorBudget);
+  return relaySseWithBlockRewrite(body, payloadRewriteAsBlockRewrite(rewrite), translatorBudget, frameHooks, clientFilter);
 }
 
 /**
@@ -272,6 +292,8 @@ export function relaySseWithBlockRewrite(
   body: ReadableStream<Uint8Array>,
   rewrite: SseBlockRewrite,
   translatorBudget: TranslatorBudget,
+  frameHooks?: MessagesSseFrameHooks,
+  clientFilter?: MessagesSseErrorFilter,
 ): ReadableStream<Uint8Array> {
   const reader = body.getReader();
   const decoder = new TextDecoder();
@@ -285,20 +307,27 @@ export function relaySseWithBlockRewrite(
   const disposeRewrite = (): void => {
     if (disposed) return;
     disposed = true;
+    frameHooks?.dispose();
+    clientFilter?.dispose();
     try { rewrite.dispose?.(); } catch { /* teardown must not throw */ }
   };
 
   const enqueueText = (
     controller: ReadableStreamDefaultController<Uint8Array>,
     text: string,
-  ): void => {
+    original?: string,
+  ): number => {
     const bytes = Buffer.byteLength(text, "utf8");
     const reservation = translatorBudget.reserveTransient(bytes, { kind: "live_transient" });
     try {
       const encoded = encoder.encode(text);
-      controller.enqueue(encoded);
+      if (original !== undefined) frameHooks?.output(original, encoded);
+      let emitted = 0;
+      if (clientFilter) clientFilter.push(encoded, value => { controller.enqueue(value); emitted++; });
+      else { controller.enqueue(encoded); emitted++; }
       reservation.commitRetained();
       translatorBudget.releaseRetained(bytes, { kind: "live_transient" });
+      return emitted;
     } catch (error) {
       reservation.release();
       throw error;
@@ -323,8 +352,7 @@ export function relaySseWithBlockRewrite(
         // Synthetic earlier blocks need a settled delimiter; only the final one can
         // inherit an upstream LF in a later chunk. Completing CR as CRLF is equivalent.
         const settled = index < outBlocks.length - 1 && delimiter.endsWith("\r") ? delimiter + "\n" : delimiter;
-        enqueueText(controller, outBlocks[index]! + settled);
-        emitted += 1;
+        emitted += enqueueText(controller, outBlocks[index]! + settled, block + delimiter);
       }
     }
     buffer.compact();
@@ -336,8 +364,7 @@ export function relaySseWithBlockRewrite(
       // blocks must still be framed as separate events (#893 review).
       const tailDelimiter = tail.includes("\r\n") ? "\r\n\r\n" : "\n\n";
       for (let i = 0; i < tailBlocks.length; i++) {
-        enqueueText(controller, tailBlocks[i]! + (i < tailBlocks.length - 1 ? tailDelimiter : ""));
-        emitted += 1;
+        emitted += enqueueText(controller, tailBlocks[i]! + (i < tailBlocks.length - 1 ? tailDelimiter : ""), tail);
       }
       buffer.clear();
     }
@@ -354,14 +381,11 @@ export function relaySseWithBlockRewrite(
     // Consume a late LF before scanning, so it cannot pair with a new LF to create
     // a phantom empty callback. Any following line ending stays in the input buffer.
     buffer.append(fragment);
-    if (continuation && pendingLineFeedVisible) {
-      enqueueText(controller, "\n");
-      return 1;
-    }
+    if (continuation && pendingLineFeedVisible) return enqueueText(controller, "\n");
     return 0;
   };
 
-  return new ReadableStream<Uint8Array>({
+  return carryPacedStream(body, new ReadableStream<Uint8Array>({
     async pull(controller) {
       try {
         // A network chunk is not an SSE-event boundary. Bun may not issue a
@@ -379,10 +403,12 @@ export function relaySseWithBlockRewrite(
             emitProcessedBlocks(controller, true);
             if (cancelled) return;
             buffer.clear();
+            clientFilter?.finish(value => controller.enqueue(value));
             disposeRewrite();
             controller.close();
             return;
           }
+          frameHooks?.input(value, buffer.isEmpty(), !buffer.isEmpty() && buffer.endsWithLineFeed(), pendingLineFeed);
           const continuation = appendFragment(controller, decoder.decode(value, { stream: true }));
           const emitted = continuation + emitProcessedBlocks(controller);
           if (cancelled || emitted > 0) return;
@@ -402,5 +428,5 @@ export function relaySseWithBlockRewrite(
       disposeRewrite();
       reader.cancel(reason).catch(() => {});
     },
-  });
+  }, pacedQueuingStrategy(body)));
 }

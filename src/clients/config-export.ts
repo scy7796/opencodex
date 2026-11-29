@@ -21,15 +21,18 @@
  */
 import { homedir } from "node:os";
 import { gentleShellPaths } from "./gentle-shell-path";
-import { absoluteClientPath, ClientPathError, piAgentDir } from "./client-path";
+import { absoluteClientPath, ClientPathError, isAbsoluteClientPath, piAgentDir } from "./client-path";
 export { ClientPathError, piAgentDir } from "./client-path";
 import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, resolve, win32 } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { shouldInjectApiAuthHeader, standaloneCodexRoutingTarget } from "../codex/inject";
 import { FORMAT_MEDIA_TYPE, serializeDocument, type ConfigFormat } from "../integrations/serialize";
 import { fileIO } from "../integrations/config-io";
 import { canonicalizeReasoningEfforts } from "../reasoning-effort";
+import { selectNestedSelectors } from "./config-export/nested-selectors";
+import { providerCodexAccountMode } from "../providers/registry";
 import { expandFastExportModels } from "./config-export/fast-models";
+import { namedExportContext } from "./config-export/alias-selectors";
 import { probeHostname } from "../server/proxy-liveness";
 import type { OcxConfig } from "../types";
 
@@ -59,10 +62,11 @@ export { buildRaycastClientConfig, summarizeRaycast, buildRaycastContribution } 
 export { droidHomeDir, droidConfigPath, buildDroidClientConfig, summarizeDroid, buildDroidContribution, droidReasoningModels, droidDefaultsFromOwnedRows, validateDroidReasoningDefaults } from "./config-export/droid";
 export type { DroidModelEntry, DroidGeneratedConfig } from "./config-export/droid";
 
-import type { OpencodeLaunchEnv, OpencodeCatalogModel, ExportContext, PiModelEntry, ManagedContribution, ManagedFragment, ExportClientId, ExportClientSpec } from "./config-export/contracts";
+import type { ExportModel, OpencodeLaunchEnv, OpencodeCatalogModel, ExportContext, PiModelEntry, ManagedContribution, ManagedFragment, ExportClientId, ExportClientSpec } from "./config-export/contracts";
 import { OPENCODE_API_KEY_ENV_REF, OPENCODE_PROVIDER_BLOCK_DEFAULT_CONFIG, OPENCODE_CONFIG_SCHEMA, OPENCODE_PROVIDER_ID, PI_API_DIALECT, LOOPBACK_API_KEY_PLACEHOLDER, HERMES_API_KEY_ENV_REF, OPENCLAW_API_KEY_ENV_REF, OPENCODE_API_KEY_ENV, HERMES_API_KEY_ENV, OPENCLAW_API_KEY_ENV, KILO_API_KEY_ENV } from "./config-export/constants";
 import { exportModelLabel, authoritativeContextWindow, outputBudgetFor, inputBudgetFor, normalizeExportModels, inputModalitiesForClient, opencodeModelCapabilities, proxyAdmissionHeaders, singleFragment } from "./config-export/model-metadata";
 import { exportReasoningEfforts, exportDefaultReasoningEffort, legacyReasoningMetadata, type LegacyEffortVariant } from "./config-export/reasoning-metadata";
+import { opencodeModelUsesChat } from "./config-export/opencode-wire";
 import { buildOmpClientConfig, summarizeOmp, buildOmpContribution } from "./config-export/omp";
 import { buildDshClientConfig, summarizeDsh, buildDshContribution, DSH_DESKTOP_PROFILE } from "./config-export/dsh";
 import { buildMcodeClientConfig, summarizeMcode, buildMcodeContribution } from "./config-export/mcode";
@@ -85,13 +89,17 @@ import {
 
 export type { CommandCodeGeneratedConfig, CommandCodeModelEntry, CommandCodeProviderBlock };
 export { buildCommandCodeClientConfig, summarizeCommandCode, buildCommandCodeContribution, commandCodeProviderRoot };
+import { agentConfigPath, buildQoderCnClientConfig, buildQoderCnContribution, buildWorkbuddyClientConfig, buildWorkbuddyContribution, summarizeWorkbuddy, workbuddyApplyRefusal } from "./config-export/agent-clients";
 import { buildQoderClientConfig, summarizeQoder, buildQoderContribution, qoderConfigPath } from "./config-export/qoder";
 export { buildQoderClientConfig, qoderConfigPath, qoderHomeDir, type QoderGeneratedConfig } from "./config-export/qoder";
+import { buildT3CodeClientConfig, summarizeT3Code, buildT3CodeContribution, t3codeApplyRefusal, t3codeConfigPath } from "./config-export/t3code";
+export { buildT3CodeClientConfig, t3codeConfigPath, t3codeHomeDir, type T3CodeGeneratedConfig } from "./config-export/t3code";
 
 
 
 export interface OpencodeModelEntry {
   name: string;
+  provider?: { npm: typeof OPENCODE_CHAT_NPM };
   limit?: { context: number; input?: number; output: number };
   /**
    * opencode's own capability fields, derived from the catalog row's declared input
@@ -120,6 +128,7 @@ export interface OpencodeModelVariant {
 
 export interface OpencodeV2ModelEntry {
   name: string;
+  package?: typeof OPENCODE_CHAT_PACKAGE;
   limit?: { context: number; input?: number; output: number };
   capabilities?: { tools: boolean; input?: string[]; output?: string[] };
   compatibility?: { reasoningField: "reasoning_content" };
@@ -132,6 +141,18 @@ export interface OpencodeProviderConnection {
   baseURL: string;
   apiKey?: string;
   headers?: Record<string, string>;
+  /**
+   * opencode's own client-side wait for the proxy's first response header, in ms, or `false`
+   * to disable it. Emitted only when `opencodeClientExport.headerTimeoutMs` is set. opencode's
+   * default is 300000 (5 min); a slow local model's prompt prefill behind a non-streaming turn
+   * can exceed it, so the proxy sends no bytes and opencode's header wait fires ("Timed out
+   * waiting for response headers").
+   */
+  headerTimeout?: number | false;
+  /** opencode's wait between streamed response chunks (ms) or `false`; emitted from `chunkTimeoutMs`. */
+  chunkTimeout?: number | false;
+  /** opencode's whole-request bound (ms) or `false`; emitted from `timeoutMs`. opencode has no default. */
+  timeout?: number | false;
 }
 
 /** opencode V1 provider block: `npm` + `options`. */
@@ -146,7 +167,8 @@ export interface OpencodeProviderBlock {
 export interface OpencodeV2ProviderBlock {
   package: string;
   name: string;
-  settings: OpencodeProviderConnection;
+  settings: Omit<OpencodeProviderConnection, "headers">;
+  headers?: Record<string, string>;
   models: Record<string, OpencodeV2ModelEntry>;
 }
 
@@ -168,17 +190,10 @@ export interface OpencodeGeneratedConfig {
   providers: Record<string, OpencodeV2ProviderBlock>;
 }
 
-/**
- * The proxy speaks the OpenAI-compatible shape at /v1, which opencode reaches through
- * the AI SDK's openai-compatible package (the same wiring users hand-write today).
- */
-const OPENCODE_PROVIDER_NPM = "@ai-sdk/openai-compatible";
-
-/**
- * Canonical V2 runtime spelling. Current clients alias the old @opencode-ai scope,
- * but exported documents use the documented package rather than depending on that alias.
- */
-const OPENCODE_V2_PROVIDER_PACKAGE = "@opencode/ai/providers/openai-compatible";
+const OPENCODE_CHAT_NPM = "@ai-sdk/openai-compatible";
+const OPENCODE_CHAT_PACKAGE = "@opencode/ai/providers/openai-compatible";
+const OPENCODE_RESPONSES_NPM = "@ai-sdk/openai";
+const OPENCODE_RESPONSES_PACKAGE = "@opencode/ai/providers/openai-compatible-responses";
 
 /** Display name for the provider block, identical in both generations. */
 const OPENCODE_PROVIDER_NAME = "OpenCodex";
@@ -394,10 +409,10 @@ export function dshHomeDir(env: OpencodeLaunchEnv = process.env, home: string = 
   if (raw === undefined || raw.trim().length === 0) return join(home, ".dsh");
   if (raw === "~") return home;
   if (raw.startsWith("~/") || raw.startsWith("~\\")) return join(home, raw.slice(2));
-  if (!isAbsolute(raw)) {
+  if (!isAbsoluteClientPath(raw)) {
     throw new ClientPathError(
       `DSH_HOME must be an absolute path or start with ~; "${raw}" depends on the working directory, `
-      + "so opencodex and DSH would disagree about which settings file it names.",
+      + "so opencodex and DSH would disagree about which settings file it names. Use a drive letter or UNC share on Windows.",
     );
   }
   // DSH calls node:path.resolve after tilde expansion. Preserve the raw value
@@ -469,7 +484,7 @@ export function zcodeHomeDir(env: OpencodeLaunchEnv = process.env, home: string 
   if (base === undefined) return join(home, ".zcode");
   // Match the native path's value, without cwd or tilde expansion. The native
   // ZCODE_DATA_BASE_DIR selector is not an alias for our ZCODE_DATA_DIR.
-  if (typeof base !== "string" || !isAbsolute(base) || base.includes("\0")) throw unknown();
+  if (typeof base !== "string" || !isAbsoluteClientPath(base) || base.includes("\0")) throw unknown();
   return join(base, ".zcode");
 }
 
@@ -491,7 +506,7 @@ export function zcodeConfigPath(env: OpencodeLaunchEnv = process.env, home: stri
 export function commandCodeUserHome(env: OpencodeLaunchEnv = process.env, home: string = homedir(), platform: NodeJS.Platform = process.platform): string {
   if (platform !== "win32" || home !== homedir()) return home;
   const value = env.HOME ?? env.USERPROFILE;
-  return typeof value === "string" && value.trim() && win32.isAbsolute(value) ? value : home;
+  return typeof value === "string" && value.trim() && isAbsoluteClientPath(value, platform) ? value : home;
 }
 
 /**
@@ -512,6 +527,19 @@ export function commandCodeHomeDir(env: OpencodeLaunchEnv = process.env, home: s
 
 export function commandCodeConfigPath(env: OpencodeLaunchEnv = process.env, home: string = homedir(), platform: NodeJS.Platform = process.platform): string {
   return join(commandCodeHomeDir(env, home, platform), "providers.json");
+}
+
+/**
+ * Command Code's credential store, next to the provider file.
+ *
+ * Only the DESKTOP app reads this before it will show a workspace; the published
+ * CLI is content with `apiKey: false` in `providers.json`. It is the vendor's file,
+ * shared with real logins and other providers' tokens, so this integration NEVER
+ * writes it: the desktop user signs in themselves. Exported so callers and tests
+ * can name the path they must leave alone.
+ */
+export function commandCodeAuthPath(env: OpencodeLaunchEnv = process.env, home: string = homedir(), platform: NodeJS.Platform = process.platform): string {
+  return join(commandCodeHomeDir(env, home, platform), "auth.json");
 }
 
 /**
@@ -706,16 +734,36 @@ export function raycastConfigPath(env: OpencodeLaunchEnv = process.env, home: st
   return join(raycastAiDir(env, home), "providers.yaml");
 }
 
-/** Endpoint plus admission, identical for the V1 `options` and V2 `settings` field. */
-function opencodeProviderConnection(baseURL: string, config: OcxConfig): OpencodeProviderConnection {
+/** Same endpoint and credentials, with the admission header serialized by generation. */
+function opencodeProviderConnection(
+  baseURL: string,
+  config: OcxConfig,
+  keylessInference: boolean,
+): OpencodeProviderConnection {
   const options: OpencodeProviderConnection = { baseURL };
+  // Opt-in opencode-side timeout overrides. Omitted by default so opencode keeps its native
+  // header/chunk waits for every upstream routed through the proxy (current V2 defaults the
+  // header wait to 5 min and the longer chunk wait to 15 min, but this repo pins no opencode
+  // release); a user fronting a slow local model sets these to extend or disable the wait that
+  // otherwise cuts a long prefill.
+  const timeouts = config.opencodeClientExport;
+  if (timeouts) {
+    if (timeouts.headerTimeoutMs !== undefined) options.headerTimeout = timeouts.headerTimeoutMs;
+    if (timeouts.chunkTimeoutMs !== undefined) options.chunkTimeout = timeouts.chunkTimeoutMs;
+    if (timeouts.timeoutMs !== undefined) options.timeout = timeouts.timeoutMs;
+  }
   // Non-loopback binds accept proxy admission only via x-opencodex-api-key so Authorization
   // stays free for Codex Direct upstream credentials when applicable.
   if (shouldInjectApiAuthHeader(config)) {
     options.headers = { "x-opencodex-api-key": OPENCODE_API_KEY_ENV_REF };
+    // The OpenAI SDK requires a key even when the proxy's admission uses its own header.
+    options.apiKey = LOOPBACK_API_KEY_PLACEHOLDER;
     return options;
   }
-  options.apiKey = OPENCODE_API_KEY_ENV_REF;
+  // OpenCode refuses an empty key before it sends anything, so an unset reference fails even
+  // against a listener that never reads one (#9069). Only a caller that selected the keyless
+  // listener may say so; everything else keeps the reference.
+  options.apiKey = keylessInference ? LOOPBACK_API_KEY_PLACEHOLDER : OPENCODE_API_KEY_ENV_REF;
   return options;
 }
 
@@ -744,12 +792,19 @@ export function opencodeProviderBlocks(
   baseURL: string,
   catalogModels: readonly OpencodeCatalogModel[],
   config: OcxConfig,
+  { keylessInference = false }: { keylessInference?: boolean } = {},
 ): OpencodeProviderBlocks {
   const v1Models: Record<string, OpencodeModelEntry> = {};
   const v2Models: Record<string, OpencodeV2ModelEntry> = {};
   for (const model of expandFastExportModels(catalogModels)) {
     const key = model.namespaced;
-    const entry: OpencodeModelEntry = { name: exportModelLabel(model), ...legacyReasoningMetadata(model) };
+    const usesChat = opencodeModelUsesChat(model, config);
+    const { interleaved, ...reasoning } = legacyReasoningMetadata(model);
+    const entry: OpencodeModelEntry = {
+      name: exportModelLabel(model),
+      ...reasoning,
+      ...(usesChat ? { provider: { npm: OPENCODE_CHAT_NPM }, ...(interleaved ? { interleaved } : {}) } : {}),
+    };
     const context = authoritativeContextWindow(model.contextWindow);
     if (context !== undefined) {
       entry.limit = { context, output: outputBudgetFor(context, model) };
@@ -777,22 +832,26 @@ export function opencodeProviderBlocks(
       name: entry.name,
       ...(entry.limit ? { limit: { ...entry.limit } } : {}),
       ...(v2Capabilities ? { capabilities: v2Capabilities } : {}),
-      ...(entry.interleaved ? { compatibility: { reasoningField: "reasoning_content" } } : {}),
+      ...(usesChat ? { package: OPENCODE_CHAT_PACKAGE } : {}),
+      ...(usesChat && interleaved ? { compatibility: { reasoningField: interleaved.field } } : {}),
       ...(defaultEffort !== undefined ? { settings: { reasoningEffort: defaultEffort } } : {}),
       variants: opencodeEffortVariants(model),
     };
   }
+  const connection = opencodeProviderConnection(baseURL, config, keylessInference);
+  const { headers, ...settings } = connection;
   return {
     v1: {
-      npm: OPENCODE_PROVIDER_NPM,
+      npm: OPENCODE_RESPONSES_NPM,
       name: OPENCODE_PROVIDER_NAME,
-      options: opencodeProviderConnection(baseURL, config),
+      options: connection,
       models: v1Models,
     },
     v2: {
-      package: OPENCODE_V2_PROVIDER_PACKAGE,
+      package: OPENCODE_RESPONSES_PACKAGE,
       name: OPENCODE_PROVIDER_NAME,
-      settings: opencodeProviderConnection(baseURL, config),
+      settings,
+      ...(headers ? { headers } : {}),
       models: v2Models,
     },
   };
@@ -838,10 +897,28 @@ export function buildOpencodeProviderBlockFromCatalog(
  * opencode's decision, not a consequence of where we write it. Both blocks are generated in
  * one pass so they cannot disagree about the model set, the names, or the connection.
  */
+export { filterDirectModeBareNative, isBareNativeRow } from "./config-export/contracts";
+import { filterDirectModeBareNative, isBareNativeRow } from "./config-export/contracts";
+
 function buildOpencodeClientConfig(ctx: ExportContext): OpencodeGeneratedConfig {
-  const models = normalizeExportModels(ctx.models);
   const config = ctx.config ?? OPENCODE_PROVIDER_BLOCK_DEFAULT_CONFIG;
-  const blocks = opencodeProviderBlocks(ctx.baseUrl, models, config);
+  // Codex Direct forwards each caller's own bearer, while opencode sends the proxy's
+  // admission key, so a *bare* native row could only ever answer 401. Pi, DSH and the
+  // CLI's `ocx export` already drop those rows in that mode; the managed integration is
+  // the same client surface and has to agree, or a managed apply would list models that
+  // fail when selected. `ctx.config` is undefined for a caller that has no live config,
+  // and Direct cannot be claimed without one.
+  //
+  // Account-qualified rows (`<namespace>/<gpt-*>`), which also carry `native: true`, are
+  // deliberately kept: `routeModelInternal` assigns `codexAccountMode: "pool"` with the
+  // namespace's fixed account. Non-main namespaces always resolve to that exact stored pool
+  // account regardless of any caller bearer; the `__main__` namespace resolves to the stored
+  // `main-pool` credential for proxy-key / loopback clients (no caller-owned Codex JWT), while
+  // callers carrying their own Codex JWT preserve their existing caller-owned `main` context
+  // (`src/codex/auth-context.ts`). In both cases these rows remain servable in Direct mode.
+  const models = normalizeExportModels(ctx.models).filter(model =>
+    !(isBareNativeRow(model, config) && providerCodexAccountMode("openai", config.providers?.openai) === "direct"));
+  const blocks = opencodeProviderBlocks(ctx.baseUrl, models, config, { keylessInference: ctx.keylessInference === true });
   return {
     $schema: OPENCODE_CONFIG_SCHEMA,
     provider: { [OPENCODE_PROVIDER_ID]: blocks.v1 },
@@ -870,6 +947,18 @@ export interface PiProviderCompat {
 interface PiExportOptions {
   sendSessionAffinityHeaders?: boolean;
   /**
+   * Drop bare native OpenAI `gpt-*` rows when the serving proxy runs Codex Direct
+   * (`codexAccountMode: direct`). Defaults to `true` because every client built by
+   * `buildPiClientConfig` (Pi, Prime, Aside, omo, Gentle Shell) sends the loopback placeholder
+   * key rather than a caller-owned OpenAI bearer, so a bare native row would answer 401.
+   */
+  omitNativeInCodexDirect?: boolean;
+  /**
+   * Use the raw nested upstream selector the serving proxy proved for a row (#8172). A row
+   * without that proof keeps its canonical key.
+   */
+  rawNestedModelIds?: boolean;
+  /**
    * Tell Pi to send its system prompt as `system` rather than `developer` (#5664).
    *
    * Pi sends `developer` for reasoning models by default. On `/v1/chat/completions` the proxy
@@ -879,6 +968,8 @@ interface PiExportOptions {
    * states it rather than leaving each user to hand-edit a block the next export rewrites.
    */
   foldDeveloperRole?: boolean;
+  /** Provider dialect; omitted writes `PI_API_DIALECT`. */
+  api?: "openai-completions" | "openai-responses";
 }
 
 export interface PiGeneratedConfig {
@@ -945,13 +1036,36 @@ export interface KimiProviderBlock {
  * authoritative context window is omitted from the document entirely rather
  * than guessed at. Catalog image input becomes `image_in`; other capabilities
  * are not inferred from routed model names.
+ * A declared effort ladder becomes `support_efforts` (limited to Kimi Code's
+ * documented levels) plus the `thinking` capability, and a declared default in
+ * that ladder becomes `default_effort` (#8095).
  */
 export interface KimiModelBlock {
   provider: string;
   model: string;
   max_context_size: number;
   display_name?: string;
-  capabilities?: ["image_in"];
+  capabilities?: Array<"thinking" | "image_in">;
+  support_efforts?: KimiEffort[];
+  default_effort?: KimiEffort;
+}
+
+/** Kimi Code's thinking efforts, in its documented order; anything else fails its config validation. */
+const KIMI_EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max"] as const;
+type KimiEffort = typeof KIMI_EFFORT_ORDER[number];
+
+function kimiEfforts(model: ExportModel): { support_efforts?: KimiEffort[]; default_effort?: KimiEffort } {
+  // An explicit "no reasoning" declaration outranks any ladder that reached the exporter.
+  if (model.supportsReasoning === false || model.supportsReasoningEffort === false) return {};
+  const offered = new Set((model.reasoningEfforts ?? [])
+    .filter((effort): effort is string => typeof effort === "string")
+    .map(effort => effort.trim().toLowerCase()));
+  const support = KIMI_EFFORT_ORDER.filter(effort => offered.has(effort));
+  if (support.length === 0) return {};
+  const declared = typeof model.defaultReasoningEffort === "string"
+    ? model.defaultReasoningEffort.trim().toLowerCase() : undefined;
+  const fallback = support.find(effort => effort === declared);
+  return { support_efforts: support, ...(fallback ? { default_effort: fallback } : {}) };
 }
 
 export interface KimiGeneratedConfig {
@@ -1015,7 +1129,11 @@ export interface GajaeGeneratedConfig {
  */
 function buildPiClientConfig(ctx: ExportContext, options: PiExportOptions = {}): PiGeneratedConfig {
   const models: PiModelEntry[] = [];
-  for (const model of normalizeExportModels(ctx.models)) {
+  const roster = options.rawNestedModelIds ? selectNestedSelectors(ctx.models) : ctx.models;
+  const omitBareNative = options.omitNativeInCodexDirect !== false
+    && providerCodexAccountMode("openai", ctx.config?.providers?.openai) === "direct";
+  for (const model of normalizeExportModels(roster)) {
+    if (omitBareNative && isBareNativeRow(model, ctx.config)) continue;
     // Text is the one modality every routed model supports; anything richer must come
     // from the catalog rather than an assumption — and must still be inside the enum
     // Pi accepts, because one rejected value empties the whole config.
@@ -1058,7 +1176,7 @@ function buildPiClientConfig(ctx: ExportContext, options: PiExportOptions = {}):
     providers: {
       [OPENCODE_PROVIDER_ID]: {
         baseUrl: ctx.baseUrl,
-        api: PI_API_DIALECT,
+        api: options.api ?? PI_API_DIALECT,
         apiKey: LOOPBACK_API_KEY_PLACEHOLDER,
         ...(Object.keys(compat).length > 0 ? { compat } : {}),
         models,
@@ -1073,6 +1191,13 @@ function buildPiClientConfig(ctx: ExportContext, options: PiExportOptions = {}):
  * its models.json `compat` block (docs/models.md, docs/custom-provider.md).
  */
 const PI_EXPORT_OPTIONS: PiExportOptions = { sendSessionAffinityHeaders: true, foldDeveloperRole: true };
+const PI_NATIVE_SELECTOR_OPTIONS: PiExportOptions = { ...PI_EXPORT_OPTIONS, rawNestedModelIds: true, omitNativeInCodexDirect: true };
+/**
+ * Prime and Aside run the Pi runtime and read the same models.json, so they need Pi's developer-role
+ * statement (#8864): without it they send their system prompt as `developer`, which DashScope and
+ * Moonshot reject with a 400. Session affinity stays Pi's alone (eb8cc9ab73).
+ */
+const PI_DEVELOPER_ROLE_OPTIONS: PiExportOptions = { foldDeveloperRole: true };
 
 /** Do not let provider-controlled catalog text become an environment lookup. */
 function containsEnvInterpolation(value: string): boolean {
@@ -1147,12 +1272,18 @@ function buildKimiClientConfig(ctx: ExportContext): KimiGeneratedConfig {
     // so a model without an authoritative window is left out rather than
     // shipped with a number we invented.
     if (context === undefined) continue;
+    const efforts = kimiEfforts(model);
+    const capabilities: Array<"thinking" | "image_in"> = [
+      ...(efforts.support_efforts ? ["thinking" as const] : []),
+      ...(model.inputModalities?.includes("image") ? ["image_in" as const] : []),
+    ];
     models[kimiModelAlias(model.namespaced)] = {
       provider: OPENCODE_PROVIDER_ID,
       model: model.namespaced,
       max_context_size: context,
       ...(model.displayName ? { display_name: model.displayName } : {}),
-      ...(model.inputModalities?.includes("image") ? { capabilities: ["image_in"] as ["image_in"] } : {}),
+      ...(capabilities.length > 0 ? { capabilities } : {}),
+      ...efforts,
     };
   }
   return {
@@ -1169,7 +1300,7 @@ function buildKimiClientConfig(ctx: ExportContext): KimiGeneratedConfig {
 
 function buildGajaeClientConfig(ctx: ExportContext): GajaeGeneratedConfig {
   const models: GajaeModelEntry[] = [];
-  for (const model of normalizeExportModels(ctx.models)) {
+  for (const model of normalizeExportModels(filterDirectModeBareNative(ctx.models, ctx.config))) {
     // Gajae's enum is text|image and it rejects the whole file over one bad
     // value, naming the offending index in the error.
     const input = inputModalitiesForClient("gajae", model.inputModalities);
@@ -1274,7 +1405,7 @@ function buildOpencodeContribution(ctx: ExportContext): ManagedContribution {
 }
 
 function buildPiContribution(ctx: ExportContext): ManagedContribution {
-  const doc = buildPiClientConfig(ctx, PI_EXPORT_OPTIONS);
+  const doc = buildPiClientConfig(ctx, PI_NATIVE_SELECTOR_OPTIONS);
   return singleFragment("pi", ["providers", OPENCODE_PROVIDER_ID], doc.providers[OPENCODE_PROVIDER_ID]);
 }
 
@@ -1323,7 +1454,7 @@ function buildGajaeContribution(ctx: ExportContext): ManagedContribution {
  * code is stamping the right client id on the ownership record.
  */
 function buildPrimeContribution(ctx: ExportContext): ManagedContribution {
-  const doc = buildPiClientConfig(ctx);
+  const doc = buildPiClientConfig(ctx, PI_DEVELOPER_ROLE_OPTIONS);
   return singleFragment("prime", ["providers", OPENCODE_PROVIDER_ID], doc.providers[OPENCODE_PROVIDER_ID]);
 }
 
@@ -1346,7 +1477,7 @@ function buildPrimeContribution(ctx: ExportContext): ManagedContribution {
  * the fragment this client recorded and not one another client wrote.
  */
 function buildAsideContribution(ctx: ExportContext): ManagedContribution {
-  const doc = buildPiClientConfig(ctx);
+  const doc = buildPiClientConfig(ctx, PI_DEVELOPER_ROLE_OPTIONS);
   return singleFragment("aside", ["providers", OPENCODE_PROVIDER_ID], doc.providers[OPENCODE_PROVIDER_ID]);
 }
 
@@ -1359,15 +1490,23 @@ function buildAsideContribution(ctx: ExportContext): ManagedContribution {
  * `thinkingLevelMap` levels. Evidence:
  * `devlog/_fin/260912_omo_client_integration/001_omo_contract.md`.
  *
- * The flag is passed HERE as well as in the spec's `build`, which is the one
- * thing Prime and Aside do not do. They pass the default on both paths, so they
- * are consistent; passing it on only one would make `ocx export --client omo`
+ * The flag is passed HERE as well as in the spec's `build`, the same rule Prime
+ * and Aside follow with their own options; passing it on only one would make `ocx export --client omo`
  * emit a `compat` block while enable and refresh wrote a file without it, and
  * the two would drift apart at the first refresh.
+ *
+ * The same rule covers the opt-in `omoClientExport.api` dialect (#7431): both paths read it from
+ * the live config, so a refresh keeps the Responses dialect instead of reverting it to Chat.
  */
 function buildOmoContribution(ctx: ExportContext): ManagedContribution {
-  const doc = buildPiClientConfig(ctx, PI_EXPORT_OPTIONS);
+  const doc = buildPiClientConfig(ctx, omoExportOptions(ctx));
   return singleFragment("omo", ["providers", OPENCODE_PROVIDER_ID], doc.providers[OPENCODE_PROVIDER_ID]);
+}
+
+function omoExportOptions(ctx: ExportContext): PiExportOptions {
+  return ctx.config?.omoClientExport?.api === "openai-responses"
+    ? { ...PI_EXPORT_OPTIONS, api: "openai-responses" }
+    : PI_EXPORT_OPTIONS;
 }
 
 /** Cline's shared SDK store; command-local --config must be mirrored by the env override. */
@@ -1401,6 +1540,17 @@ export const EXPORT_CLIENTS: Record<ExportClientId, ExportClientSpec> = {
     buildContribution: buildQoderContribution,
     loopbackOnly: true,
   },
+  "qoder-cn": {
+    id: "qoder-cn", filename: "qoder-cn-settings.json", destination: env => agentConfigPath("qoder-cn", env),
+    apiKeyEnv: "", exportHint: "Qoder CN uses a non-secret loopback placeholder.", format: "json",
+    build: buildQoderCnClientConfig, summarize: summarizeQoder, buildContribution: buildQoderCnContribution, loopbackOnly: true,
+  },
+  ...Object.fromEntries((["workbuddy", "workbuddy-ai"] as const).map(id => [id, {
+    id, filename: `${id}-models.json`, destination: (env: NodeJS.ProcessEnv) => agentConfigPath(id, env),
+    apiKeyEnv: "", exportHint: "WorkBuddy uses a non-secret loopback placeholder.", format: "json" as const,
+    build: buildWorkbuddyClientConfig, summarize: summarizeWorkbuddy, validateApply: workbuddyApplyRefusal,
+    buildContribution: (ctx: ExportContext) => buildWorkbuddyContribution(id, ctx), loopbackOnly: true,
+  }])) as Record<"workbuddy" | "workbuddy-ai", ExportClientSpec>,
   opencode: {
     id: "opencode",
     filename: "opencode.json",
@@ -1420,7 +1570,7 @@ export const EXPORT_CLIENTS: Record<ExportClientId, ExportClientSpec> = {
     destination: env => piConfigPath(env),
     apiKeyEnv: "",
     exportHint: "Pi reads a non-secret placeholder from models.json; loopback needs no key.",
-    build: ctx => buildPiClientConfig(ctx, PI_EXPORT_OPTIONS),
+    build: ctx => buildPiClientConfig(ctx, PI_NATIVE_SELECTOR_OPTIONS),
     format: "json",
     summarize: summarizePi,
     buildContribution: buildPiContribution,
@@ -1545,7 +1695,7 @@ export const EXPORT_CLIENTS: Record<ExportClientId, ExportClientSpec> = {
     // No env var exists behind this integration: buildCommandCodeClientConfig
     // writes `apiKey: false`, the documented keyless form for a loopback endpoint.
     apiKeyEnv: "",
-    exportHint: "The provider is written with `apiKey: false` — Command Code treats a keyless loopback endpoint as already authenticated. No key is stored or referenced.",
+    exportHint: "The provider is written with `apiKey: false`, the keyless form the CLI accepts. The desktop app needs its own Command Code sign-in; opencodex never writes `~/.commandcode/auth.json`.",
     build: buildCommandCodeClientConfig,
     format: "json",
     summarize: summarizeCommandCode,
@@ -1558,7 +1708,7 @@ export const EXPORT_CLIENTS: Record<ExportClientId, ExportClientSpec> = {
     destination: env => primeConfigPath(env),
     apiKeyEnv: "",
     exportHint: "Prime Agent reads a non-secret placeholder from models.json; loopback needs no key.",
-    build: buildPiClientConfig,
+    build: ctx => buildPiClientConfig(ctx, PI_DEVELOPER_ROLE_OPTIONS),
     format: "json",
     summarize: summarizePi,
     buildContribution: buildPrimeContribution,
@@ -1576,7 +1726,7 @@ export const EXPORT_CLIENTS: Record<ExportClientId, ExportClientSpec> = {
     destination: env => asideConfigPath(env),
     apiKeyEnv: "",
     exportHint: "Aside reads a non-secret placeholder from models.json; loopback needs no key.",
-    build: buildPiClientConfig,
+    build: ctx => buildPiClientConfig(ctx, PI_DEVELOPER_ROLE_OPTIONS),
     format: "json",
     summarize: summarizePi,
     buildContribution: buildAsideContribution,
@@ -1603,11 +1753,8 @@ export const EXPORT_CLIENTS: Record<ExportClientId, ExportClientSpec> = {
     loopbackOnly: true,
   },
   /*
-   * Appended rather than filed beside the other Pi-family clients on purpose.
-   * `EXPORT_CLIENT_IDS` is `Object.keys(EXPORT_CLIENTS)`, so this object's
-   * insertion order IS the public order, and three tests assert it exactly. The
-   * existing sequence is landing order — `pi` second, `prime` eleventh — not a
-   * grouping, so appending is the edit that leaves the other thirteen alone.
+   * The shared client roster preserves public landing order, not family grouping.
+   * Keep this registry in the same order so its iteration agrees with the roster.
    */
   omo: {
     id: "omo",
@@ -1617,7 +1764,7 @@ export const EXPORT_CLIENTS: Record<ExportClientId, ExportClientSpec> = {
     destination: env => omoConfigPath(env),
     apiKeyEnv: "",
     exportHint: "omo reads a non-secret placeholder from models.json; loopback needs no key.",
-    build: ctx => buildPiClientConfig(ctx, PI_EXPORT_OPTIONS),
+    build: ctx => buildPiClientConfig(ctx, omoExportOptions(ctx)),
     format: "json",
     summarize: summarizePi,
     buildContribution: buildOmoContribution,
@@ -1685,9 +1832,22 @@ export const EXPORT_CLIENTS: Record<ExportClientId, ExportClientSpec> = {
     },
     loopbackOnly: true,
   },
+  t3code: {
+    id: "t3code",
+    filename: "t3code-settings.json",
+    destination: env => t3codeConfigPath(env),
+    apiKeyEnv: "",
+    exportHint: "Merge providerInstances.opencodex into T3 Code's settings.json; it reloads the file. Loopback needs no key.",
+    build: buildT3CodeClientConfig,
+    format: "json",
+    summarize: summarizeT3Code,
+    validateApply: t3codeApplyRefusal,
+    buildContribution: buildT3CodeContribution,
+    loopbackOnly: true,
+  },
 };
 
-export const EXPORT_CLIENT_IDS: readonly ExportClientId[] = Object.keys(EXPORT_CLIENTS) as ExportClientId[];
+export { EXPORT_CLIENT_IDS } from "./client-ids";
 
 export function isExportClientId(value: string): value is ExportClientId {
   return Object.prototype.hasOwnProperty.call(EXPORT_CLIENTS, value);
@@ -1695,7 +1855,7 @@ export function isExportClientId(value: string): value is ExportClientId {
 
 /** Single entry point every export surface calls. */
 export function buildClientConfig(client: ExportClientId, ctx: ExportContext): unknown {
-  return EXPORT_CLIENTS[client].build(ctx);
+  return EXPORT_CLIENTS[client].build(namedExportContext(client, ctx));
 }
 
 /**
@@ -1709,7 +1869,7 @@ export function buildClientConfigText(
   ctx: ExportContext,
 ): { document: unknown; text: string; format: ConfigFormat; mediaType: string } {
   const spec = EXPORT_CLIENTS[client];
-  const document = spec.build(ctx);
+  const document = spec.build(namedExportContext(client, ctx));
   return {
     document,
     text: serializeDocument(document, spec.format),
@@ -1720,5 +1880,5 @@ export function buildClientConfigText(
 
 /** The fragments opencodex owns in a client's config (writer-side). */
 export function buildClientContribution(client: ExportClientId, ctx: ExportContext): ManagedContribution {
-  return EXPORT_CLIENTS[client].buildContribution(ctx);
+  return EXPORT_CLIENTS[client].buildContribution(namedExportContext(client, ctx));
 }

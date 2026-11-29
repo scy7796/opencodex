@@ -18,12 +18,18 @@ import { handleResponses, handleResponsesCompact } from "../../src/server/respon
 import { handleClaudeMessages } from "../../src/server/claude-messages";
 import { clearComboTargetCooldowns } from "../../src/combos/failover";
 import { clearComboSelectionState } from "../../src/combos/resolve";
-import type { RequestLogContext } from "../../src/server/request-log";
+import { addFinalRequestLog, type RequestLogContext, type RequestLogEntry } from "../../src/server/request-log";
 import type { OcxConfig } from "../../src/types";
 import { captureCallerDirectAuth } from "../../src/providers/caller-authorization";
+import * as requestPacing from "../../src/providers/request-pacing";
 import { fakeChatGptJwt } from "../helpers/agent-task-recovery";
+import { setNativeMainRefreshResolutionForTests } from "../../src/codex/native-main-refresh-mode";
+import { clearAccountQuota, getAccountQuota, getMainPolicyQuota } from "../../src/codex/quota";
+import { resetMainCodexAccountIdentityTrackingForTests } from "../../src/codex/account-lifecycle";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { setAsyncIcaclsRunnerForTests, setIcaclsRunnerForTests } from "../../src/lib/windows-secret-acl";
+import { setSyntheticWindowsPrincipalForTests } from "../../src/lib/windows-user-principal";
 
 /** Smallest complete Anthropic stream: the combo's second target has to actually answer. */
 const ANTHROPIC_SSE = [
@@ -41,6 +47,7 @@ let previousOcxHome: string | undefined;
 let previousCodexHome: string | undefined;
 let releaseSpendHome: (() => void) | undefined;
 const OTHER_ACCOUNT_ID = "other";
+const aclSuccess = () => ({ success: true, exitCode: 0, timedOut: false, stdout: "" });
 
 function config(options: { secondAccount?: boolean } = {}): OcxConfig {
   return {
@@ -72,6 +79,12 @@ function request(path: "/v1/responses" | "/v1/responses/compact", signal?: Abort
 }
 
 beforeEach(() => {
+  // Every case starts a fresh home, so on Windows each one hardened a new spend journal and a
+  // rewritten auth.json through a PowerShell SID lookup and real icacls. That is ACL cost, not
+  // refresh/replay behavior, and it pushed these cases past their budget on cold runners.
+  setSyntheticWindowsPrincipalForTests("*S-1-5-21-1-2-3-1001");
+  setIcaclsRunnerForTests(aclSuccess);
+  setAsyncIcaclsRunnerForTests(async () => aclSuccess());
   home = mkdtempSync(join(tmpdir(), "ocx-responses-main-refresh-"));
   previousOcxHome = process.env.OPENCODEX_HOME;
   previousCodexHome = process.env.CODEX_HOME;
@@ -96,6 +109,9 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  setNativeMainRefreshResolutionForTests(null);
+  clearAccountQuota(MAIN_CODEX_ACCOUNT_ID);
+  resetMainCodexAccountIdentityTrackingForTests();
   // Release before restoring or removing the home to prevent Windows removal failures and POSIX unlinked databases.
   releaseSpendHome?.();
   releaseSpendHome = undefined;
@@ -112,6 +128,9 @@ afterEach(() => {
   if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
   else process.env.CODEX_HOME = previousCodexHome;
   removeTreeWithRetry(home);
+  setIcaclsRunnerForTests(null);
+  setAsyncIcaclsRunnerForTests(null);
+  setSyntheticWindowsPrincipalForTests(null);
 });
 
 function install401ThenRefreshHarness(): { sends: string[]; refreshes: string[] } {
@@ -120,7 +139,7 @@ function install401ThenRefreshHarness(): { sends: string[]; refreshes: string[] 
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(input instanceof Request ? input.url : String(input));
     if (url.hostname === "auth.openai.com") {
-      const refresh = new URLSearchParams(String(init?.body)).get("refresh_token") ?? "";
+      const refresh = (JSON.parse(String(init?.body)) as { refresh_token?: string }).refresh_token ?? "";
       refreshes.push(refresh);
       return Response.json({
         access_token: "refreshed-access",
@@ -141,7 +160,93 @@ function install401ThenRefreshHarness(): { sends: string[]; refreshes: string[] 
   return { sends, refreshes };
 }
 
+function finalizeCompactLog(start: number, log: RequestLogContext, status: number): RequestLogEntry {
+  let recorded: RequestLogEntry | undefined;
+  addFinalRequestLog("compact-refresh", start, log, status, undefined, entry => { recorded = entry; });
+  if (!recorded) throw new Error("Compact request did not finalize its usage log");
+  return recorded;
+}
+
 describe("native main 401 refresh and replay", () => {
+  test("pacing refusal after native main refresh leaves exactly one upstream 401", async () => {
+    const { sends, refreshes } = install401ThenRefreshHarness();
+    const wait = requestPacing.waitForProviderRequestSlot;
+    let refused = 0;
+    const pacing = spyOn(requestPacing, "waitForProviderRequestSlot").mockImplementation((name, provider, ...rest) => {
+      if (name === "openai" && refreshes.length > 0) {
+        refused++;
+        return Promise.reject(new requestPacing.RequestPacingQueueOverloadError(name, "queue_full", 1));
+      }
+      return wait(name, provider, ...rest);
+    });
+    try {
+      const log: RequestLogContext = {};
+      const response = await handleResponses(request("/v1/responses"), config(), log);
+      expect(response.status).toBe(429);
+      await response.text();
+      expect(refused).toBe(1);
+      expect(sends).toEqual(["Bearer rejected-access"]);
+      expect(log.attempts?.map(attempt => [attempt.status, attempt.sendCount])).toEqual([[401, 1]]);
+    } finally { pacing.mockRestore(); }
+  });
+
+  test.each(["/v1/responses", "/v1/responses/compact"] as const)(
+    "%s publishes retry quota for a keyring account replacement after 401", async path => {
+      clearAccountQuota(MAIN_CODEX_ACCOUNT_ID);
+      resetMainCodexAccountIdentityTrackingForTests();
+      fs.rmSync(join(home, "auth.json"));
+      setNativeMainRefreshResolutionForTests({
+        mode: "codex", configured: "auto", reason: "codex-compatible", command: "/fixture/codex", version: "0.162.1",
+      });
+      const first = fakeChatGptJwt("retry-account-a");
+      const replacement = fakeChatGptJwt("retry-account-b");
+      if (path.endsWith("compact")) saveCodexAccountCredential(OTHER_ACCOUNT_ID, {
+        accessToken: "other-access", refreshToken: "other-refresh", expiresAt: Date.now() + 3_600_000,
+        chatgptAccountId: "account-other",
+      });
+      let token = first;
+      const refreshes: boolean[] = [];
+      const nativeMainRefreshDependencies = { codexAuthStatus: async ({ refresh }: { refresh: boolean }) => {
+        refreshes.push(refresh);
+        if (refresh) token = replacement;
+        return { authMethod: "chatgpt", authToken: token, requiresOpenaiAuth: true };
+      } };
+      const sends: Headers[] = [];
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(input instanceof Request ? input.url : String(input));
+        if (!url.pathname.endsWith("/responses") && !url.pathname.endsWith("/responses/compact")) {
+          return Response.json({ rate_limit: { primary_window: { used_percent: 10 } } });
+        }
+        sends.push(new Headers(init?.headers));
+        if (sends.length === 1) return Response.json({ error: { message: "expired bearer" } }, { status: 401 });
+        if (sends.length === 3) return Response.json({ id: "resp_other", object: "response", status: "completed", output: [] });
+        return Response.json({ id: "resp_replacement", object: "response", status: "completed", output: [] }, {
+          status: path.endsWith("compact") ? 429 : 200,
+          headers: { "x-codex-primary-used-percent": "37", "x-codex-primary-window-minutes": "300",
+            "x-codex-primary-reset-at": String(Math.floor(Date.now() / 1000) + 600) },
+        });
+      }) as typeof fetch;
+      const req = request(path);
+      const cfg = config({ secondAccount: path.endsWith("compact") });
+      await getValidMainAccountToken(nativeMainRefreshDependencies);
+      const log = { model: "", provider: "" } as RequestLogContext;
+      const response = path === "/v1/responses"
+        ? await handleResponses(req, cfg, log, { nativeMainRefreshDependencies })
+        : await handleResponsesCompact(req, cfg, log, undefined, undefined, { nativeMainRefreshDependencies });
+      const responseBody = await response.text();
+      expect({ status: response.status, error: response.status === 200 ? undefined : responseBody }).toEqual({ status: 200, error: undefined });
+      expect(sends.map(headers => headers.get("authorization"))).toEqual([
+        `Bearer ${first}`, `Bearer ${replacement}`, ...(path.endsWith("compact") ? ["Bearer other-access"] : []),
+      ]);
+      expect(sends.map(headers => headers.get("chatgpt-account-id"))).toEqual([
+        "retry-account-a", "retry-account-b", ...(path.endsWith("compact") ? ["account-other"] : []),
+      ]);
+      expect(refreshes.filter(Boolean)).toHaveLength(1);
+      expect(getAccountQuota(MAIN_CODEX_ACCOUNT_ID)?.shortPercent).toBe(37);
+      expect(getMainPolicyQuota()?.shortPercent).toBe(37);
+    },
+  );
+
   test.each(["/v1/responses", "/v1/responses/compact"] as const)(
     "%s strips caller account identity when a bearer key selects stored Direct",
     async path => {
@@ -335,15 +440,44 @@ describe("native main 401 refresh and replay", () => {
 
   test("compact refreshes and performs exactly one physical replay", async () => {
     const harness = install401ThenRefreshHarness();
+    const start = Date.now();
+    const log: RequestLogContext = {};
     const response = await handleResponsesCompact(
       request("/v1/responses/compact"),
       config(),
-      { model: "", provider: "" } as RequestLogContext,
+      log,
     );
 
     expect(response.status).toBe(200);
     expect(harness.sends).toEqual(["Bearer rejected-access", "Bearer refreshed-access"]);
     expect(harness.refreshes).toEqual(["refresh-grant"]);
+    const recorded = finalizeCompactLog(start, log, response.status);
+    expect(recorded.attempts?.map(attempt => [attempt.status, attempt.sendCount, attempt.accountLogLabel])).toEqual([
+      [401, 1, "main"], [200, 1, "main"],
+    ]);
+    expect(log.activeAttempt?.recoveryKinds).toContain("oauth-401");
+  });
+
+  test("compact replacement refused by pacing preserves the sent 401", async () => {
+    const { sends, refreshes } = install401ThenRefreshHarness();
+    const wait = requestPacing.waitForProviderRequestSlot;
+    let refusals = 0;
+    const pacing = spyOn(requestPacing, "waitForProviderRequestSlot").mockImplementation((name, provider, ...rest) => {
+      if (name === "openai" && refreshes.length > 0) {
+        refusals++;
+        return Promise.reject(new requestPacing.RequestPacingQueueOverloadError(name, "queue_full", 1));
+      }
+      return wait(name, provider, ...rest);
+    });
+    try {
+      const log: RequestLogContext = {};
+      const start = Date.now();
+      const response = await handleResponsesCompact(request("/v1/responses/compact"), config(), log);
+      expect(response.status).toBe(429);
+      expect(refusals).toBe(1);
+      expect(sends).toEqual(["Bearer rejected-access"]);
+      expect(finalizeCompactLog(start, log, response.status).attempts?.map(attempt => [attempt.status, attempt.sendCount])).toEqual([[401, 1]]);
+    } finally { pacing.mockRestore(); }
   });
 
   for (const path of ["/v1/responses", "/v1/responses/compact"] as const) {
@@ -359,7 +493,7 @@ describe("native main 401 refresh and replay", () => {
       globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = new URL(input instanceof Request ? input.url : String(input));
         if (url.hostname === "auth.openai.com") {
-          refreshes.push(new URLSearchParams(String(init?.body)).get("refresh_token") ?? "");
+          refreshes.push((JSON.parse(String(init?.body)) as { refresh_token?: string }).refresh_token ?? "");
           return Response.json({
             access_token: "refreshed-access",
             refresh_token: "rotated-refresh",
@@ -416,7 +550,7 @@ describe("native main 401 refresh and replay", () => {
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(input instanceof Request ? input.url : String(input));
       if (url.hostname === "auth.openai.com") {
-        refreshes.push(new URLSearchParams(String(init?.body)).get("refresh_token") ?? "");
+        refreshes.push((JSON.parse(String(init?.body)) as { refresh_token?: string }).refresh_token ?? "");
         return Response.json(refusal.body, { status: refusal.status });
       }
       if (!url.pathname.endsWith("/responses")) {
@@ -598,7 +732,7 @@ describe("native main 401 refresh and replay", () => {
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(input instanceof Request ? input.url : String(input));
       if (url.hostname === "auth.openai.com") {
-        refreshes.push(new URLSearchParams(String(init?.body)).get("refresh_token") ?? "");
+        refreshes.push((JSON.parse(String(init?.body)) as { refresh_token?: string }).refresh_token ?? "");
         return Response.json({ error: "token_invalidated" }, { status: 401 });
       }
       if (url.hostname === "fallback.test") {
@@ -685,7 +819,7 @@ describe("native main 401 refresh and replay", () => {
       }
       // One failure is one line, and it names the refusal rather than reprinting the envelope.
       // The raw body is multi-line JSON; a log built from it spread a single 401 over the screen.
-      const comboLine = warnings.find(line => line.startsWith("[combo] codexfirst: openai/"));
+      const comboLine = warnings.find(line => line.startsWith("[combo] combo 1: target 1 (openai)"));
       expect(comboLine).toBeDefined();
       expect(comboLine).not.toContain("\n");
       expect(comboLine).not.toContain("{");

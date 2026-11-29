@@ -19,7 +19,7 @@ const USAGE = `Usage:
   ocx system settings [--auto-start <on|off>] [--stream-mode <auto|legacy-tee|eager-relay>]
       [--desktop-authless <on|off>] [--client-compaction <on|off>]
       [--show-codex-credits <on|off>] [--account-picker <on|off>] [--main-account-hard-lock <on|off>]
-      [--ultra-fast-tier <on|off>] [--fast-rows <on|off>] [--json]
+      [--ultra-fast-tier <on|off>] [--fast-rows <on|off>] [--reserve <on|off>] [--json]
   ocx system startup <health|install-service|install-shim> [--json]
   ocx system diagnostics [--json]
   ocx system sync [--json]
@@ -29,6 +29,8 @@ const USAGE = `Usage:
   ocx system codex-cli-update attest [--json]
   ocx system codex-cli-update attest --candidate <absolute-path> --npm-prefix <absolute-path> --npm-cli <absolute-path> --node <absolute-path> [--json]
   ocx system codex-cli-update plan [--channel latest] [--json]
+  ocx system codex-cli-update apply --plan-id <32-hex> --yes [--request-id <key>] [--json]
+  ocx system codex-cli-update status <job-id> [--json]
   ocx system update check [--channel <latest|preview>] [--json]
   ocx system update run [--channel <latest|preview>] [--restart <on|off>] --yes [--json]
   ocx system update status <job-id> [--json]
@@ -111,12 +113,15 @@ function settingsUpdateLines(
   const switches = recordValue(recordValue(result)?.codexDesktopSwitches);
   if (!switches) return ["System settings updated."];
 
+  const apply = recordValue(switches.apply);
+  const refused = apply?.applied === false && apply.reason === "injection_refused";
   const lines: string[] = [];
   const appendSwitch = (key: string, label: string): boolean => {
     const state = recordValue(switches[key]);
     if (!state || typeof state.stored !== "boolean"
       || (typeof state.effective !== "boolean" && state.effective !== null)) return false;
     lines.push(`${label}: stored ${state.stored ? "on" : "off"}.`);
+    if (refused) return true;
     if (state.effective === null) {
       // `null` is reported for both withheld cases; the apply reason is the only place
       // that still distinguishes them, so the line has to read it rather than claim
@@ -144,7 +149,6 @@ function settingsUpdateLines(
     return ["System settings updated."];
   }
 
-  const apply = recordValue(switches.apply);
   const authSource = recordValue(switches.authSource);
   if (!apply || typeof apply.applied !== "boolean" || !authSource || typeof authSource.summary !== "string") {
     return ["System settings updated."];
@@ -153,7 +157,7 @@ function settingsUpdateLines(
     lines.push("Codex config: ~/.codex/config.toml was rewritten.");
   } else {
     const detail = typeof apply.detail === "string" && apply.detail.length > 0 ? ` Details: ${apply.detail}` : "";
-    const retry = apply.reason === "external_provider"
+    const retry = refused || apply.reason === "external_provider"
       ? ""
       : apply.reason === "ownership_undetermined"
       ? " Resolve the reported config.toml read error, then inspect 'ocx system settings --json'."

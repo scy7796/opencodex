@@ -2,11 +2,13 @@ import { describe, expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { initFixtureRepo, type GitRunner } from "./helpers/git-fixture";
 import { removeTreeWithRetry } from "./helpers/remove-tree";
 import { repoPath, repoRoot } from "./helpers/repo-root";
 import { listTestFiles, planMoves } from "../scripts/test-layout/plan";
 import { runMove } from "../scripts/test-layout/move";
 import { runVerify } from "../scripts/test-layout/verify";
+import * as runnerBun from "../scripts/lib/test-runner-bun";
 import { testRunnerBun } from "../package.json";
 import {
   anchors,
@@ -368,16 +370,9 @@ describe("membership oracle", () => {
 });
 
 describe("move end to end", () => {
-  function scratchRepo(): { root: string; cleanup(): void } {
+  function scratchRepo(): { root: string; git: GitRunner; cleanup(): void } {
     const root = mkdtempSync(join(tmpdir(), "ocx-test-layout-"));
-    const git = (...args: string[]) => {
-      const proc = Bun.spawnSync(["git", ...args], { cwd: root, stdout: "pipe", stderr: "pipe" });
-      if (proc.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${proc.stderr.toString()}`);
-      return proc.stdout.toString();
-    };
-    git("init", "-q");
-    git("config", "user.email", ["a", "b.com"].join("@"));
-    git("config", "user.name", "t");
+    const git = initFixtureRepo(root);
     mkdirSync(join(root, "tests", "helpers"), { recursive: true });
     mkdirSync(join(root, "tests", "providers"), { recursive: true });
     mkdirSync(join(root, "scripts", "test-layout"), { recursive: true });
@@ -402,11 +397,11 @@ describe("move end to end", () => {
     writeFileSync(join(root, "scripts", "test-layout", "seeds.json"), JSON.stringify({ keepAtRoot: layout.keepAtRoot, domains: layout.domains, migrated: layout.migrated }, null, 2));
     git("add", "-A");
     git("commit", "-q", "-m", "seed");
-    return { root, cleanup: () => removeTreeWithRetry(root) };
+    return { root, git, cleanup: () => removeTreeWithRetry(root) };
   }
 
   test("moves, rewrites, appends migrated, and refuses a dirty write set", () => {
-    const { root, cleanup } = scratchRepo();
+    const { root, git, cleanup } = scratchRepo();
     try {
       const layoutPath = join(root, "scripts", "test-layout", "layout.json");
       const layoutBefore = readFileSync(layoutPath, "utf8");
@@ -422,14 +417,14 @@ describe("move end to end", () => {
       writeFileSync(join(root, "scripts", "test.ts"), 'export const SERIAL_FULL_SUITE_FILES = [\n  "cursor-b.test.ts", // dirty\n] as const;\n');
       expect(() => runMove({ root, domains: ["server", "providers"], dryRun: false, layoutPath, log: l => logs.push(l) })).toThrow(/dirty files in the write set/);
       expect(readFileSync(join(root, "tests", "server-a.test.ts"), "utf8")).toContain("./helpers/remove-tree");
-      Bun.spawnSync(["git", "checkout", "--", "scripts/test.ts"], { cwd: root });
+      git("checkout", "--", "scripts/test.ts");
 
       // Dirt outside the write set does not abort.
       writeFileSync(join(root, "src", "thing.ts"), "export const thing = 2;\n");
       const dry = runMove({ root, domains: ["server", "providers"], dryRun: true, layoutPath, log: l => logs.push(l) });
       expect(dry.exitCode).toBe(0);
       expect(dry.manual).toEqual([]);
-      expect(Bun.spawnSync(["git", "status", "--porcelain"], { cwd: root }).stdout.toString()).toBe(" M src/thing.ts\n");
+      expect(git("status", "--porcelain")).toBe(" M src/thing.ts\n");
       const report = runMove({ root, domains: ["server", "providers"], dryRun: false, layoutPath, skipVerify: true, log: l => logs.push(l) });
       expect(report.exitCode).toBe(0);
       expect(report.manual).toEqual([]);
@@ -460,7 +455,7 @@ describe("move end to end", () => {
       expect(readFileSync(layoutPath, "utf8")).toBe(layoutBefore);
       expect(JSON.parse(readFileSync(join(root, "scripts", "test-layout", "seeds.json"), "utf8")).migrated).toEqual(["providers", "server"]);
       expect(readFileSync(join(root, "src", "thing.ts"), "utf8")).toBe("export const thing = 2;\n");
-      const status = Bun.spawnSync(["git", "status", "--porcelain"], { cwd: root }).stdout.toString();
+      const status = git("status", "--porcelain");
       // Renamed in the index, then rewritten in the worktree: git reports "RM".
       expect(status).toContain("RM tests/server-a.test.ts -> tests/server/server-a.test.ts");
       expect(status).toContain("RM tests/cursor-b.test.ts -> tests/providers/cursor/cursor-b.test.ts");
@@ -469,24 +464,43 @@ describe("move end to end", () => {
     }
   });
 
-  test("domain verification launches isolate tests through the pinned runner", () => {
+  const otherBunVersion = testRunnerBun === "1.4.3" ? "1.4.4" : "1.4.3";
+  test.each([
+    ["matching caller", testRunnerBun, testRunnerBun, false],
+    ["different caller", otherBunVersion, testRunnerBun, false],
+    ["wrong override version", otherBunVersion, otherBunVersion, true],
+  ] as const)("domain verification preserves the configured runner role: %s", (_name, currentVersion, overrideVersion, refused) => {
     const { root, cleanup } = scratchRepo();
     const layoutPath = join(root, "scripts", "test-layout", "layout.json");
     try {
       runMove({ root, domains: ["server", "providers"], dryRun: false, layoutPath, skipVerify: true, log: () => {} });
+      const binaryName = process.platform === "win32" ? "bun.exe" : "bun";
+      const pinnedRunner = join(root, "test-runner", binaryName);
+      const caller = currentVersion === testRunnerBun ? pinnedRunner : join(root, "runtime", binaryName);
+      const probes: string[] = [];
+      // Keep role resolution real, but version probes independent of the host and the spawn mock.
+      const select = spyOn(runnerBun, "getTestRunnerBun").mockImplementation(() => runnerBun.resolveTestRunnerBun({
+        pin: testRunnerBun, currentVersion, execPath: caller,
+        env: { OCX_TEST_RUNNER_BUN: pinnedRunner }, pathEntries: [], homeDir: root, platform: process.platform,
+        probeVersion: binary => { probes.push(binary); return binary === pinnedRunner ? overrideVersion : undefined; },
+      }));
       const spawn = spyOn(Bun, "spawnSync").mockReturnValue({
         exitCode: 0, stdout: Buffer.from(""), stderr: Buffer.from(""),
       } as ReturnType<typeof Bun.spawnSync>);
       try {
-        const report = runVerify({ root, domains: ["server", "providers"], layoutPath, log: () => {} });
-        expect(report.testExit).toBe(0);
-        // The test itself runs on the required pin, so its executable is the resolver's first choice.
-        expect(Bun.version).toBe(testRunnerBun);
-        expect(spawn.mock.calls.at(-1)?.[0]).toEqual([
-          process.execPath, "test", "--isolate", "tests/server", "tests/providers",
+        const verify = () => runVerify({ root, domains: ["server", "providers"], layoutPath, log: () => {} });
+        if (refused) expect(verify).toThrow(`OCX_TEST_RUNNER_BUN reports ${overrideVersion}`);
+        else expect(verify()).toMatchObject({ ok: true, testExit: 0 });
+        expect(select).toHaveBeenCalledTimes(1);
+        expect(probes).toEqual(currentVersion === testRunnerBun ? [] : [pinnedRunner]);
+        const testSpawns = spawn.mock.calls.filter(([command]) => Array.isArray(command) && command[1] === "test");
+        expect(testSpawns.map(([command]) => command)).toEqual(refused ? [] : [
+          [pinnedRunner, "test", "--isolate", "tests/server", "tests/providers"],
         ]);
+        if (!refused) expect(testSpawns[0]?.[1]).toMatchObject({ cwd: root, stdout: "inherit", stderr: "inherit" });
       } finally {
         spawn.mockRestore();
+        select.mockRestore();
       }
     } finally {
       cleanup();

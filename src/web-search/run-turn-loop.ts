@@ -31,6 +31,7 @@ import {
   type SidecarOutcomeRecorder,
 } from "./executor";
 import { runAnthropicWebSearch } from "./anthropic-executor";
+import type { AuxiliaryModelSend } from "../lib/request-execution-budget";
 import { runXaiWebSearch } from "./xai-executor";
 import { runGeminiWebSearch } from "./gemini-executor";
 import { runExaWebSearch } from "./exa-executor";
@@ -43,6 +44,11 @@ import {
   type TranslatorBudget,
 } from "../lib/translator-budget";
 import { jsonUtf8Bytes } from "../lib/json-byte-size";
+import { newSidecarSearchCellId, rememberSidecarSearch, restoreSidecarSearchResults } from "./sidecar-search-replay";
+
+export function runTurnWebSearchIterationLimit(maxSearches: number): number {
+  return maxSearches + 3;
+}
 
 export interface RunTurnWebSearchDeps {
   parsed: OcxParsedRequest;
@@ -54,6 +60,7 @@ export interface RunTurnWebSearchDeps {
   exaApiKey?: string;
   abortSignal?: AbortSignal;
   recordSidecarOutcome?: SidecarOutcomeRecorder;
+  dispatchSidecarSend?: AuxiliaryModelSend;
   /** Preserve the request's opt-in empty-completion retry before the search cap. */
   emptyCompletionRetry?: boolean;
   /**
@@ -77,6 +84,8 @@ export interface RunTurnWebSearchDeps {
  * active: same request plus the synthetic tool so the model can ask to search.
  */
 export function runTurnWebSearchInitialParsed(parsed: OcxParsedRequest): OcxParsedRequest {
+  // Runs before the first dispatch: put recorded results back into replayed search pairs (#7269).
+  restoreSidecarSearchResults(parsed);
   return {
     ...parsed,
     context: {
@@ -204,7 +213,7 @@ export async function* runTurnWebSearchLoop(
   const failedQueries = new Set<string>();
   let searchesExecuted = 0;
   let executedSearchCount = 0;
-  const HARD_CAP = plan.maxSearches + 3;
+  const HARD_CAP = runTurnWebSearchIterationLimit(plan.maxSearches);
   let source = first;
   const loopT0 = Date.now();
 
@@ -266,7 +275,7 @@ export async function* runTurnWebSearchLoop(
       switch (plan.backend) {
         case "anthropic":
           return plan.anthropicSidecar
-            ? await runAnthropicWebSearch(query, plan.anthropicSidecar.providerName, plan.anthropicSidecar.provider, plan.settings, signal, plan.anthropicSidecar.config)
+            ? await runAnthropicWebSearch(query, plan.anthropicSidecar.providerName, plan.anthropicSidecar.provider, plan.settings, signal, plan.anthropicSidecar.config, deps.dispatchSidecarSend)
             : { text: "", sources: [], error: "anthropic backend selected without a resolved sidecar provider" };
         case "xai":
           return plan.xaiSidecar
@@ -296,6 +305,7 @@ export async function* runTurnWebSearchLoop(
   ): AsyncGenerator<AdapterEvent> {
     const results: { query: string; outcome: SidecarOutcome }[] = [];
     let beganCell = false;
+    const cellItemId = newSidecarSearchCellId();
     if (call.queries.length === 0) {
       searchesExecuted++;
       results.push({ query: "", outcome: { text: "", sources: [], error: "the model called web_search with an empty query" } });
@@ -318,7 +328,7 @@ export async function* runTurnWebSearchLoop(
       } else {
         if (!beganCell) {
           beganCell = true;
-          yield { type: "web_search_call_begin", id: call.id };
+          yield { type: "web_search_call_begin", id: call.id, itemId: cellItemId };
         }
         if (abortSignal?.aborted) {
           yield { type: "web_search_call_end", id: call.id, queries: call.queries, status: "failed" };
@@ -358,12 +368,14 @@ export async function* runTurnWebSearchLoop(
       timestamp: now,
     });
     const allFailed = results.every(r => !!r.outcome.error);
+    const resultText = formatWebSearchResults(results, !!parsed._structuredOutput);
     appendMessage({
       role: "toolResult", toolCallId: call.id, toolName: WEB_SEARCH_TOOL_NAME,
-      content: formatWebSearchResults(results, !!parsed._structuredOutput),
+      content: resultText,
       isError: allFailed, timestamp: now,
     });
     if (beganCell) {
+      rememberSidecarSearch(parsed, cellItemId, { id: call.id, arguments: callArgs }, resultText);
       const anySuccess = results.some(r => !r.outcome.error);
       const sources: { url: string; title?: string }[] = [];
       const seenSrc = new Set<string>();
@@ -375,7 +387,7 @@ export async function* runTurnWebSearchLoop(
         }
       }
       yield {
-        type: "web_search_call_end", id: call.id,
+        type: "web_search_call_end", id: call.id, itemId: cellItemId,
         queries: call.queries,
         status: anySuccess ? "completed" : "failed",
         ...(sources.length > 0 ? { sources } : {}),

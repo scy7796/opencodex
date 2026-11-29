@@ -22,6 +22,17 @@ function captureStdout(): { lines: string[]; restore: () => void } {
 }
 
 describe("capability table is a checked data graph", () => {
+  test("native toggle APIs are the routes ocx integrations native drives, with no exemption", async () => {
+    const { MANAGEMENT_ROUTES } = await import("../../src/server/management/route-registry");
+    for (const client of ["codex", "claude", "claude-desktop", "grok"]) {
+      const route = MANAGEMENT_ROUTES.find(row => row.method === "PUT" && row.path === `/api/native-integrations/${client}`);
+      expect(route).toBeDefined();
+      expect(route?.exempt).toBeUndefined();
+      expect(capabilityRouteKeys().has(`PUT /api/native-integrations/${client}`)).toBe(true);
+    }
+    expect(capabilityRouteKeys().has("PUT /api/route-to")).toBe(true);
+  });
+
   test("capability discovery has only the allowed transitive data/type edges", () => {
     expect(capabilityDataBoundary(join(repoRoot, "src/cli"))).toEqual([]);
   });
@@ -69,6 +80,18 @@ describe("capability table is a checked data graph", () => {
   test("the capabilities verb itself is a registered command", () => {
     expect(findCommand("capabilities")?.name).toBe("capabilities");
     expect(CAPABILITIES.some(c => c.command[0] === "capabilities")).toBe(true);
+  });
+
+  test("stop discovery covers preservation preflight and shutdown with its JSON envelope", () => {
+    const stop = capabilitiesForRoute("/api/stop");
+    expect(stop.map(capabilityInvocation)).toEqual(["ocx stop"]);
+    expect(stop[0]?.routes).toEqual([
+      { method: "GET", path: "/api/stop" },
+      { method: "POST", path: "/api/stop" },
+    ]);
+    expect(stop[0]?.mutates).toBe(true);
+    expect(stop[0]?.json).toBe("envelope");
+    expect(stop[0]?.usage).toBe("ocx stop [--json]");
   });
 
   test("logs follow does not claim to imply JSONL output", () => {
@@ -213,7 +236,6 @@ const UNDECLARED_ROUTES_2026_08_28: readonly string[] = [
   "PATCH /api/oauth/accounts/pool",
   "POST /api/codex-auth/accounts",
   "POST /api/model-discovery/acknowledge",
-  "POST /api/stop",
   "POST /api/system/restart",
   "POST /api/windows-tray",
   "PUT /api/codex-auth/failover",

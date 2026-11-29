@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { findLiveProxy } from "../server/proxy-liveness";
 import { existsSync, readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { ELEVATION_REQUEST_TIMEOUT_MS, OCX_ELEVATED_PROTOCOL_FAILED, raceWithTimeout, resolveTrustedWindowsSchtasksExe, startElevatedSchtasksCreateAndRun, runWindowsElevated, toWindowsSchtasksError, WindowsElevationError, type ElevatedSchedulerOutcome, type ElevatedSchtasksCreateAndRunExecution, type ElevatedSchtasksCreateAndRunResult } from "../lib/windows-elevation";
+import { ELEVATION_REQUEST_TIMEOUT_MS, OCX_ELEVATED_PROTOCOL_FAILED, raceWithTimeout, resolveTrustedWindowsSchtasksExe, startElevatedSchtasksCreateAndRun, runWindowsElevated, toWindowsSchtasksError, WindowsElevationError, WindowsSchtasksError, type ElevatedSchedulerOutcome, type ElevatedSchtasksCreateAndRunExecution, type ElevatedSchtasksCreateAndRunResult } from "../lib/windows-elevation";
 import { statusWinswRaw } from "../lib/winsw";
 import { decodeWindowsTextBytes, type WindowsTextDecodeOptions } from "../lib/windows-text";
 import { isTestHomeGuardArmed } from "../lib/test-home-guard";
@@ -71,7 +71,7 @@ function windowsSchtasks(): string {
 
 let querySchtasksForTests: ((args: string[]) => string) | null = null;
 
-export function querySchtasks(args: string[]): string {
+export function querySchtasks(args: string[], beforeMutation?: () => void): string {
   // The repository preload isolates HOME and OPENCODEX_HOME, but Task Scheduler is
   // machine-global. A partially-faked service test once fell through here and replaced the
   // user's real `opencodex-proxy` task with a launcher inside its temporary test home; the
@@ -86,8 +86,10 @@ export function querySchtasks(args: string[]): string {
       + "inject the scheduler operation instead of calling the live manager.",
     );
   }
-  if (querySchtasksForTests) return querySchtasksForTests(args);
-  return runFile(windowsSchtasks(), args);
+  if (querySchtasksForTests) { beforeMutation?.(); return querySchtasksForTests(args); }
+  const file = windowsSchtasks();
+  beforeMutation?.();
+  return runFile(file, args);
 }
 
 /** Test-only seam for Task Scheduler query used by presence probes. */
@@ -95,11 +97,28 @@ export function setQuerySchtasksForTests(next: ((args: string[]) => string) | nu
   querySchtasksForTests = next;
 }
 
-export function schtasks(args: string[]): string {
+export function schtasks(args: string[], control: (() => void) | {
+  run?: (args: string[]) => string;
+  probeTask?: () => WindowsSchedulerTaskProbe;
+} = {}): string {
+  const beforeMutation = typeof control === "function" ? control : undefined;
+  const io = typeof control === "function" ? {} : control;
+  let refused = false;
+  const gate = beforeMutation && (() => { try { beforeMutation(); } catch (error) { refused = true; throw error; } });
   try {
-    return querySchtasks(args);
+    return io.run ? io.run(args) : querySchtasks(args, gate);
   } catch (error) {
-    throw toWindowsSchtasksError(error, args);
+    if (refused) throw error;
+    let taskPresent = false;
+    const normalized = args.map(arg => arg.toLowerCase());
+    const taskIndex = normalized.indexOf("/tn");
+    if (normalized[0] === "/delete" && taskIndex > 0 && normalized[taskIndex + 1] === TASK
+      && error && typeof error === "object" && "status" in error && error.status === 1) {
+      try {
+        taskPresent = (io.probeTask ?? probeWindowsSchedulerTask)().status === "present";
+      } catch { /* An unreadable task is not proof of an access denial. */ }
+    }
+    throw toWindowsSchtasksError(error, args, taskPresent);
   }
 }
 
@@ -174,6 +193,10 @@ export async function inspectWindowsSchedulerServiceStatus(io: {
 }
 
 export function schtasksErrorDetail(error: unknown): string {
+  if (error && typeof error === "object"
+    && ("status" in error || "stderr" in error || "stdout" in error)) {
+    return toWindowsSchtasksError(error, ["/query"]).message;
+  }
   return error instanceof Error ? error.message : String(error);
 }
 
@@ -231,6 +254,36 @@ export function probeWindowsSchedulerTask(taskName = TASK): WindowsSchedulerTask
       ? `Specific query failed (${queryFailure}); CSV listing also failed (${listDetail}).`
       : `Task query did not confirm presence and CSV listing failed (${listDetail}).`;
     return { status: "unknown", detail };
+  }
+}
+
+/** Explain a missing registration at the CLI boundary while preserving other start failures. */
+export function windowsSchedulerStartRecovery(
+  error: unknown,
+  probe = probeWindowsSchedulerTask,
+): string | null {
+  // /run uses the same exit code for multiple failures. Confirm registration independently
+  // so the install advice does not depend on the locale or mask an explicit access denial.
+  if (!(error instanceof WindowsSchtasksError) || error.operation !== "run" || error.reason !== "other"
+    || probe().status !== "absent") return null;
+  return "Service is not installed (Task Scheduler). Run 'ocx service install' first.";
+}
+
+/**
+ * `ocx service start` on the Scheduler backend: run the start and return install advice only for a
+ * confirmed missing registration. Every other failure propagates unchanged; success returns null.
+ */
+export function startWindowsSchedulerService(
+  start: () => void,
+  recovery: (error: unknown) => string | null = windowsSchedulerStartRecovery,
+): string | null {
+  try {
+    start();
+    return null;
+  } catch (error) {
+    const advice = recovery(error);
+    if (!advice) throw error;
+    return advice;
   }
 }
 

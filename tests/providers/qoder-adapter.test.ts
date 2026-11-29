@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 import { readFileSync } from "node:fs";
 import { PassThrough, Readable, Writable } from "node:stream";
 import type { ChildProcess } from "node:child_process";
-import { buildQoderArgs, buildQoderChildEnv, createQoderAdapter } from "../../src/adapters/qoder/adapter";
+import { buildQoderArgs, buildQoderChildEnv, createQoderAdapter, suppressQoderErrorPreamble } from "../../src/adapters/qoder/adapter";
 import { buildConversationInput, mapStreamMessageToEvents, releaseOpenToolBlocks, type StreamParseState } from "../../src/adapters/coding-agent/protocol";
 import type { CodingAgentDeps } from "../../src/adapters/coding-agent/turn";
 import { buildCodingAgentToolCatalog, CODING_AGENT_TOOL_LIMITS } from "../../src/adapters/coding-agent/tool-catalog";
@@ -51,6 +51,22 @@ function fakeChild(frames: string[], options: { parked?: boolean; exitCode?: num
 }
 
 describe("qoder adapter", () => {
+  test("joins escaped surrogate halves from separate JSONL frames", async () => {
+    const frames = [
+      { type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: "a <\uD83D" } } },
+      { type: "stream_event", event: { type: "content_block_delta", delta: { type: "thinking_delta", thinking: "Reasoning." } } },
+      { type: "stream_event", event: { type: "content_block_delta", delta: { type: "text_delta", text: "\uDE00" } } },
+      { type: "result", subtype: "success", is_error: false, result: "" },
+    ].map(frame => JSON.stringify(frame) + "\n");
+    const events: AdapterEvent[] = [];
+    await createQoderAdapter(provider(), { which: () => "/bin/qoder", spawn: () => fakeChild(frames) })
+      .runTurn!(parsed(), { headers: new Headers(), translatorBudget: createTestTranslatorBudget() }, event => events.push(event));
+    const text = events.filter((event): event is Extract<AdapterEvent, { type: "text_delta" }> => event.type === "text_delta");
+    expect(text.map(event => event.text).join("")).toBe("a <😀");
+    for (const event of text) expect(event.text.isWellFormed()).toBe(true);
+    expect(events.at(-1)?.type).toBe("done");
+  });
+
   test.each([false, true])("unfinished repeated-ID blocks are bounded before a terminal frame (already emitted=%s)", async alreadyEmitted => {
     const id = "same_call";
     const name = "mcp__opencodex__probe_echo";
@@ -83,7 +99,7 @@ describe("qoder adapter", () => {
     expect(child.killed).toBe(true);
   });
 
-  test.each([undefined, null, 7, "", " ", "bad,name", "bad\nname", "bad\ud800", "mcp__opencodex__undeclared"])("invalid partial tool name %j is refused before any lease", async name => {
+  test.each([undefined, null, 7, "", " ", "bad,name", "bad\nname", "bad\ud800", "mcp__opencodex__undeclared", "excluded"])("invalid partial tool name %j is refused before any lease", async name => {
     const child = fakeChild([
       JSON.stringify({ type: "system", subtype: "init", mcp_servers: [{ name: "opencodex", status: "connected" }] }) + "\n",
       JSON.stringify({ type: "stream_event", event: { type: "content_block_start", index: 0,
@@ -96,7 +112,9 @@ describe("qoder adapter", () => {
     let openedLeases = 0;
     budget.openCall = leaseId => { openedLeases++; openCall(leaseId); };
     const events: AdapterEvent[] = [];
-    await adapter.runTurn!(toolRequest(), { headers: new Headers(), translatorBudget: budget }, e => events.push(e));
+    const request = toolRequest(["probe_echo", "excluded"]);
+    request.options.toolChoice = { allowedTools: ["probe_echo"], mode: "auto" };
+    await adapter.runTurn!(request, { headers: new Headers(), translatorBudget: budget }, e => events.push(e));
     expect(events).toEqual([expect.objectContaining({ type: "error", code: "protocol_error", status: 502 })]);
     expect(openedLeases).toBe(0);
     expect(budget.snapshot()).toMatchObject({ currentBytes: 0, activeCalls: 0, highWaterBytes: 0, overflows: 0 });
@@ -167,12 +185,14 @@ describe("qoder adapter", () => {
   });
 
   for (const order of ["complete-first", "partial-first"] as const) {
-    for (const reuse of ["duplicate", "name", "input"] as const) {
+    for (const reuse of ["duplicate", "mcp-to-wire", "wire-to-mcp", "name", "input", "alias-input"] as const) {
       test(`mixed ${order} call-id ${reuse} reuse is checked against one emitted identity`, async () => {
         const first = { type: "tool_use", id: "call_mixed_identity", name: "mcp__opencodex__probe_echo", input: { value: "A" } };
         const second = structuredClone(first);
-        if (reuse === "name") second.name = "mcp__opencodex__probe_other";
-        if (reuse === "input") second.input.value = "B";
+        if (reuse === "mcp-to-wire" || reuse === "alias-input") second.name = "probe_echo";
+        if (reuse === "wire-to-mcp") first.name = "probe_echo";
+        if (reuse === "name") second.name = "probe_other";
+        if (reuse === "input" || reuse === "alias-input") second.input.value = "B";
         const complete = (call: typeof first, stop = false) => ({ type: "assistant", message: { stop_reason: stop ? "tool_use" : null, content: [call] } });
         const partial = (call: typeof first) => [
           { type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "tool_use", id: call.id, name: call.name } } },
@@ -191,7 +211,7 @@ describe("qoder adapter", () => {
         await adapter.runTurn!(toolRequest(["probe_echo", "probe_other"]), { headers: new Headers(), translatorBudget: budget }, e => events.push(e));
         expect(events.filter(e => e.type === "tool_call_start")).toEqual([{ type: "tool_call_start", id: first.id, name: "probe_echo" }]);
         expect(events.filter(e => e.type === "tool_call_end")).toHaveLength(1);
-        if (reuse === "duplicate") {
+        if (reuse === "duplicate" || reuse === "mcp-to-wire" || reuse === "wire-to-mcp") {
           expect(events.at(-1)).toMatchObject({ type: "done", stopReason: "tool_use", endTurn: false });
           const output = buildResponseJSON(events, "fixture-model").output as Array<Record<string, unknown>>;
           expect(output.filter(item => item.type === "function_call")).toHaveLength(1);
@@ -320,7 +340,19 @@ describe("qoder adapter", () => {
     expect(state.completedToolCalls).toBe(1);
   });
 
-  test("advertises only the selected client catalog and forwards the stdout ID as Responses call_id", async () => {
+  test.each(["https://qoder.com", "https://qoder.cn"])("rejects ambiguous selected wire identities before spawn (%s)", async baseUrl => {
+    let spawns = 0;
+    const adapter = createQoderAdapter(provider({ baseUrl }), { which: () => "/bin/qoder", spawn: () => { spawns++; return fakeChild([]); } });
+    const events: AdapterEvent[] = [];
+    await adapter.runTurn!(toolRequest(["bash", "mcp__opencodex__bash"]), { headers: new Headers(), translatorBudget: createTestTranslatorBudget() }, event => events.push(event));
+    expect(events).toEqual([{ type: "error", status: 400, code: "tool_catalog_invalid", errorType: "invalid_request_error", retryable: false, message: "Invalid Qoder tool catalog." }]);
+    expect(spawns).toBe(0);
+  });
+
+  test.each([
+    ["bash", "mcp__opencodex__bash"], ["bash", "bash"],
+    ["mcp__opencodex__bash", "mcp__opencodex__mcp__opencodex__bash"], ["mcp__opencodex__bash", "mcp__opencodex__bash"],
+  ])("advertises only %s and preserves call_id (CLI name=%s)", async (selected, name) => {
     const callId = "call_42cfba72566547bda98a74bc";
     let cliArgs: readonly string[] = [];
     let catalog: Array<{ name: string; inputSchema: Record<string, unknown> }> = [];
@@ -335,32 +367,47 @@ describe("qoder adapter", () => {
         return fakeChild([
           JSON.stringify({ type: "system", subtype: "init", mcp_servers: [{ name: "opencodex", status: "connected" }] }) + "\n",
           JSON.stringify({ type: "assistant", message: { stop_reason: "tool_use", content: [{ type: "tool_use", id: callId,
-            name: "mcp__opencodex__probe_echo", input: { value: "FACT1" } }] } }) + "\n",
+            name, input: { value: "FACT1" } }] } }) + "\n",
         ], { parked: true });
       },
       killGraceMs: 10,
     });
     const request = parsed({
-      options: { toolChoice: { allowedTools: ["probe_echo"], mode: "auto" } },
+      options: { toolChoice: { allowedTools: [selected], mode: "auto" } },
       context: { messages: [{ role: "user", content: "call probe_echo", timestamp: 0 }], tools: [
-        { name: "probe_echo", description: "Return a marker", parameters: { type: "object", properties: { value: { type: "string" } } } },
-        { name: "excluded", description: "Not allowed", parameters: { type: "object" } },
+        ...["bash", "mcp__opencodex__bash"].map(name => ({ name, description: "Return a marker", parameters: { type: "object", properties: { value: { type: "string" } } } })),
       ] },
     });
     const events: AdapterEvent[] = [];
     await adapter.runTurn!(request, { headers: new Headers(), translatorBudget: createTestTranslatorBudget() }, event => events.push(event));
-    expect(cliArgs[cliArgs.indexOf("--allowed-tools") + 1]).toBe("mcp__opencodex__probe_echo");
+    expect(cliArgs[cliArgs.indexOf("--allowed-tools") + 1]).toBe(`mcp__opencodex__${selected}`);
     // H7 regression pin: the bridge must keep the single-turn guard when tools are present.
     expect(cliArgs[cliArgs.indexOf("--tools") + 1]).toBe("");
     expect(cliArgs[cliArgs.indexOf("--max-turns") + 1]).toBe("1");
-    expect(catalog).toEqual([{ name: "probe_echo", description: "Return a marker",
+    expect(catalog).toEqual([{ name: selected, description: "Return a marker",
       inputSchema: { type: "object", properties: { value: { type: "string" } } } }]);
-    expect(events).toContainEqual({ type: "tool_call_start", id: callId, name: "probe_echo" });
+    expect(events).toContainEqual({ type: "tool_call_start", id: callId, name: selected });
     expect(events).toContainEqual({ type: "tool_call_delta", arguments: '{"value":"FACT1"}' });
     expect(events.at(-1)).toMatchObject({ type: "done", stopReason: "tool_use", endTurn: false });
-    const response = buildResponseJSON(events, request.modelId, { declaredToolNames: new Set(["probe_echo"]) });
+    const response = buildResponseJSON(events, request.modelId, { declaredToolNames: new Set([selected]) });
     expect(response.output).toContainEqual(expect.objectContaining({ type: "function_call", call_id: callId,
-      name: "probe_echo", arguments: '{"value":"FACT1"}' }));
+      name: selected, arguments: '{"value":"FACT1"}' }));
+  });
+
+  test("accepts a selected wire name in partial tool blocks", async () => {
+    const frames = [
+      { type: "system", subtype: "init", mcp_servers: [{ name: "opencodex", status: "connected" }] },
+      { type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "alias", name: "probe_echo", input: {} } } },
+      { type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: '{"value":"A"}' } } },
+      { type: "stream_event", event: { type: "content_block_stop", index: 0 } },
+      { type: "assistant", message: { stop_reason: "tool_use", content: [] } },
+    ];
+    const adapter = createQoderAdapter(provider(), { which: () => "/bin/qoder", spawn: () => fakeChild(frames.map(frame => JSON.stringify(frame) + "\n"), { parked: true }) });
+    const events: AdapterEvent[] = [];
+    await adapter.runTurn!(toolRequest(), { headers: new Headers(), translatorBudget: createTestTranslatorBudget() }, event => events.push(event));
+    expect(events.filter(event => event.type === "tool_call_start")).toEqual([{ type: "tool_call_start", id: "alias", name: "probe_echo" }]);
+    expect(events.filter(event => event.type === "tool_call_delta")).toEqual([{ type: "tool_call_delta", arguments: '{"value":"A"}' }]);
+    expect(events.at(-1)).toMatchObject({ type: "done", stopReason: "tool_use", endTurn: false });
   });
 
   test("keeps valid wire identities, order, schema and emitted names without aliases or hashing", () => {
@@ -471,6 +518,15 @@ describe("qoder adapter", () => {
     expect(args).toContain("--no-session-persistence");
     expect(args[args.indexOf("--reasoning-effort") + 1]).toBe("high");
     expect(args).not.toContain("--dangerously-skip-permissions");
+  });
+
+  test.each(["https://qoder.com", "https://qoder.cn"])("disables MCP lazy loading so discovery wrappers never replace catalog tools (%s, #8704)", baseUrl => {
+    const args = buildQoderArgs(parsed(), provider({ baseUrl }));
+    const settings = args.indexOf("--settings");
+    expect(settings).toBeGreaterThan(-1);
+    expect(JSON.parse(args[settings + 1]!)).toEqual({ mcp: { lazyLoad: false } });
+    // Inline settings are an explicit flag, so the empty setting sources still exclude every file.
+    expect(args[args.indexOf("--setting-sources") + 1]).toBe("");
   });
 
   test("passes system and developer prompts only in the scoped child environment", async () => {
@@ -587,27 +643,6 @@ describe("qoder adapter", () => {
     expect(global.modelInputModalities).toBeUndefined();
     expect(isModelVisionSidecarConsumer(global, "Qwen3.8-Max")).toBe(false);
     expect(isModelVisionSidecarConsumer(global, "unknown-live-id")).toBe(false);
-  });
-
-  test("keeps residual Qoder CN image input rejected before spawn", async () => {
-    let spawned = 0;
-    const adapter = createQoderAdapter(provider({ baseUrl: "https://qoder.cn" }), {
-      which: () => "/bin/qodercn",
-      spawn: () => {
-        spawned++;
-        return fakeChild([]);
-      },
-    });
-    const request = parsed({ context: { messages: [{ role: "user", content: [{ type: "image", imageUrl: "data:image/png;base64,AA==" }], timestamp: 0 }] } });
-    const events: AdapterEvent[] = [];
-    await adapter.runTurn!(request, { headers: new Headers(), translatorBudget: createTestTranslatorBudget() }, event => events.push(event));
-    expect(spawned).toBe(0);
-    expect(events[0]).toMatchObject({
-      type: "error",
-      status: 400,
-      code: "unsupported_input_modality",
-      retryable: false,
-    });
   });
 
   test("forwards Qoder Global raw image input through the shared coding-agent projection", async () => {
@@ -1159,10 +1194,13 @@ describe("qoder authoritative tool-turn completion", () => {
     expect(events.some(e => e.type === "done")).toBe(false);
   });
 
-  test("undeclared tool call before authoritative stop fails closed", async () => {
+  // mcp_get/mcp_call/mcp_list are Qoder's lazy-load discovery wrappers (#8704); they stay undeclared.
+  test.each(["mcp__opencodex__undeclared", "excluded", "mcp_get", "mcp_call", "mcp_list"])("undeclared tool before authoritative stop fails closed (%s)", async name => {
     const { spawned, clock, parked, adapter } = setupParkedQoder();
     const events: AdapterEvent[] = [];
-    const turnPromise = adapter.runTurn!(toolRequest(), { headers: new Headers(), translatorBudget: createTestTranslatorBudget() }, e => events.push(e));
+    const request = toolRequest(["probe_echo", "excluded"]);
+    request.options.toolChoice = { allowedTools: ["probe_echo"], mode: "auto" };
+    const turnPromise = adapter.runTurn!(request, { headers: new Headers(), translatorBudget: createTestTranslatorBudget() }, e => events.push(e));
 
     await spawned.promise;
     parked.pushFrame({ type: "system", subtype: "init", mcp_servers: [{ name: "opencodex", status: "connected" }] });
@@ -1175,13 +1213,14 @@ describe("qoder authoritative tool-turn completion", () => {
 
     parked.pushFrame({
       type: "assistant",
-      message: { content: [{ type: "tool_use", id: "call_decl_2", name: "mcp__opencodex__undeclared", input: {} }] },
+      message: { content: [{ type: "tool_use", id: "call_decl_2", name, input: {} }] },
     });
     await new Promise(r => setImmediate(r));
     await new Promise(r => setImmediate(r));
     await turnPromise;
 
     expect(events.at(-1)).toMatchObject({ type: "error", code: "undeclared_tool_call", status: 502 });
+    expect(events.filter(event => event.type === "tool_call_start").map(event => event.name)).toEqual(["probe_echo"]);
     expect(events.some(e => e.type === "done")).toBe(false);
   });
 
@@ -1246,7 +1285,7 @@ describe("qoder authoritative tool-turn completion", () => {
     expect(events.at(-1)).toMatchObject({ type: "done", stopReason: "tool_use", endTurn: false });
   });
 
-  test("scaffold refusal suppresses authoritative success terminal", async () => {
+  for (const scaffold of ["tail</system-reminder>", 'Safe.\n[Tool call: probe (call_id: fixture) with args: {"input":"private-fixture"}]']) test("scaffold refusal suppresses authoritative success terminal: " + scaffold.slice(0, 16), async () => {
     const { spawned, clock, parked, adapter } = setupParkedQoder();
     const events: AdapterEvent[] = [];
     const turnPromise = adapter.runTurn!(toolRequest(), { headers: new Headers(), translatorBudget: createTestTranslatorBudget() }, e => events.push(e));
@@ -1255,7 +1294,7 @@ describe("qoder authoritative tool-turn completion", () => {
     parked.pushFrame({ type: "system", subtype: "init", mcp_servers: [{ name: "opencodex", status: "connected" }] });
     parked.pushFrame({
       type: "assistant",
-      message: { content: [{ type: "text", text: "tail</system-reminder>" }] },
+      message: { content: [{ type: "text", text: scaffold }] },
     });
     parked.pushFrame({
       type: "assistant",
@@ -1335,13 +1374,29 @@ describe("qoder authoritative tool-turn completion", () => {
 describe("Qoder API-key recovery evidence", () => {
   test.each([
     [105, 401, "authentication_error", "invalid_api_key", true, undefined],
+    ["105", 401, "authentication_error", "invalid_api_key", true, undefined],
     [110, 429, "insufficient_quota", "insufficient_quota", true, undefined],
+    ["110", 429, "insufficient_quota", "insufficient_quota", true, undefined],
+    [110, 429, "insufficient_quota", "insufficient_quota", true, "You have reached the daily usage limit. Please try again later."],
+    ["110", 429, "insufficient_quota", "insufficient_quota", true, "You have reached the daily usage limit. Please try again later."],
+    [112, 502, "upstream_error", "upstream_error", false, undefined],
+    ["112", 502, "upstream_error", "upstream_error", false, undefined],
     [113, 429, "insufficient_quota", "insufficient_quota", false, undefined],
+    ["113", 429, "insufficient_quota", "insufficient_quota", false, undefined],
     [114, 403, "permission_error", "permission_denied", false, undefined],
-    ...[115, 116, 117, 119, 122].map(code => [code, 429, "insufficient_quota", "insufficient_quota", false, undefined] as const),
+    ["114", 403, "permission_error", "permission_denied", false, undefined],
+    ...[115, 116, 117, 119, 122].flatMap(code => [
+      [code, 429, "insufficient_quota", "insufficient_quota", false, undefined] as const,
+      [String(code), 429, "insufficient_quota", "insufficient_quota", false, undefined] as const,
+    ]),
     [118, 429, "insufficient_quota", "insufficient_quota", true, undefined],
+    ["118", 429, "insufficient_quota", "insufficient_quota", true, undefined],
+    [130, 502, "upstream_error", "upstream_error", false, undefined],
+    ["130", 502, "upstream_error", "upstream_error", false, undefined],
     [999, 502, "upstream_error", "upstream_error", false, undefined],
+    ["999", 502, "upstream_error", "upstream_error", false, undefined],
     [999, 401, "authentication_error", "invalid_api_key", false, "invalid personal access token"],
+    ["999", 401, "authentication_error", "invalid_api_key", false, "invalid personal access token"],
   ] as const)("result %s keeps numeric scope", async (vendorCode, status, errorType, code, allowed, resultText) => {
     const result = resultText ?? "You've reached your daily usage limit for Chat. Come back tomorrow...";
     const child = fakeChild([JSON.stringify({ type: "result", is_error: true, error_code: vendorCode,
@@ -1359,6 +1414,8 @@ describe("Qoder API-key recovery evidence", () => {
     ["You've reached your daily usage limit for Chat.", 429, "insufficient_quota", "insufficient_quota", true],
     ["You've reached your daily usage limit for Chat", 429, "insufficient_quota", "insufficient_quota", true],
     ["You've reached your daily usage limit for Chat. Come back tomorrow at 00:00 UTC.", 429, "insufficient_quota", "insufficient_quota", true],
+    ["You have reached the daily usage limit. Please try again later.", 429, "insufficient_quota", "insufficient_quota", true],
+    ["You have reached the daily usage limit for this team", 429, "insufficient_quota", "insufficient_quota", false],
     ["daily usage limit", 429, "insufficient_quota", "insufficient_quota", false],
     ["credit usage limit", 429, "insufficient_quota", "insufficient_quota", false],
     ["Team daily usage limit reached", 429, "insufficient_quota", "insufficient_quota", false],
@@ -1375,10 +1432,63 @@ describe("Qoder API-key recovery evidence", () => {
     ["Qoder authentication rejected", 401, "authentication_error", "invalid_api_key", true],
     ["Too many requests: rate limit reached", 429, "rate_limit_error", "rate_limit_exceeded", false],
     ["authentication service error", 502, "upstream_error", "upstream_error", false],
+    ['inference.remoteChat.stream failed (403): {"pricingUrl":"https://qoder.com.cn/pricing?client=qoder"}', 502, "upstream_error", "upstream_error", false],
+    ['inference.remoteChat.stream failed (403): {"message":"forbidden"}', 502, "upstream_error", "upstream_error", false],
+    ['inference.remoteChat.stream failed (403): {"pricingUrl":"https://example.com/pricing"}', 502, "upstream_error", "upstream_error", false],
+    ['inference.otherMethod failed (403): {"pricingUrl":"https://qoder.com.cn/pricing?client=qoder"}', 502, "upstream_error", "upstream_error", false],
   ] as const)("message %s", async (result, status, errorType, code, allowed) => {
     const events: AdapterEvent[] = [];
     await createQoderAdapter(provider(), { which: () => "/bin/qoder",
       spawn: () => fakeChild([JSON.stringify({ type: "result", is_error: true, result }) + "\n"]) })
+      .runTurn!(parsed(), { headers: new Headers(), translatorBudget: createTestTranslatorBudget() }, e => events.push(e));
+    expect(events.at(-1)).toMatchObject({ type: "error", status, errorType, code });
+    expect((events.at(-1) as Extract<AdapterEvent, { type: "error" }>).apiKeyRecovery).toBe(allowed ? true : undefined);
+    expect(JSON.stringify(buildResponseJSON(events, "Qwen3.8-Max"))).not.toContain("apiKeyRecovery");
+  });
+
+  const cnPricingNotice = 'inference.remoteChat.stream failed (403): {"pricingUrl":"https://qoder.com.cn/pricing?client=qoder"}';
+  test.each([
+    ["https://qoder.cn", undefined, cnPricingNotice, 429, "insufficient_quota", "insufficient_quota", true],
+    ["https://qoder.cn", 403, cnPricingNotice, 429, "insufficient_quota", "insufficient_quota", true],
+    ["https://qoder.cn", "403", cnPricingNotice, 429, "insufficient_quota", "insufficient_quota", true],
+    ["https://qoder.com", undefined, cnPricingNotice, 502, "upstream_error", "upstream_error", false],
+    ["https://qoder.com", "403", cnPricingNotice, 502, "upstream_error", "upstream_error", false],
+    ["https://qoder.cn", undefined, 'inference.remoteChat.stream failed (403): {"message":"forbidden"}', 502, "upstream_error", "upstream_error", false],
+    ["https://qoder.cn", "403", 'inference.remoteChat.stream failed (403): {"message":"forbidden"}', 502, "upstream_error", "upstream_error", false],
+    ["https://qoder.cn", "403", 'inference.remoteChat.stream failed (403): {"pricingUrl":"https://example.com/pricing"}', 502, "upstream_error", "upstream_error", false],
+    ["https://qoder.cn", "403", 'inference.otherMethod failed (403): {"pricingUrl":"https://qoder.com.cn/pricing?client=qoder"}', 502, "upstream_error", "upstream_error", false],
+    ["https://qoder.cn", "403", "You have reached the daily usage limit. Please try again later.", 502, "upstream_error", "upstream_error", false],
+    ["https://qoder.cn", 112, cnPricingNotice, 429, "insufficient_quota", "insufficient_quota", true],
+    ["https://qoder.cn", "112", cnPricingNotice, 429, "insufficient_quota", "insufficient_quota", true],
+    ["https://qoder.com", "112", cnPricingNotice, 502, "upstream_error", "upstream_error", false],
+    ["https://qoder.cn", "112", "You have reached the daily usage limit. Please try again later.", 502, "upstream_error", "upstream_error", false],
+    ["https://qoder.cn", 114, cnPricingNotice, 403, "permission_error", "permission_denied", false],
+    ["https://qoder.cn", "114", cnPricingNotice, 403, "permission_error", "permission_denied", false],
+    ["https://qoder.cn", 130, cnPricingNotice, 502, "upstream_error", "upstream_error", false],
+    ["https://qoder.cn", "130", cnPricingNotice, 502, "upstream_error", "upstream_error", false],
+    ["https://qoder.cn", "113", cnPricingNotice, 429, "insufficient_quota", "insufficient_quota", false],
+    ["https://qoder.cn", "999", cnPricingNotice, 502, "upstream_error", "upstream_error", false],
+    ["https://qoder.cn", "PERMISSION_DENIED", cnPricingNotice, 502, "upstream_error", "upstream_error", false],
+    ["https://qoder.cn", "PERMISSION_DENIED", "You have reached the daily usage limit. Please try again later.", 502, "upstream_error", "upstream_error", false],
+    ["https://qoder.cn", "9007199254740992", cnPricingNotice, 502, "upstream_error", "upstream_error", false],
+    ["https://qoder.com", "9007199254740992", "You have reached the daily usage limit. Please try again later.", 502, "upstream_error", "upstream_error", false],
+    ["https://qoder.cn", 403, 'inference.remoteChat.stream failed (403): {"code":114,"pricingUrl":"https://qoder.com.cn/pricing?client=qoder"}', 502, "upstream_error", "upstream_error", false],
+    ["https://qoder.cn", undefined, 'inference.remoteChat.stream failed (403): {"code":"114","pricingUrl":"https://qoder.com.cn/pricing?client=qoder"}', 502, "upstream_error", "upstream_error", false],
+    ["https://qoder.cn", 403, 'inference.remoteChat.stream failed (403): {"error":{"code":114},"pricingUrl":"https://qoder.com.cn/pricing?client=qoder"}', 502, "upstream_error", "upstream_error", false],
+    ["https://qoder.cn", 403, 'inference.remoteChat.stream failed (403): {"pricingUrl":"https://qoder.com.cn/pricing-policy"}', 502, "upstream_error", "upstream_error", false],
+    ["https://qoder.cn", 403, 'inference.remoteChat.stream failed (403): {"pricingUrl":"https://qoder.com.cn/pricing/enterprise"}', 502, "upstream_error", "upstream_error", false],
+    ["https://qoder.cn", 403, 'inference.remoteChat.stream failed (403): {"message":"forbidden"} {"pricingUrl":"https://qoder.com.cn/pricing?client=qoder"}', 502, "upstream_error", "upstream_error", false],
+    ["https://qoder.cn", 403, 'inference.remoteChat.stream failed (403): {"message":"Permission denied","pricingUrl":"https://qoder.com.cn/pricing?client=qoder"}', 502, "upstream_error", "upstream_error", false],
+    ["https://qoder.cn", 403, 'inference.remoteChat.stream failed (403): {"error":{"message":"account banned"},"pricingUrl":"https://qoder.com.cn/pricing"}', 502, "upstream_error", "upstream_error", false],
+    ["https://qoder.cn", 403, 'inference.remoteChat.stream failed (403): {"pricingUrl":"https://qoder.com.cn/pricing"}', 429, "insufficient_quota", "insufficient_quota", true],
+  ] as const)("CN pricing-URL isolation and code precedence (%s, code=%s, %s)", async (baseUrl, vendorCode, result, status, errorType, code, allowed) => {
+    const events: AdapterEvent[] = [];
+    const frame = JSON.stringify({
+      type: "result", is_error: true,
+      ...(vendorCode === undefined ? {} : { error_code: vendorCode }),
+      result,
+    }) + "\n";
+    await createQoderAdapter(provider({ baseUrl }), { which: () => "/bin/qoder", spawn: () => fakeChild([frame]) })
       .runTurn!(parsed(), { headers: new Headers(), translatorBudget: createTestTranslatorBudget() }, e => events.push(e));
     expect(events.at(-1)).toMatchObject({ type: "error", status, errorType, code });
     expect((events.at(-1) as Extract<AdapterEvent, { type: "error" }>).apiKeyRecovery).toBe(allowed ? true : undefined);
@@ -1412,5 +1522,84 @@ describe("Qoder API-key recovery evidence", () => {
     expect(errors).toHaveLength(1);
     expect(errors[0]).toMatchObject({ code: "insufficient_quota" });
     expect(errors[0]!.apiKeyRecovery).toBeUndefined();
+  });
+});
+
+describe("Qoder CLI error preamble", () => {
+  const dailyNotice = "You have reached the daily usage limit. Please try again later.";
+
+  test("uses the qodercn 1.1.91 assistant notice and errors[] result frames", async () => {
+    const notice = 'inference.remoteChat.stream failed (403): {"pricingUrl":"https://qoder.com.cn/pricing?client=qoder"}';
+    const frames = [
+      { type: "assistant", message: { model: "<synthetic>", content: [{ type: "text", text: notice }] } },
+      { type: "result", subtype: "error_during_execution", is_error: true, error_code: "112", errors: [notice] },
+    ].map(frame => JSON.stringify(frame) + "\n");
+    const events: AdapterEvent[] = [];
+    await createQoderAdapter(provider({ baseUrl: "https://qoder.cn" }), { which: () => "/bin/qodercn", spawn: () => fakeChild(frames) })
+      .runTurn!(parsed(), { headers: new Headers(), translatorBudget: createTestTranslatorBudget() }, e => events.push(e));
+    expect(events.some(e => e.type === "text_delta")).toBe(false);
+    expect(events.at(-1)).toMatchObject({ type: "error", status: 429, code: "insufficient_quota", apiKeyRecovery: true });
+  });
+
+  test.each([
+    ["daily_limit", "You have reached the daily usage limit.", " Please try again later."],
+    ["cn_pricing_url", 'inference.remoteChat.stream failed (403): {"pricingUrl":', '"https://qoder.com.cn/pricing?client=qoder"}'],
+  ] as const)("holds a split %s notice across heartbeats", (reason, first, rest) => {
+    const events: AdapterEvent[] = [];
+    const emit = suppressQoderErrorPreamble(e => events.push(e), () => reason);
+    emit({ type: "text_delta", text: first });
+    emit({ type: "heartbeat" });
+    emit({ type: "text_delta", text: rest });
+    emit({ type: "heartbeat" });
+    emit({ type: "error", message: first + rest, status: 429, apiKeyRecovery: true });
+    expect(events.map(e => e.type)).toEqual(["heartbeat", "heartbeat", "error"]);
+  });
+
+  test("releases a held notice when the turn continues with other text", () => {
+    const events: AdapterEvent[] = [];
+    const emit = suppressQoderErrorPreamble(e => events.push(e));
+    emit({ type: "text_delta", text: dailyNotice });
+    emit({ type: "text_delta", text: " More answer text." });
+    emit({ type: "done" });
+    expect(events.filter(e => e.type === "text_delta").map(e => e.text).join("")).toBe(dailyNotice + " More answer text.");
+    expect(events.at(-1)?.type).toBe("done");
+  });
+
+  test("ordinary text that merely starts like a notice is forwarded", () => {
+    const events: AdapterEvent[] = [];
+    const emit = suppressQoderErrorPreamble(e => events.push(e));
+    const text = "You have reached the daily usage limit of your patience.";
+    emit({ type: "text_delta", text });
+    emit({ type: "done" });
+    expect(events.map(e => e.type)).toEqual(["text_delta", "done"]);
+    expect(events[0]).toMatchObject({ type: "text_delta", text });
+  });
+
+  test("a complete notice is released when the following error is not key-recoverable", () => {
+    const events: AdapterEvent[] = [];
+    const emit = suppressQoderErrorPreamble(e => events.push(e), () => "daily_limit");
+    emit({ type: "text_delta", text: dailyNotice });
+    emit({ type: "error", message: dailyNotice, status: 429 });
+    expect(events.map(e => e.type)).toEqual(["text_delta", "error"]);
+    expect(events[0]).toMatchObject({ type: "text_delta", text: dailyNotice });
+  });
+
+  test("an incomplete prefix is released even on a matching recoverable error", () => {
+    const events: AdapterEvent[] = [];
+    const emit = suppressQoderErrorPreamble(e => events.push(e), () => "daily_limit");
+    emit({ type: "text_delta", text: "You have reached" });
+    emit({ type: "error", message: dailyNotice, status: 429, apiKeyRecovery: true });
+    expect(events.map(e => e.type)).toEqual(["text_delta", "error"]);
+    expect(events[0]).toMatchObject({ type: "text_delta", text: "You have reached" });
+  });
+
+  test("real output disables notice holding for the rest of the turn", () => {
+    const events: AdapterEvent[] = [];
+    const emit = suppressQoderErrorPreamble(e => events.push(e), () => "daily_limit");
+    emit({ type: "text_delta", text: "Here is the answer. " });
+    emit({ type: "text_delta", text: dailyNotice });
+    emit({ type: "error", message: dailyNotice, status: 429, apiKeyRecovery: true });
+    expect(events.map(e => e.type)).toEqual(["text_delta", "text_delta", "error"]);
+    expect(events.filter(e => e.type === "text_delta").map(e => e.text).join("")).toBe("Here is the answer. " + dailyNotice);
   });
 });

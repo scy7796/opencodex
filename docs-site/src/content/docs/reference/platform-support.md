@@ -57,7 +57,7 @@ without launching the Muse CLI. Add-account and reauthentication skip import.
 A failed, uncancelled device login can fall back to a manual key when the caller
 offers an input surface. Pasted keys use the same format and Model API validation
 as imported ones. Management login requires a dashboard session before either
-credential-acquisition path; see the [provider guide](/guides/providers/).
+credential-acquisition path; see the [provider guide](/guides/api-key-catalog/).
 
 The macOS Keychain prompt appears on the machine running the proxy, which may be
 separate from your dashboard browser. OpenCodex allows up to 120 seconds to approve
@@ -85,6 +85,10 @@ request reaches Meta because Muse accepts only `auto`. Other Responses
 destinations keep their existing tool-selection behavior.
 
 ## Windows notes
+
+The Node launcher's npm self-update requires Windows 10 or later with Job List
+process-creation attributes. If atomic process supervision is unavailable, it
+reports `EINSTALLJOIN` and does not start npm; update Windows before retrying.
 
 The Windows service can run under Task Scheduler or as a native WinSW service,
 and those are mutually exclusive. `ocx service repair` refuses to proceed when

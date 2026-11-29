@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import {
   existsSync,
@@ -21,13 +21,17 @@ import {
   gatherCodexCatalogCandidate,
   type CodexCatalogCandidate,
 } from "../../src/codex/convergence";
-import { CODEX_NATIVE_ALIAS_CATALOG_KIND, resetCatalogRuntimeStateForTests } from "../../src/codex/catalog";
+import { CODEX_NATIVE_ALIAS_CATALOG_KIND, gatherRoutedModels, resetCatalogRuntimeStateForTests } from "../../src/codex/catalog";
 import {
+  codexRuntimeStateEpoch,
+  loadPersistedCodexRuntime,
+  peekCodexRuntimeProcessCache,
   persistCodexRuntime,
   resetCodexRuntimeResolveCacheForTests,
   setCodexRuntimeResolveCacheForTests,
 } from "../../src/codex/runtime";
 import {
+  bundledCatalogCacheState,
   invalidateBundledCatalogCache,
   setBundledCatalogCacheForTests,
 } from "../../src/codex/catalog/bundled";
@@ -36,6 +40,7 @@ import {
   resolveCodexCoordinatorDatabasePath,
   resolveEffectiveUserIdentity,
 } from "../../src/codex/user-identity";
+import { clearModelCache, expireModelCache, getProviderDiscoveryStatus, getStaleCached } from "../../src/codex/model-cache";
 import { saveConfig } from "../../src/config";
 import { readConfigAdmissionSnapshot } from "../../src/config/diagnostics";
 import { handleManagementAPI } from "../../src/server/management-api";
@@ -156,6 +161,53 @@ test("generation drift rejects before every catalog target write", async () => {
   expect(manifest(codexHome)).toEqual(before);
 });
 
+test.each(["during gather", "after gather"] as const)("a newer 429 %s fences the catalog candidate", async timing => {
+  const name = "convergence-order";
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const upstream = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    async fetch(req) {
+      if (req.headers.get("authorization") === "Bearer fixture-new-key") return new Response(null, { status: 429 });
+      started.resolve();
+      await release.promise;
+      return Response.json({ data: [{ id: "superseded-catalog-row" }] });
+    },
+  });
+  const provider = {
+    adapter: "openai-chat", baseUrl: upstream.url.href, allowPrivateNetwork: true,
+    apiKey: "fixture-old-key", liveModels: true,
+  } satisfies OcxConfig["providers"][string];
+  const live = { ...config(), providers: { [name]: provider } };
+  saveConfig(live);
+  const before = manifest(codexHome);
+  const pending = gatherCodexCatalogCandidate(captureCatalogAdmissionSnapshot(live));
+  try {
+    await started.promise;
+    if (timing === "after gather") {
+      release.resolve();
+      await pending;
+      expect(expireModelCache(name)).toBe(true);
+    }
+    await gatherRoutedModels({ ...live, providers: { [name]: { ...provider, apiKey: "fixture-new-key" } } });
+    expect(getProviderDiscoveryStatus(name)).toEqual({ status: "failed", reason: "http", httpStatus: 429 });
+    release.resolve();
+    const gathered = await pending;
+    expect(gathered.kind).toBe("candidate");
+    if (gathered.kind !== "candidate") throw new Error(JSON.stringify(gathered));
+    expect(await commitCodexCatalogCandidate(gathered.candidate, 1_000)).toEqual({
+      kind: "stale", reason: "process-local",
+    });
+    expect(manifest(codexHome)).toEqual(before);
+    if (timing === "during gather") expect(getStaleCached(name)).toBeNull();
+  } finally {
+    release.resolve();
+    await pending;
+    upstream.stop(true);
+    clearModelCache(name);
+  }
+});
+
 test("a fresh identical candidate reports unchanged receipts and preserves artifacts", async () => {
   expect((await commitCodexCatalogCandidate(await candidate(), 1_000)).kind).toBe("committed");
   const gathered = await candidate();
@@ -208,6 +260,83 @@ test("used process-local authority drift rejects before every catalog target wri
   invalidateBundledCatalogCache();
   expect(await commitCodexCatalogCandidate(gathered, 1_000)).toEqual({ kind: "stale", reason: "process-local" });
   expect(existsSync(join(codexHome, "models_cache.json"))).toBe(false);
+});
+
+// No await or fake timers inside this scope: even a busy commit restores real time before yielding.
+function atObservedNow<T>(now: number, read: (restore: () => void) => T): T {
+  const clock = spyOn(Date, "now").mockReturnValue(now);
+  let restored = false;
+  const restore = () => { if (!restored) { restored = true; clock.mockRestore(); } };
+  try { return read(restore); } finally { restore(); }
+}
+
+function seedBoundaryRuntime(now: number) {
+  const runtime = { command: join(root, "observed-runtime"), version: "0.146.0", source: "environment" as const };
+  persistCodexRuntime(runtime);
+  atObservedNow(now, () => {
+    setCodexRuntimeResolveCacheForTests({ runtime, failures: [] });
+    setBundledCatalogCacheForTests(runtime, JSON.parse(sourceCatalog("bundled-boundary")) as never);
+  });
+  expect(loadPersistedCodexRuntime()?.command === runtime.command).toBe(true);
+  expect(loadPersistedCodexRuntime()?.selectedVersion).toBe(runtime.version);
+  return runtime;
+}
+
+test.each([14_999, 15_000])("adopted runtime memo at age %i preserves the convergence stale boundary", async age => {
+  const start = Date.now(); seedBoundaryRuntime(start);
+  const memo = atObservedNow(start + 14_999, () => peekCodexRuntimeProcessCache());
+  expect(memo.kind).toBe("available");
+  const epoch = codexRuntimeStateEpoch(), bundled = bundledCatalogCacheState();
+  // The real gather selects its process memo synchronously before its first await.
+  const gathered = await atObservedNow(start + 14_999, () => candidate());
+  expect(codexRuntimeStateEpoch()).toBe(epoch);
+  const before = manifest(codexHome);
+  let guardedInClockTurn = false;
+  // Zero deadline means one real synchronous acquisition attempt; busy is a failure, never a retry.
+  const result = await atObservedNow(start + age, restore => commitCodexCatalogCandidate(gathered, 0, {
+    beforeCommit: () => { guardedInClockTurn = Date.now() === start + age; restore(); return true; },
+  }));
+  expect(codexRuntimeStateEpoch()).toBe(epoch);
+  expect(bundledCatalogCacheState()).toEqual(bundled);
+  if (age === 14_999) {
+    expect(guardedInClockTurn).toBe(true);
+    expect(result.kind).toBe("committed");
+  } else {
+    expect(guardedInClockTurn).toBe(false);
+    expect(result).toEqual({ kind: "stale", reason: "process-local" });
+    expect(manifest(codexHome)).toEqual(before);
+  }
+});
+
+test("persisted runtime authority commits across memo expiry after a pre-admission reset", async () => {
+  const start = Date.now(); seedBoundaryRuntime(start);
+  const bundled = bundledCatalogCacheState();
+  resetCodexRuntimeResolveCacheForTests();
+  expect(atObservedNow(start + 14_999, () => peekCodexRuntimeProcessCache()).kind).toBe("unavailable");
+  const epoch = codexRuntimeStateEpoch();
+  const gathered = await atObservedNow(start + 14_999, () => candidate());
+  let guardedInClockTurn = false;
+  const result = await atObservedNow(start + 15_000, restore => commitCodexCatalogCandidate(gathered, 0, {
+    beforeCommit: () => { guardedInClockTurn = Date.now() === start + 15_000; restore(); return true; },
+  }));
+  expect(guardedInClockTurn).toBe(true);
+  expect(result.kind).toBe("committed");
+  expect(codexRuntimeStateEpoch()).toBe(epoch);
+  expect(bundledCatalogCacheState()).toEqual(bundled);
+});
+
+test("persisted runtime replacement after gather still refuses without catalog writes", async () => {
+  const start = Date.now(), runtime = seedBoundaryRuntime(start);
+  resetCodexRuntimeResolveCacheForTests();
+  const gathered = await atObservedNow(start + 14_999, () => candidate());
+  const before = manifest(codexHome);
+  persistCodexRuntime({ ...runtime, command: join(root, "replacement-runtime"), version: "0.147.0" });
+  expect(loadPersistedCodexRuntime()?.selectedVersion).toBe("0.147.0");
+  expect(await atObservedNow(start + 15_000, restore => commitCodexCatalogCandidate(gathered, 0, {
+    beforeCommit: () => { restore(); return true; },
+  })))
+    .toEqual({ kind: "stale", reason: "source-observation" });
+  expect(manifest(codexHome)).toEqual(before);
 });
 
 test("custom catalog runtime-support drift rejects before every catalog target write", async () => {
@@ -500,8 +629,9 @@ test("a failure cause never carries message text, paths or identifiers (#1784)",
 test("the route inventory retains every convergence path after separating subagent routes", () => {
   const counts = Object.fromEntries([
     ["provider-routes.ts", 8],
-    ["model-routes.ts", 15],
-    ["combo-routes.ts", 2],
+    ["model-routes.ts", 16],
+    // The durable revision conflict converges the catalog for adopted combos.
+    ["combo-routes.ts", 3],
     ["agent-settings-routes.ts", 1],
     ["subagent-model-routes.ts", 1],
   ].map(([file, expected]) => {
@@ -520,8 +650,8 @@ test("the route inventory retains every convergence path after separating subage
   }));
   expect(counts).toEqual({
     "provider-routes.ts": 8,
-    "model-routes.ts": 15,
-    "combo-routes.ts": 2,
+    "model-routes.ts": 16,
+    "combo-routes.ts": 3,
     "agent-settings-routes.ts": 1,
     "subagent-model-routes.ts": 1,
   });
@@ -538,9 +668,10 @@ test("both model-discovery write paths converge the Codex catalog", () => {
   expect(acknowledge.match(/await convergeCodexCatalog\(\)/g)?.length).toBe(1);
 });
 
-test("all three alias write routes converge the Codex catalog", () => {
+test("all four alias write routes converge the Codex catalog", () => {
   const source = readFileSync(repoPath("src", "server", "management", "model-routes.ts"), "utf8");
-  for (const marker of ["providerAliasMatch && req.method", "modelAliasMatch && req.method", 'url.pathname === "/api/default-aliases"']) {
+  // The fourth is the #7705 alias-template route: a template changes which aliases the catalog shows.
+  for (const marker of ["providerAliasMatch && req.method", "aliasTemplateMatch && req.method", "modelAliasMatch && req.method", 'url.pathname === "/api/default-aliases"']) {
     const start = source.indexOf(marker);
     expect(start).toBeGreaterThan(-1);
     expect(source.slice(start, source.indexOf("\n  if (", start + 1))).toContain("await convergeCodexCatalog()");

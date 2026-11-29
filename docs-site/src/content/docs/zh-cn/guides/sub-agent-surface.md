@@ -13,12 +13,13 @@ description: 控制 Codex 如何在所有模型上生成和管理子代理。
 
 | 模式 | Codex 获得什么 | 适合谁 |
 | --- | --- | --- |
-| **v1** | 经典的命名空间 `spawn_agent`、`send_input`、`resume_agent` 和 `close_agent` 工具。spawn 可以直接选择另一个模型。 | 需要在不同 provider 之间可靠委派的初学者，尤其是原生到路由子级。 |
-| **base**（默认） | 上游模型固定值：GPT-5.6 Sol/Terra 使用 v2，Luna 使用 v1，未固定的模型遵循 Codex 的 `multi_agent_v2` 功能开关。 | 大多数用户。它按 Codex 对每个模型预期的界面运行，而不是全局强制一种。 |
+| **v1**（全新安装的默认值） | 经典的命名空间 `spawn_agent`、`send_input`、`resume_agent` 和 `close_agent` 工具。spawn 可以直接选择另一个模型。 | 需要在不同 provider 之间可靠委派的初学者，尤其是原生到路由子级。 |
+| **base** | 上游模型固定值：GPT-5.6 Sol/Terra 使用 v2，Luna 使用 v1，未固定的模型遵循 Codex 的 `multi_agent_v2` 功能开关。 | 大多数用户。它按 Codex 对每个模型预期的界面运行，而不是全局强制一种。 |
 | **v2** | 扁平的 `spawn_agent`、`send_message`、`followup_task`、`interrupt_agent` 和 agent-list 工具，并支持并发会话。 | 想要更新的并发工作流，并理解模型继承以及下面加密任务限制的用户。 |
+| **v2-plaintext** | 为新会话固定 V2 目录项，关闭全局强制，并在规范的 ChatGPT 转发路径上以明文编译符合条件的任务消息。 | 明确接受明文任务可能被保留的用户；进入时需要确认。 |
 
 :::tip[不确定？]
-先从 **base** 开始。只有当跨 provider 委派必须可预测地工作时才选 **v1**。只有在你明确想让所有目录条目都使用更新的会话模型时，才强制使用 **v2**。
+先从全新安装的默认模式 **v1** 开始，以便跨 provider 委派可预测地工作。要遵循上游固定值，请选择 **base**。只有在你明确想让所有目录条目都使用更新的会话模型时，才强制使用 **v2**。
 :::
 
 ## 工作原理
@@ -28,10 +29,47 @@ description: 控制 Codex 如何在所有模型上生成和管理子代理。
 - **v1** 会把所有模型的 `multi_agent_version` 设为 `"v1"`。
 - **base** 会恢复上游固定值。未固定的条目会遵循原生 `multi_agent_v2` 功能开关。
 - **v2** 会把所有模型的 `multi_agent_version` 设为 `"v2"`；但启用 **让 ChatGPT 保持 v1** 时例外：ChatGPT 原生条目保持 `"v1"`，路由/组合条目仍为 `"v2"`。
+- **v2-plaintext** 为新会话将目录项固定为 `"v2"`，关闭全局 V2 强制并启用明文编译器。
 
 opencodex 会把这一点作为最后一步同时应用到实时的 `/v1/models` 目录和同步到磁盘的目录。因此，模式更改会一致影响新建的 App、CLI 和 TUI 会话。
 
 对于 v2 roster，资格有三种状态：标记为 `"v2"` 的条目、显式设为 `null` 的条目，或者没有 `multi_agent_version` 字段的条目。真正的 `"v1"` 固定值会被排除，因为它说明该模型属于另一种协作界面。
+
+## `spawn_agent` 列出哪些模型
+
+Codex 在 `spawn_agent` 工具描述中最多列出五个模型，并由 Codex 自己挑选：它把选择器中可见的目录行按 `priority` 升序排序，取前五个。**Subagents** 页面上的 roster（`subagentModels`）只能通过按 roster 顺序为其中的模型分配最低的 priority（没有账号选择器时为 `0` 到 `4`）来影响这份列表，不会把列表限制在 roster 之内。
+
+如果只设置一到四个模型，Codex 会按 priority 用接下来的行填满剩余位置。这些行不是你选的，仪表板也不会显示是哪些模型。具体是哪些行取决于目录：
+
+| 目录 | 填补剩余位置的行 |
+| --- | --- |
+| 没有 Codex 账号选择器 | 其他路由的 `provider/model` 行。它们的 priority 都是 `5`，因此按 provider 名称、再按模型 id 的字母顺序排列。未设置的原生 GPT 行的 priority 不低于 `100` 加上已设置 id 的数量，因此排在后面。 |
+| 有 Codex 账号选择器 | 账号限定的原生行（`<selector>/<native-model>`），紧跟在已设置的行之后。未设置的路由行移到 priority `1005`，排在它们之后。 |
+
+例如，没有账号选择器且 roster 如下时：
+
+```json
+{ "subagentModels": ["xai/grok-4.5", "anthropic/claude-sonnet-5"] }
+```
+
+| 位置 | 模型 | Priority | 原因 |
+| ---: | --- | ---: | --- |
+| 1 | `xai/grok-4.5` | `0` | roster 第一项 |
+| 2 | `anthropic/claude-sonnet-5` | `1` | roster 第二项 |
+| 3 | `deepseek/deepseek-v4-flash` | `5` | 按字母顺序第一个剩余的路由行 |
+| 4 | `google/gemini-3-pro` | `5` | 下一个路由行 |
+| 5 | `moonshot/kimi-k3` | `5` | 下一个路由行 |
+| 6+ | `zai/glm-5.2`，然后是原生 GPT 行 | `5`，然后是 `102 + sourcePriority` | 不在前五之内 |
+
+roster 为空时，opencodex 不固定任何行，前五个按目录原有的 priority 决定。
+
+被填补的位置和普通列出的模型一样，主代理可能会选用它们。这份列表也不是允许列表：主代理写出确切名称时，Codex 也接受前五之外的目录模型。要控制 Codex 列出的模型：
+
+- 设置五个模型。roster 满了就没有可填补的位置。
+- 对于永远不想被提供的模型，将其禁用，或不放进其 provider 的 `selectedModels`。被禁用或未选中的模型会离开选择器，不会填补位置。
+- `modelPickerOrder` 会改变 Codex 排序所用的 priority。只含路由行的列表会把列出的未设置行移到 `1000` 及以上，因此未列出的路由行会先填补位置。包含裸原生 id 的列表会对整个选择器排序（包括已设置的行）：列出的行排在前面，先于任何未列出的行占据列出位置。参见 [Model ordering](/guides/model-ordering/)。
+
+在 v2 上，Codex 会在取前五个之前跳过固定为 `"disabled"` 的行；其余机制相同。opencodex 的 v2 指引 roster（`{{roster}}`）只列出位于前五之内的已配置 roster 模型，因此填补的模型只出现在 Codex 的工具描述中，不会出现在 opencodex 指引里。Codex 在会话开始时读取目录，因此 roster 的更改从新会话开始生效。
 
 ## 委派模型与推理强度
 
@@ -147,6 +185,8 @@ curl -X PUT http://localhost:10100/api/injection-model \
   -d '{"model":"anthropic/claude-sonnet-5","effort":"xhigh"}'
 ```
 
+首次通过 `PUT /api/v2` 进入 `v2-plaintext` 时，必须同时提交 `plaintextAgentMessagesAcknowledged: true`；仪表板会要求用户确认，CLI 则使用 `ocx v2 mode v2-plaintext --acknowledge-plaintext-agent-messages`。
+
 ## FAQ
 
 ### 选择委派模型会强制 Codex spawn 它吗？
@@ -161,9 +201,13 @@ curl -X PUT http://localhost:10100/api/injection-model \
 
 它可能在 picker 中被隐藏、超出了五个模型的显示上限、从目录中缺失，或者被固定到 v1。`"v2"`、`null` 或缺失的界面值都可以；真正的 `"v1"` 固定值不可以。
 
+### 为什么 `spawn_agent` 列出了我没有设置的模型？
+
+Codex 按 priority 从目录中填充最多五个列出位置。设置的模型少于五个时，接下来的行会占据剩余位置。参见上文“`spawn_agent` 列出哪些模型”一节。
+
 ### 模式更改会影响正在运行的会话吗？
 
-不会。更改模式后请启动一个新的 Codex 会话。如果长时间运行的 App host 仍然显示旧的目录状态，请运行 `ocx sync` 并重启那个 Codex 界面。
+目录固定值只影响新会话，已有会话保留其界面。但明文编译器遵循当前设置，也会影响已有 V2 会话后续符合条件的请求。要使用新的目录固定值，请启动新的 Codex 会话；如果长时间运行的 App host 仍显示旧目录状态，请运行 `ocx sync` 并重启该界面。
 
 ### 推理强度
 
@@ -173,7 +217,7 @@ curl -X PUT http://localhost:10100/api/injection-model \
 
 模型上下文上限与子代理模式无关。请在 Models 页面配置它；原生 OpenAI 模型会保留其真实的上下文窗口。
 
-新配置不会写入实验性的 `plaintextV2AgentMessages` 字段，只有显式设置为 `true` 才会启用。
+新配置不会写入实验性的 `plaintextV2AgentMessages` 字段；显式设置为 `true` 或选择 `v2-plaintext` 模式均会启用编译器。该模式为新会话选择 V2 并关闭全局强制，不覆盖独立字段。编译器遵循当前设置，也影响已有 V2 会话的后续符合条件的请求；已有密文不会被解密，已保存的历史不会被改写，禁用不会删除已保留的副本。
 调用方必须使用 Responses 格式，最终目标必须采用 `adapter: "openai-responses"`、
 `authMode: "forward"` 和准确的基础地址 `https://chatgpt.com/backend-api/codex`。OpenAI API key
 provider、自定义兼容网关、最终发往其他 provider 的请求，以及非 Responses 调用都不会被改写。

@@ -1,3 +1,5 @@
+import { messagesRolePresentation } from "../lib/messages-error-body";
+import { CLAUDE_CONTEXT_OVERFLOW_MESSAGE, markProxyError } from "../lib/client-error-body";
 /**
  * Claude Code inbound: Anthropic Messages API request -> internal /v1/responses body.
  *
@@ -11,6 +13,7 @@
  */
 import type { OcxClaudeCodeConfig } from "../types";
 import { createHash } from "node:crypto";
+import { claudeSessionUserId } from "../server/request-log-conversation";
 
 export { AnthropicRequestError, DesktopModelMappingUnavailableError } from "./inbound-records";
 export { resolveInboundModel, effortForThinkingBudget, effortFromOutputConfig, extractOcxRouteDirective, extractOcxEffortDirective } from "./inbound-model-options";
@@ -21,6 +24,7 @@ import { stabilizeClaudeInstructionsForPromptCache } from "./inbound-cache-stabi
 import { decodeReasoningEnvelope, encodeReasoningEnvelope, OCX_REASONING_PREFIX } from "../responses/reasoning-envelope";
 import { inlineDocumentMarker } from "../responses/inline-document";
 import { createTranslatorBudget, type TranslatorBudget } from "../lib/translator-budget";
+import { collectAnthropicCacheTtls } from "../adapters/anthropic/cache-retention";
 
 
 
@@ -33,9 +37,9 @@ export function anthropicImageBlockUrl(block: Rec): string | null {
   const source = block.source;
   if (!isRec(source)) return null;
   if (source.type === "file") {
-    throw new AnthropicRequestError(
+    throw markProxyError(new AnthropicRequestError(
       "File-backed images require native Anthropic passthrough; use base64 or URL images on translated routes.",
-    );
+    ));
   }
   if (source.type === "base64" && typeof source.data === "string") {
     const media = typeof source.media_type === "string" ? source.media_type : "image/png";
@@ -273,7 +277,7 @@ function userMessageToItems(content: unknown, input: Rec[], elide: SkillElisionC
         pushUserMessage(input, pending);
         pending = [];
         if (typeof raw.tool_use_id !== "string" || raw.tool_use_id.length === 0) {
-          throw new AnthropicRequestError("tool_result requires tool_use_id");
+          throw markProxyError(new AnthropicRequestError("tool_result requires tool_use_id"));
         }
         input.push({
           type: "function_call_output",
@@ -318,7 +322,7 @@ function assistantMessageToItems(content: unknown, input: Rec[], budget: Transla
       case "tool_use": {
         flush();
         if (typeof raw.id !== "string" || raw.id.length === 0 || typeof raw.name !== "string" || raw.name.length === 0) {
-          throw new AnthropicRequestError("tool_use requires id and name");
+          throw markProxyError(new AnthropicRequestError("tool_use requires id and name"));
         }
         input.push({ type: "function_call", call_id: raw.id, name: raw.name, arguments: JSON.stringify(raw.input ?? {}) });
         break;
@@ -329,8 +333,8 @@ function assistantMessageToItems(content: unknown, input: Rec[], budget: Transla
         const signature = typeof raw.signature === "string" ? raw.signature : "";
         if (signature.startsWith(OCX_REASONING_PREFIX)) {
           const owned = decodeReasoningEnvelope(signature, budget);
-          if (!owned) throw new AnthropicRequestError("malformed ocxr1 reasoning signature");
-          if (Object.hasOwn(owned, "sig")) throw new AnthropicRequestError("OpenCodex reasoning continuity cannot be replayed as an Anthropic signature");
+          if (!owned) throw markProxyError(new AnthropicRequestError("malformed ocxr1 reasoning signature"));
+          if (Object.hasOwn(owned, "sig")) throw markProxyError(new AnthropicRequestError("OpenCodex reasoning continuity cannot be replayed as an Anthropic signature"));
           if (owned.nat) {
             // The provider's own blob goes back only to the model that minted it; any other
             // model gets the visible text alone, as before this envelope field existed.
@@ -390,34 +394,19 @@ export type ClaudeCacheKeySource = "metadata" | "system" | null;
 /**
  * The translated lane places its own prompt-cache breakpoints, so the caller's are dropped;
  * their TTL is the one thing worth keeping. When every caller breakpoint asks for `ttl: "1h"`
- * (Claude Code on a subscription marks them so) this maps to `cacheRetention: "long"`. A mixed
- * caller (1h prefix, 5m tail) stays on the default: "long" also makes the moving per-turn
- * breakpoint 1h, which bills writes the caller asked to keep at the 5m rate at the 1h rate.
- * Read out of body: the Responses body has no field for it.
+ * (Claude Code on a subscription marks them so) this maps to `cacheRetention: "long"`. A caller
+ * that pins any breakpoint to an explicit non-1h TTL ("5m") maps to "short": "long" would also
+ * make the moving per-turn breakpoint 1h and bill writes the caller asked to keep at 5m at the
+ * 1h rate. Breakpoints without a TTL express no preference, so they fall through to the
+ * destination default (1h on first-party Anthropic). Read out of body: the Responses body has
+ * no field for it.
  */
-export function callerCacheRetention(raw: unknown): "long" | undefined {
-  if (!isRec(raw)) return undefined;
+export function callerCacheRetention(raw: unknown): "long" | "short" | undefined {
   // Top-level automatic caching is a breakpoint too, and content blocks nest (tool_result,
-  // search_result, document sources), so every block container is walked. Tool inputs and
-  // schemas are caller data, not blocks: a `cache_control` key there is not a breakpoint.
-  const ttls: unknown[] = [];
-  const visit = (node: unknown, depth: number): void => {
-    if (depth > 16) return;
-    if (Array.isArray(node)) { for (const item of node) visit(item, depth + 1); return; }
-    if (!isRec(node)) return;
-    if (isRec(node.cache_control)) ttls.push(node.cache_control.ttl);
-    for (const [key, value] of Object.entries(node)) {
-      if (key !== "cache_control" && key !== "input" && key !== "input_schema"
-        && (Array.isArray(value) || isRec(value))) visit(value, depth + 1);
-    }
-  };
-  if (isRec(raw.cache_control)) ttls.push(raw.cache_control.ttl);
-  visit(raw.system, 0);
-  visit(raw.tools, 0);
-  visit(raw.messages, 0);
-  return ttls.length > 0 && ttls.every(ttl => ttl === "1h")
-    ? "long"
-    : undefined;
+  // search_result, document sources), so every block container is walked.
+  const ttls = collectAnthropicCacheTtls(raw);
+  if (ttls.some(ttl => ttl !== undefined && ttl !== "1h")) return "short";
+  return ttls.length > 0 && ttls.every(ttl => ttl === "1h") ? "long" : undefined;
 }
 
 export interface ClaudeInboundTranslation {
@@ -470,7 +459,7 @@ function translateAnthropicRequest(
     names: blockedNames,
   };
   for (const msg of raw.messages) {
-    if (!isRec(msg)) throw new AnthropicRequestError("each message must be an object");
+    if (!isRec(msg)) throw markProxyError(new AnthropicRequestError("each message must be an object"));
     if (msg.role === "user") userMessageToItems(msg.content, input, elide);
     else if (msg.role === "assistant") assistantMessageToItems(msg.content, input, budget, raw.model, nativeReasoningReplay);
     else if (msg.role === "system") {
@@ -482,7 +471,11 @@ function translateAnthropicRequest(
         input.push({ type: "message", role: "developer", content: [{ type: "input_text", text }] });
       }
     }
-    else throw new AnthropicRequestError(`unsupported message role: ${String(msg.role)}`);
+    else {
+      const role = messagesRolePresentation(msg.role);
+      if (role.coercionFailed) throw markProxyError(new TypeError("unsupported message role: unsupported"));
+      throw markProxyError(new AnthropicRequestError(role.overflow ? CLAUDE_CONTEXT_OVERFLOW_MESSAGE : "unsupported message role: unsupported"));
+    }
   }
 
   const body: Rec = {
@@ -509,12 +502,12 @@ function translateAnthropicRequest(
 }
 
 function assertAnthropicRequestShape(raw: unknown): asserts raw is Rec & { model: string; messages: unknown[] } {
-  if (!isRec(raw)) throw new AnthropicRequestError("request body must be a JSON object");
+  if (!isRec(raw)) throw markProxyError(new AnthropicRequestError("request body must be a JSON object"));
   if (typeof raw.model !== "string" || raw.model.length === 0) {
-    throw new AnthropicRequestError("model is required");
+    throw markProxyError(new AnthropicRequestError("model is required"));
   }
   if (!Array.isArray(raw.messages) || raw.messages.length === 0) {
-    throw new AnthropicRequestError("messages must be a non-empty array");
+    throw markProxyError(new AnthropicRequestError("messages must be a non-empty array"));
   }
 }
 
@@ -606,8 +599,10 @@ function applyAnthropicSettings(
     // their session id; without it consecutive /v1/messages turns reported
     // cached_tokens: 0 on the ChatGPT backend — devlog 090). Claude Code's
     // metadata.user_id embeds the session uuid, so hashing it yields a stable
-    // per-session key with a bounded length/charset.
-    body.prompt_cache_key = userIdHash.slice(0, 32);
+    // per-session key with a bounded length/charset. Remote Claude Code adds a per-turn
+    // attribution token (`tk`) to that blob; it is dropped, as Claude Code itself drops it,
+    // so every turn of one session keeps one key.
+    body.prompt_cache_key = createHash("sha256").update(claudeSessionUserId(raw.metadata.user_id)).digest("hex").slice(0, 32);
     cacheKeySource = "metadata";
   } else if (typeof cacheSystem === "string" || cacheSystem.length > 0) {
     // Claude Desktop sends no metadata.user_id (H1, devlog 130): without any key the
@@ -645,9 +640,10 @@ function applyAnthropicSettings(
     // think by default, omission means thinking is ON, sharing the caller's max_tokens (#545).
     // `none` is the effort disable sentinel. It is not a valid OpenAI summary
     // value, so do not attach the similarly named internal catalog sentinel.
-    body.reasoning = { effort: "none" };
+    body.reasoning = { effort: "none", enabled: false };
   } else if (isRec(thinking) || outputConfigEffort !== undefined) {
     const reasoning: Rec = { summary: isRec(thinking) && thinking.display === "omitted" ? "none" : "auto" };
+    if (isRec(thinking) && thinking.type === "enabled") reasoning.enabled = true;
     if (outputConfigEffort !== undefined) {
       // Adaptive wire: /effort arrives as output_config.effort (devlog 080).
       reasoning.effort = outputConfigEffort;

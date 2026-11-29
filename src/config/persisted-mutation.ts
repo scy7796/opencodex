@@ -1,5 +1,5 @@
 import type { OcxConfig } from "../types";
-import { projectCustomModelCatalogMigration } from "../codex/custom-model-catalog-migration";
+import { projectPersistedConfigMigrations } from "./persisted-projections";
 import { readConfigFileSnapshot, type ConfigFileSnapshot } from "./diagnostics";
 import { bumpGenerationForCooperatingConfigWrite, withConfigMutationLockSync } from "./mutation-lock";
 import { persistConfigUnlocked } from "./persist-unlocked";
@@ -16,6 +16,13 @@ export type PersistedConfigMutationOutcome<T> =
 
 const CONFIG_MUTATION_MAX_REBASE_ATTEMPTS = 3;
 let persistedConfigMutationBeforeCommitForTests: (() => void) | null = null;
+
+/** Re-read authority inside ACL admission without starting another optional hardening flight. */
+export function readConfigForAdmittedMutation(): OcxConfig {
+  const { diagnostics } = readConfigFileSnapshot();
+  if (diagnostics.source !== "file") throw new Error("config_unavailable");
+  return diagnostics.config;
+}
 
 /** Test-only one-shot seam: inject a competing mutation after the first decision, before freshness revalidation. */
 export function setPersistedConfigMutationBeforeCommitForTests(hook: (() => void) | null): void {
@@ -82,7 +89,7 @@ export function mutatePersistedConfig<T>(
         continue;
       }
 
-      const projected = projectCustomModelCatalogMigration(
+      const projected = projectPersistedConfigMigrations(
         commitBase.diagnostics.config,
         projectConfigRebaseProvenance(confirmedConfig),
       );

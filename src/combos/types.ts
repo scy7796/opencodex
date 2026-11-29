@@ -1,6 +1,13 @@
+import { normalizeJevQuotaTiers, type ResolvedJevQuotaTiers } from "./jev-quota-config";
+import {
+  JEV_SESSION_PIN_TTL_MAX_MS,
+  JEV_SESSION_PIN_TTL_MIN_MS,
+  normalizeJevSessionPin,
+  type JevSessionPinConfig,
+} from "./jev-session-pin-config";
 import { isCodexReasoningEffort, isDeclaredReasoningEffort } from "../reasoning-effort";
 import { SUPPORTED_NATIVE_OPENAI_SLUGS } from "../codex/catalog/native-models";
-import type { OcxComboConfig, OcxComboCooldownWaitPolicy, OcxComboDefaultEffort, OcxComboDefaultEffortMode, OcxComboReasoningEffortMode, OcxComboStrategy, OcxComboTarget, OcxProviderConfig } from "../types";
+import type { OcxComboCapabilityPolicy, OcxComboConfig, OcxComboCooldownWaitPolicy, OcxComboDefaultEffort, OcxComboDefaultEffortMode, OcxComboJevEffortMode, OcxComboOnUnservable, OcxComboReasoningEffortMode, OcxComboStrategy, OcxComboTarget, OcxProviderConfig } from "../types";
 import { COMBO_NAMESPACE, isValidComboId, resolveComboId, targetKey } from "./identifiers";
 import {
   CANONICAL_JEV_DECISION_PROVIDER,
@@ -10,6 +17,7 @@ import {
 } from "./jev-decision-contract";
 
 export const COMBO_DEFAULT_WAIT_FOR_COOLDOWN_MS = 0;
+export const COMBO_DEFAULT_COOLDOWN_REPROBE_INTERVAL_MS = 300_000;
 export const JEV_MAX_CANDIDATE_FIELD_CHARS = 512;
 export {
   JEV_DECISION_TIMEOUT_DEFAULT_MS,
@@ -47,12 +55,15 @@ export interface NormalizedComboTarget {
 }
 
 export interface NormalizedComboConfig {
+  quotaOnlyFallback?: true;
+  preserveFallbackModel?: true;
   /** Operator consent, effective only on a loopback-only proxy. */
   allowMeteredTargets?: boolean;
   strategy: OcxComboStrategy;
   stickyLimit: number;
   cooldownMs?: number;
   waitForCooldownMs: number;
+  cooldownReprobe?: { enabled: true; intervalMs: number };
   /** `before-last-resort` defers lastResort targets while a normal one can be waited out (#5691). */
   cooldownWaitPolicy: OcxComboCooldownWaitPolicy | null;
   defaultEffort: OcxComboDefaultEffort | null;
@@ -60,6 +71,19 @@ export interface NormalizedComboConfig {
   defaultEffortMode: OcxComboDefaultEffortMode;
   /** Picker-ladder derivation policy; `strict` preserves the legacy intersection rule. */
   reasoningEffortMode: OcxComboReasoningEffortMode;
+  /**
+   * Who owns the wire effort on a JEV combo.
+   *
+   * `decide` (default) applies the decision's effort and lets it override the caller.
+   * `client` keeps the decision's target choice but leaves effort to the caller and the
+   * target ladder, so a provider that must hold one tier to keep its prompt cache warm
+   * (for example one whose effort swaps the upstream model id) is never re-tiered.
+   */
+  jevEffortMode: OcxComboJevEffortMode;
+  /** Catalog derivation and per-request member filtering; absent means `intersection`, the legacy rule. */
+  capabilityPolicy?: Extract<OcxComboCapabilityPolicy, "union">;
+  /** `union` only: what to do when no member can serve the request; absent means `degrade`. */
+  onUnservable?: Extract<OcxComboOnUnservable, "reject">;
   /** Disable image input; `auto` preserves the intersection derived from all targets. */
   imageInput: "auto" | "disabled";
   /** Trimmed public alias, or null when the combo keeps the default `combo/<id>` slug. */
@@ -68,12 +92,18 @@ export interface NormalizedComboConfig {
   nativeAlias: boolean;
   /** Display-only label for the catalog row, or null when unset. */
   displayName: string | null;
+  /** Display-only catalog row description; absent keeps the generated text (#7229). */
+  description?: string;
   /** JEV decision service provider id; absent means the canonical `jev` service. */
   decisionProvider?: string;
   /** Ordinary inference route used for JEV decisions. */
   decisionModel?: string;
   /** JEV decision deadline override; absent keeps the default four-second deadline. */
   decisionTimeoutMs?: number;
+  decisionQuotaSignals?: boolean;
+  decisionQuotaTiers?: ResolvedJevQuotaTiers;
+  /** JEV only, opt-in: keep a session on the target JEV chose for it (#7525). */
+  sessionPin?: JevSessionPinConfig;
   targets: NormalizedComboTarget[];
 }
 
@@ -137,6 +167,7 @@ export interface ComboValidationOptions {
   excludeComboId?: string;
 }
 
+/** Validate a raw combo definition against the configured providers and return every issue found, without mutating the input. */
 export function comboConfigIssues(
   id: string,
   raw: unknown,
@@ -168,6 +199,14 @@ export function comboConfigIssues(
   }
 
   const body = raw as Record<string, unknown>;
+  for (const setting of ["quotaOnlyFallback", "preserveFallbackModel"] as const) {
+    const value = body[setting];
+    if (value !== undefined && typeof value !== "boolean") {
+      issues.push({ path: [setting], message: `${setting} must be a boolean` });
+    } else if (value === true && body.strategy !== undefined && body.strategy !== "failover") {
+      issues.push({ path: [setting], message: `${setting} requires the failover strategy` });
+    }
+  }
   if (body.allowMeteredTargets !== undefined && typeof body.allowMeteredTargets !== "boolean") {
     issues.push({ path: ["allowMeteredTargets"], message: "allowMeteredTargets must be a boolean" });
   }
@@ -208,6 +247,24 @@ export function comboConfigIssues(
       || body.waitForCooldownMs > 600_000)) {
     issues.push({ path: ["waitForCooldownMs"], message: "waitForCooldownMs must be an integer from 0 to 600000" });
   }
+  if (body.cooldownReprobe !== undefined) {
+    const value = body.cooldownReprobe;
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      issues.push({ path: ["cooldownReprobe"], message: "cooldownReprobe must be an object" });
+    } else {
+      const reprobe = value as Record<string, unknown>;
+      if (typeof reprobe.enabled !== "boolean") {
+        issues.push({ path: ["cooldownReprobe", "enabled"], message: "cooldownReprobe.enabled must be a boolean" });
+      }
+      if (reprobe.intervalMs !== undefined && (typeof reprobe.intervalMs !== "number"
+        || !Number.isSafeInteger(reprobe.intervalMs) || reprobe.intervalMs < 1000 || reprobe.intervalMs > 86_400_000)) {
+        issues.push({ path: ["cooldownReprobe", "intervalMs"], message: "cooldownReprobe.intervalMs must be an integer from 1000 to 86400000" });
+      }
+      if (Object.keys(reprobe).some(key => key !== "enabled" && key !== "intervalMs")) {
+        issues.push({ path: ["cooldownReprobe"], message: "cooldownReprobe supports only enabled and intervalMs" });
+      }
+    }
+  }
   if (body.cooldownWaitPolicy !== undefined && body.cooldownWaitPolicy !== null
     && body.cooldownWaitPolicy !== "before-last-resort") {
     issues.push({
@@ -238,6 +295,16 @@ export function comboConfigIssues(
       message: "defaultEffort is required when defaultEffortMode is force",
     });
   }
+  if (body.jevEffortMode !== undefined
+    && body.jevEffortMode !== "decide"
+    && body.jevEffortMode !== "client") {
+    issues.push({
+      path: ["jevEffortMode"],
+      message: 'jevEffortMode must be "decide" or "client"',
+    });
+  } else if (body.jevEffortMode === "client" && body.strategy !== "jev") {
+    issues.push({ path: ["jevEffortMode"], message: 'jevEffortMode "client" is only valid with strategy "jev"' });
+  }
   if (body.imageInput !== undefined && body.imageInput !== "auto" && body.imageInput !== "disabled") {
     issues.push({ path: ["imageInput"], message: 'imageInput must be "auto" or "disabled"' });
   }
@@ -248,6 +315,12 @@ export function comboConfigIssues(
       path: ["reasoningEffortMode"],
       message: 'reasoningEffortMode must be "strict" or "adaptive"',
     });
+  }
+  if (body.capabilityPolicy !== undefined && body.capabilityPolicy !== "intersection" && body.capabilityPolicy !== "union") {
+    issues.push({ path: ["capabilityPolicy"], message: 'capabilityPolicy must be "intersection" or "union"' });
+  }
+  if (body.onUnservable !== undefined && body.onUnservable !== "degrade" && body.onUnservable !== "reject") {
+    issues.push({ path: ["onUnservable"], message: 'onUnservable must be "degrade" or "reject"' });
   }
 
   if (body.alias !== undefined) {
@@ -277,6 +350,16 @@ export function comboConfigIssues(
       });
     }
   }
+  if (body.description !== undefined) {
+    if (typeof body.description !== "string") {
+      issues.push({ path: ["description"], message: "description must be a string" });
+    } else if (body.description.trim().length > 128 || /\p{Cc}/u.test(body.description)) {
+      issues.push({
+        path: ["description"],
+        message: "description must be at most 128 characters and contain no control characters",
+      });
+    }
+  }
   const alias = typeof body.alias === "string" ? body.alias.trim() : "";
   const nativeAlias = body.nativeAlias === true;
   if (nativeAlias && !SUPPORTED_NATIVE_OPENAI_SLUGS.has(alias)) {
@@ -287,6 +370,22 @@ export function comboConfigIssues(
   }
   if (nativeAlias && (typeof body.displayName !== "string" || body.displayName.trim().length === 0)) {
     issues.push({ path: ["displayName"], message: "displayName is required for native aliases" });
+  }
+  for (const field of ["decisionQuotaSignals", "decisionQuotaTiers"] as const) {
+    if (body[field] === undefined || body[field] === null) continue;
+    if (body.strategy !== "jev") issues.push({ path: [field], message: `${field} is only valid with strategy "jev"` });
+    if (field === "decisionQuotaSignals" ? typeof body[field] !== "boolean" : !normalizeJevQuotaTiers(body[field]))
+      issues.push({ path: [field], message: field === "decisionQuotaSignals" ? "decisionQuotaSignals must be a boolean" : "decisionQuotaTiers must contain finite 0..100 strictly ascending thresholds" });
+  }
+  if (body.sessionPin !== undefined && body.sessionPin !== null) {
+    if (body.strategy !== "jev") {
+      issues.push({ path: ["sessionPin"], message: 'sessionPin is only valid with strategy "jev"' });
+    } else if (!normalizeJevSessionPin(body.sessionPin)) {
+      issues.push({
+        path: ["sessionPin"],
+        message: `sessionPin must be { "ttlMs": <integer from ${JEV_SESSION_PIN_TTL_MIN_MS} to ${JEV_SESSION_PIN_TTL_MAX_MS}> }`,
+      });
+    }
   }
   if (body.decisionProvider !== undefined && body.decisionProvider !== null) {
     const decisionProvider = typeof body.decisionProvider === "string" ? body.decisionProvider.trim() : "";
@@ -480,9 +579,11 @@ export function comboConfigError(
   return comboConfigIssues(id, raw, providers, options)[0]?.message ?? null;
 }
 
+/** Normalize a validated combo definition into its canonical form: trimmed strings, defaults and the opt-in quota signal fields. */
 export function normalizeComboConfig(raw: OcxComboConfig): NormalizedComboConfig {
   const alias = typeof raw.alias === "string" ? raw.alias.trim() : "";
   const displayName = typeof raw.displayName === "string" ? raw.displayName.trim() : "";
+  const description = typeof raw.description === "string" ? raw.description.trim() : "";
   const decisionProvider = typeof raw.decisionProvider === "string" ? raw.decisionProvider.trim() : "";
   const decisionModel = typeof raw.decisionModel === "string" ? raw.decisionModel.trim() : "";
   const defaultEffort = typeof raw.defaultEffort === "string" && isCodexReasoningEffort(raw.defaultEffort)
@@ -490,22 +591,36 @@ export function normalizeComboConfig(raw: OcxComboConfig): NormalizedComboConfig
     : null;
   return {
     strategy: raw.strategy ?? "failover",
+    ...((raw.strategy ?? "failover") === "failover" && raw.quotaOnlyFallback === true ? { quotaOnlyFallback: true as const } : {}),
+    ...((raw.strategy ?? "failover") === "failover" && raw.preserveFallbackModel === true ? { preserveFallbackModel: true as const } : {}),
     ...(raw.allowMeteredTargets === true ? { allowMeteredTargets: true } : {}),
     stickyLimit: raw.stickyLimit ?? 1,
     cooldownMs: raw.cooldownMs,
+    ...(raw.cooldownReprobe?.enabled === true ? { cooldownReprobe: {
+      enabled: true as const,
+      intervalMs: raw.cooldownReprobe.intervalMs ?? COMBO_DEFAULT_COOLDOWN_REPROBE_INTERVAL_MS,
+    } } : {}),
     waitForCooldownMs: raw.waitForCooldownMs ?? COMBO_DEFAULT_WAIT_FOR_COOLDOWN_MS,
     cooldownWaitPolicy: raw.cooldownWaitPolicy === "before-last-resort" ? "before-last-resort" : null,
     defaultEffort,
     defaultEffortMode: raw.defaultEffortMode === "force" && defaultEffort !== null ? "force" : "fallback",
     reasoningEffortMode: raw.reasoningEffortMode === "adaptive" ? "adaptive" : "strict",
+    jevEffortMode: raw.jevEffortMode === "client" ? "client" : "decide",
+    // Sparse like `allowMeteredTargets`: the default shape stays exactly what it was before the policy existed.
+    ...(raw.capabilityPolicy === "union" ? { capabilityPolicy: "union" as const } : {}),
+    ...(raw.onUnservable === "reject" ? { onUnservable: "reject" as const } : {}),
     imageInput: raw.imageInput === "disabled" ? "disabled" : "auto",
     alias: alias || null,
     nativeAlias: raw.nativeAlias === true,
     displayName: displayName || null,
+    ...(description ? { description } : {}),
     // Explicit "jev" is the default and stays sparse.
     ...(decisionProvider && decisionProvider !== CANONICAL_JEV_DECISION_PROVIDER ? { decisionProvider } : {}),
     ...(decisionModel ? { decisionModel } : {}),
     ...(typeof raw.decisionTimeoutMs === "number" ? { decisionTimeoutMs: raw.decisionTimeoutMs } : {}),
+    ...(raw.strategy === "jev" && raw.decisionQuotaSignals === true ? { decisionQuotaSignals: true } : {}),
+    ...(raw.strategy === "jev" && normalizeJevQuotaTiers(raw.decisionQuotaTiers) ? { decisionQuotaTiers: normalizeJevQuotaTiers(raw.decisionQuotaTiers)! } : {}),
+    ...(raw.strategy === "jev" && normalizeJevSessionPin(raw.sessionPin) ? { sessionPin: normalizeJevSessionPin(raw.sessionPin)! } : {}),
     targets: raw.targets.map(target => ({
       provider: target.provider.trim(),
       model: target.model.trim(),

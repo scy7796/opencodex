@@ -50,15 +50,19 @@ describe("update-job restart avoids the shell-less .cmd EINVAL (Windows, bun/sou
     // update — the common Windows path — with a stale service it could have refreshed.
     expect(src).toContain('process.env.OCX_SERVICE === "1" && refreshRegisters');
     expect(src).toContain('const refreshRegisters = (svcArgs ?? []).includes("install")');
-    // Native WinSW installs must stop via stopWinswService, not Task Scheduler /end only.
-    expect(src).toContain("readServiceBackend");
-    expect(src).toContain("stopWinswService");
-    // The wrapper-killer script (and its self-exclusion) moved to the shared
-    // lib/windows-service-wrappers so the updater and the service teardown path
-    // cannot drift apart again. Follow the invariant to where it lives; the
-    // matching rules themselves are covered by windows-service-wrappers.test.ts.
-    expect(src).toContain("killWindowsSchedulerWrappers");
-    expect(read("src/lib/windows-service-wrappers.ts")).toContain("$_.ProcessId -eq $PID");
+    // Follow the extracted teardown helper through its import and restart call sites. Since
+    // #7771 every call site gets a return path: a service that is not proven stopped aborts.
+    expect(src).toContain('import { stopWindowsServiceForRestart, WINDOWS_SERVICE_STOP_ABORT } from "./job-windows-restart"');
+    expect(src.split("await (io.stopServiceWrappersFn ?? stopWindowsServiceForRestart)(homePolicy.authorizeMutation) === false) return windowsServiceStopAborted(job);").length - 1).toBe(3);
+    const restart = read("src/update/job-windows-restart.ts");
+    expect(restart).toContain("export async function stopWindowsServiceForRestart(authorizeMutation: UpdateMutationAuthorizer): Promise<boolean>");
+    expect(restart).toContain('if (process.platform !== "win32") return true;');
+    // Both manager registrations are probed by the checked stop.
+    expect(restart).not.toContain("guardedStopWinsw");
+    // Task Scheduler: Part A ends the manager and the bound wrappers (the binding rule in
+    // windows-stop-binding.ts excludes the stopper itself); only stopped or absent continues.
+    expect(restart).toContain("const outcome = await guardedStopWindowsChecked(authorizeMutation);");
+    expect(restart).toContain('return outcome === "stopped" || outcome === "absent";');
     // Pinned-child cleanup is exercised through the retry loop in update/update-job.test.ts,
     // including exited children, live retry/final cleanup, and successful health probes.
   });
@@ -100,8 +104,11 @@ describe("systemd detection tolerates a no-DBUS SSH session (F9)", () => {
 describe("server bind canonicalizes explicit localhost but preserves wildcards (F4 symmetry)", () => {
   const src = read("src/server/index.ts");
   test("literal localhost binds to 127.0.0.1; 0.0.0.0/:: exposure is untouched", () => {
-    expect(src).toContain("const configuredHost = config.hostname?.trim();");
-    expect(src).toContain('!configuredHost || /^localhost\\.?$/i.test(configuredHost) ? "127.0.0.1"');
+    // The normalization lives in src/server/bind-host.ts so liveness probes share the same spelling.
+    expect(src).toContain("const bindHost = normalizeBindHostname(config.hostname);");
+    const bindHostSrc = read("src/server/bind-host.ts");
+    expect(bindHostSrc).toContain("const configuredHost = hostname?.trim();");
+    expect(bindHostSrc).toContain('!configuredHost || /^localhost\\.?$/i.test(configuredHost) ? "127.0.0.1" : configuredHost');
     // Must not blanket-rewrite the PUBLIC bind host — that would break intentional 0.0.0.0
     // exposure, which is the regression this guards.
     //

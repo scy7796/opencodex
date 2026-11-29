@@ -1,13 +1,17 @@
-import { setCodexWsReuseAcrossTurns } from "./codex-ws-reuse-setting";
 import { isSubagentModelEntry, rawSubagentModelForce } from "./subagent-models";
 import { chmodSync, existsSync } from "node:fs";
 import { join } from "node:path";
 import { compactionRecoveryConfigError } from "./schema/compaction-recovery";
 import { nativeReasoningRetentionConfigError } from "./schema/native-reasoning-retention";
+import { workflowBudgetConfigError } from "./schema/workflow-budget";
+import { routedCatalogDefaultsConfigError } from "./schema/routed-catalog-defaults";
 import { desktopCompatibilityConfigError } from "./schema/desktop-compatibility";
 import { blockedModelRedirectsError } from "./schema/blocked-model-redirects";
 import { mainAccountHardLockFallbackError } from "./schema/main-account-hard-lock-fallback";
+import { fallbackPolicyError } from "./schema/fallback-policy";
+import { subscriptionReserveConfigError } from "./schema/subscription-reserve";
 import { anthropicSidecarConfigError } from "./schema/anthropic-account-pool";
+import { agyAcpProviderFieldIssues, agyAcpUnattendedTargetIssues } from "./schema/agy-acp-references";
 import {
   modelPinnedEffortsConfigError,
   pinnedReasoningEffortConfigError,
@@ -15,6 +19,7 @@ import {
   autoReviewModelOverridesConfigError,
   autoReviewModelTargetConfigError,
   modelCapabilitiesConfigError,
+  providerInputModalitiesConfigError,
   sanitizeModelCapabilitiesForLoad,
   modelDisplayNamesConfigError,
 } from "./provider-validation";
@@ -24,6 +29,7 @@ import { isPassiveRead } from "../lib/passive-read";
 import { redactSecretString } from "../lib/redact";
 import { isValidProviderName } from "./provider-name";
 import { MODEL_ALIAS_PATTERN } from "../providers/default-aliases";
+import { aliasTemplateError } from "../providers/alias-template";
 import { MODEL_DISCOVERY_MAX_MODELS } from "../providers/model-discovery-limits";
 import { getProviderRegistryEntry, providerMatchesRegistryTransport, registryModelServiceTierCapabilityApplies } from "../providers/registry";
 import { providerFastSwitchOff } from "../providers/fast-opt-in";
@@ -37,6 +43,7 @@ import {
   clientConnectionSchema,
   isUsableApiKeySecret,
   managementIngressSchema,
+  codexAuthMethodSchema,
   codexPoolSchema,
   codexAccountAutoSwitchThresholdsSchema,
   providerModelCostsConfigError,
@@ -49,7 +56,9 @@ import {
   transientRetryOn5xxPolicySchema,
   runtimeRoleSchema,
   spendSchema,
+  telemetryConfigSchema,
   chatgptDesktopConfigIssue,
+  isValidCreditPriceUsd,
 } from "./schema/leaf-validators";
 import { hasWarnedInheritedFastWireConflict, markWarnedInheritedFastWireConflict } from "./warn-memo";
 
@@ -65,7 +74,7 @@ export function hardenExistingSecret(path: string): void {
   }
 }
 /** Load only: discard invalid optional pins without rewriting the file or losing providers. */
-export function sanitizeReasoningPinsForLoad(parsed: unknown): void {
+export function sanitizeReasoningPinsForLoad(parsed: unknown, warn: (message: string) => void = console.warn): void {
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
   const root = parsed as Record<string, unknown>;
   let degraded = false;
@@ -104,7 +113,7 @@ export function sanitizeReasoningPinsForLoad(parsed: unknown): void {
     }
   }
   // Never include a provider/model name or value: malformed pins can contain secrets.
-  if (degraded) console.warn("config.json contains invalid optional reasoning pins — ignoring invalid fields or entries");
+  if (degraded) warn("config.json contains invalid optional reasoning pins — ignoring invalid fields or entries");
 }
 
 /**
@@ -134,19 +143,25 @@ export function warnDegradedCompactionRouting(rawParsed: unknown, validated: Ocx
  * the ratchet only ever moves down: a per-block call there costs a line the file does not have.
  */
 export function warnDegradedTopLevelOptIns(rawParsed: unknown, validated: OcxConfig): void {
+  const codexAuthWarning = malformedCodexAuthMethodWarning(rawParsed);
+  if (codexAuthWarning) console.warn(`⚠️  config.json ${codexAuthWarning}`);
   if (nativeReasoningRetentionConfigError(rawParsed)) console.warn("⚠️  invalid nativeReasoningRetention disabled; model and account switch allowances remain off");
-  setCodexWsReuseAcrossTurns(validated.codexWsReuseAcrossTurns === true);
+  if (workflowBudgetConfigError(rawParsed)) console.warn("⚠️  invalid workflowBudget ignored; the built-in workflow ceilings stay in force");
+  if (routedCatalogDefaultsConfigError(rawParsed)) console.warn("⚠️  invalid routedCatalogDefaults ignored; routed catalog rows keep their derived values");
   const retentionWarning = degradedReasoningRetentionWarning(rawParsed, validated);
   if (retentionWarning) console.warn(retentionWarning);
   if (compactionRecoveryConfigError(rawParsed)) console.warn("⚠️  invalid compactionRecovery disabled; the original compaction failure is preserved");
   if (desktopCompatibilityConfigError(rawParsed)) console.warn("Invalid desktopCompatibility startup preference ignored; no desktop compatibility service will start automatically.");
   if (blockedModelRedirectsError(rawParsed)) console.warn("⚠️  invalid blockedModelRedirects ignored; provider routing remains available");
   if (mainAccountHardLockFallbackError(rawParsed)) console.warn("⚠️  invalid codexMainAccountHardLockFallback ignored; the main-account hard lock still refuses while blocked");
+  if (fallbackPolicyError(rawParsed)) console.warn("⚠️  invalid fallback leaves ignored; those scopes keep today's fallback behavior");
+  if (subscriptionReserveConfigError(rawParsed)) console.warn("⚠️  invalid subscriptionReserve disabled; Claude subscription routing remains available");
   const chatgptDesktop = chatgptDesktopConfigIssue(rawParsed);
   if (chatgptDesktop) console.warn(`⚠️  config.json ${chatgptDesktop} — the whole chatgptDesktop block is ignored, so the ChatGPT desktop integration reads as off`);
   warnDegradedStreamMode(rawParsed, validated);
   warnDegradedCompactionRouting(rawParsed, validated);
   warnDegradedMemoryModels(rawParsed, validated);
+  warnDegradedTelemetry(rawParsed);
   // The schema replaces a malformed policy with { allProfiles: false }, which silently turns every Aside profile off (#6757).
   const asidePolicy = rawParsed && typeof rawParsed === "object" ? (rawParsed as Record<string, unknown>).asideProfileSync : undefined;
   if (asidePolicy !== undefined && !asideProfileSyncSchema.safeParse(asidePolicy).success) {
@@ -187,6 +202,70 @@ export function warnDegradedMemoryModels(rawParsed: unknown, validated: OcxConfi
   }
 }
 
+/** Repair ACP-specific provider fields and unattended selectors on disk reads. */
+export function sanitizeAgyAcpForLoad(
+  parsed: unknown,
+  warn: (message: string) => void = message => console.warn(`⚠️  config.json ${message}`),
+): void {
+  const root = rawConfigRecord(parsed);
+  if (!root) return;
+  const report = (issue: ReturnType<typeof agyAcpProviderFieldIssues>[number], repair: string): void => {
+    const path = issue.path.map(segment => typeof segment === "string"
+      ? redactSecretString(segment).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g,
+        ch => "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0"))
+      : segment).join(".");
+    warn(path + ": " + issue.message + " " + repair);
+  };
+  // Fallback issues are indexed into their original arrays. Remove later entries first.
+  for (const issue of agyAcpUnattendedTargetIssues(root).reverse()) {
+    const [section, field, index] = issue.path;
+    if (section === "memoryModels" && typeof field === "string") {
+      const memory = rawConfigRecord(root.memoryModels);
+      if (memory) delete memory[field];
+    } else if (section === "injectionModel") {
+      root.syncCodexSubagentDefaults = false;
+    } else if (section === "compactionRouting") {
+      const compaction = rawConfigRecord(root.compactionRouting);
+      if (compaction && Array.isArray(compaction.triggers)) {
+        const remaining = compaction.triggers.filter(trigger => trigger !== "auto");
+        if (remaining.length) compaction.triggers = remaining;
+        else delete root.compactionRouting;
+      }
+    } else if (section === "shadowCallIntercept") {
+      const shadow = rawConfigRecord(root.shadowCallIntercept);
+      if (shadow) shadow.enabled = false;
+    } else if (section === "subagentModelFallback" && Array.isArray(root.subagentModelFallback) && typeof field === "number") {
+      root.subagentModelFallback.splice(field, 1);
+    } else if (section === "subagentModelFallbackByModel" && typeof field === "string" && typeof index === "number") {
+      const byModel = rawConfigRecord(root.subagentModelFallbackByModel);
+      const fallback = byModel?.[field];
+      if (byModel && Array.isArray(fallback)) {
+        fallback.splice(index, 1);
+        if (fallback.length === 0) delete byModel[field];
+      }
+    }
+    const repair = section === "injectionModel" ? "Disabling managed subagent default sync on load."
+      : section === "compactionRouting" ? "Ignoring the automatic compaction trigger on load."
+      : "Ignoring this target on load.";
+    report(issue, repair);
+  }
+  const providers = rawConfigRecord(root.providers);
+  // Apply indexed removals from the end so earlier model entries retain their indices.
+  for (const issue of agyAcpProviderFieldIssues(root).reverse()) {
+    const [, name, field, entry] = issue.path;
+    if (typeof name !== "string" || typeof field !== "string") continue;
+    const provider = rawConfigRecord(providers?.[name]);
+    if (!provider) continue;
+    const value = provider[field];
+    if (field === "models" && Array.isArray(value) && typeof entry === "number") value.splice(entry, 1);
+    else if (field === "modelAliases" && typeof entry === "string") {
+      const aliases = rawConfigRecord(value);
+      if (aliases) delete aliases[entry];
+    } else delete provider[field];
+    report(issue, "Ignoring this provider setting on load.");
+  }
+}
+
 /**
  * Load-time degradation for helper `anthropicInstance` (loadConfig only). A malformed id, or one
  * that conflicts with its block's backend or model, drops just that key with a warning, so the
@@ -198,7 +277,7 @@ export function warnDegradedMemoryModels(rawParsed: unknown, validated: OcxConfi
  * `anthropicInstance` of its own is left untouched: the conflicting key lives in the global
  * block, which is valid on its own, and the inherited value is still a well-formed instance.
  */
-export function sanitizeAnthropicSidecarInstanceForLoad(parsed: unknown): void {
+export function sanitizeAnthropicSidecarInstanceForLoad(parsed: unknown, warn: (message: string) => void = console.warn): void {
   const asRecord = (value: unknown): Record<string, unknown> | undefined =>
     value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
   const root = asRecord(parsed);
@@ -215,7 +294,7 @@ export function sanitizeAnthropicSidecarInstanceForLoad(parsed: unknown): void {
       if (!error) continue;
       delete sidecar.anthropicInstance;
       // The message names a static path and reason only; the hand-edited value is never echoed.
-      console.warn(`⚠️  config.json ${error} — ignoring that anthropicInstance; the helper inherits the request's Anthropic pool`);
+      warn(`⚠️  config.json ${error} — ignoring that anthropicInstance; the helper inherits the request's Anthropic pool`);
     }
   }
 }
@@ -226,7 +305,7 @@ export function sanitizeAnthropicSidecarInstanceForLoad(parsed: unknown): void {
  * provider/key behind a default config. Invalid fields are dropped with a warning; the management
  * write boundary still rejects invalid policies explicitly.
  */
-export function sanitizeRetryOn429ForLoad(parsed: unknown): void {
+export function sanitizeRetryOn429ForLoad(parsed: unknown, warn: (message: string) => void = console.warn): void {
   if (!parsed || typeof parsed !== "object") return;
   const root = parsed as Record<string, unknown>;
   const providers = root.providers;
@@ -237,12 +316,16 @@ export function sanitizeRetryOn429ForLoad(parsed: unknown): void {
     const safeProviderName = JSON.stringify(redactSecretString(name));
     if (!provider || typeof provider !== "object" || Array.isArray(provider)) continue;
     const p = provider as Record<string, unknown>;
+    if (p.cacheAffinity !== undefined && !["auto", "session", "turn", "off"].includes(p.cacheAffinity as string)) {
+      delete p.cacheAffinity;
+      warn(`⚠️  config.json providers.${safeProviderName}.cacheAffinity is invalid — ignoring the field`);
+    }
     const policy = p.retryOn429;
     if (policy === undefined) continue;
     if (!policy || typeof policy !== "object" || Array.isArray(policy)) {
       delete p.retryOn429;
       // Never serialize the value: an accidental `retryOn429: "sk-..."` would leak the secret.
-      console.warn(`⚠️  config.json providers.${safeProviderName}.retryOn429 (${typeof policy}) is invalid — ignoring the policy`);
+      warn(`⚠️  config.json providers.${safeProviderName}.retryOn429 (${typeof policy}) is invalid — ignoring the policy`);
       continue;
     }
     const policyRecord = policy as Record<string, unknown>;
@@ -250,7 +333,7 @@ export function sanitizeRetryOn429ForLoad(parsed: unknown): void {
     // drop the whole policy so a hand-edit that tried to disable retries stays disabled.
     if ("enabled" in policyRecord && typeof policyRecord.enabled !== "boolean") {
       delete p.retryOn429;
-      console.warn(`⚠️  config.json providers.${safeProviderName}.retryOn429.enabled (${typeof policyRecord.enabled}) is invalid — ignoring the whole policy`);
+      warn(`⚠️  config.json providers.${safeProviderName}.retryOn429.enabled (${typeof policyRecord.enabled}) is invalid — ignoring the whole policy`);
       continue;
     }
     // Field checks derive from the shared policy schema so the bounds cannot drift
@@ -263,7 +346,7 @@ export function sanitizeRetryOn429ForLoad(parsed: unknown): void {
       if (value === undefined) continue;
       if (fieldSchema.safeParse(value).success) cleaned[key] = value;
       // Log only the received type, never the value (provider config can hold secrets).
-      else console.warn(`⚠️  config.json providers.${safeProviderName}.retryOn429.${key} (${typeof value}) is invalid — ignoring the field`);
+      else warn(`⚠️  config.json providers.${safeProviderName}.retryOn429.${key} (${typeof value}) is invalid — ignoring the field`);
     }
     const knownKeys = new Set(Object.keys(policyShape));
     for (const key of Object.keys(policyRecord)) {
@@ -272,7 +355,7 @@ export function sanitizeRetryOn429ForLoad(parsed: unknown): void {
         // property name (`retryOn429: { "sk-...": true }`). Ordinary typos (e.g. `attempt`)
         // stay readable, secret-shaped names become [REDACTED]. JSON-escape afterwards so a
         // control-character property name (newline/ANSI) can never forge a log line.
-        console.warn(`⚠️  config.json providers.${safeProviderName}.retryOn429.${JSON.stringify(redactSecretString(key))} is not a recognized field — ignoring it`);
+        warn(`⚠️  config.json providers.${safeProviderName}.retryOn429.${JSON.stringify(redactSecretString(key))} is not a recognized field — ignoring it`);
       }
     }
     if (hadPolicyEntries && Object.keys(cleaned).length === 0) {
@@ -280,7 +363,7 @@ export function sanitizeRetryOn429ForLoad(parsed: unknown): void {
       // opt IN to retries with defaults, which is the opposite of what a malformed
       // disable-oriented edit (`retryOn429: { enabled: "false" }`, `attempts: 0`) asked for.
       delete p.retryOn429;
-      console.warn(`⚠️  config.json providers.${safeProviderName}.retryOn429 has no valid fields left — removing the policy (an empty policy would enable retries with defaults)`);
+      warn(`⚠️  config.json providers.${safeProviderName}.retryOn429 has no valid fields left — removing the policy (an empty policy would enable retries with defaults)`);
     } else {
       // Preserve an intentionally empty `retryOn429: {}` (presence = opt-in with defaults).
       p.retryOn429 = cleaned;
@@ -350,16 +433,20 @@ function strictPolicyConfigError(
   return `${field}.${String(first.path[first.path.length - 1])} is invalid (${first.message})`;
 }
 
-export function sanitizeCapabilityDeclarationsForLoad(parsed: unknown): void {
+export function sanitizeCapabilityDeclarationsForLoad(parsed: unknown, warn: (message: string) => void = console.warn): void {
   if (!parsed || typeof parsed !== "object") return;
   const providers = (parsed as Record<string, unknown>).providers;
   if (!providers || typeof providers !== "object" || Array.isArray(providers)) return;
   for (const [name, value] of Object.entries(providers)) {
     if (!value || typeof value !== "object" || Array.isArray(value)) continue;
     const provider = value as Record<string, unknown>;
+    if (providerInputModalitiesConfigError(provider.inputModalities) !== null) {
+      warn(`config.json provider ${JSON.stringify(redactSecretString(name))} has malformed inputModalities; restricting input modalities to text`);
+      provider.inputModalities = ["text"];
+    }
     if (provider.modelCapabilities === undefined) continue;
     if (modelCapabilitiesConfigError(provider.modelCapabilities) !== null) {
-      console.warn(`config.json provider ${JSON.stringify(redactSecretString(name))} has malformed modelCapabilities; retaining valid axes and restricting malformed input modalities to text`);
+      warn(`config.json provider ${JSON.stringify(redactSecretString(name))} has malformed modelCapabilities; retaining valid axes and restricting malformed input modalities to text`);
       const repaired = sanitizeModelCapabilitiesForLoad(provider.modelCapabilities);
       if (repaired) provider.modelCapabilities = repaired;
       else delete provider.modelCapabilities;
@@ -376,7 +463,7 @@ export function sanitizeCapabilityDeclarationsForLoad(parsed: unknown): void {
  * with a warning; strict rejection stays at the management/write boundary
  * (providerManagementConfigError).
  */
-export function sanitizeModelCostsForLoad(parsed: unknown): void {
+export function sanitizeModelCostsForLoad(parsed: unknown, warn: (message: string) => void = console.warn): void {
   if (!parsed || typeof parsed !== "object") return;
   const root = parsed as Record<string, unknown>;
   const providers = root.providers;
@@ -391,7 +478,7 @@ export function sanitizeModelCostsForLoad(parsed: unknown): void {
     if (costs === undefined) continue;
     if (!costs || typeof costs !== "object" || Array.isArray(costs)) {
       delete p.modelCosts;
-      console.warn(`⚠️  config.json providers.${safeProviderName}.modelCosts (${typeof costs}) is invalid — ignoring the overlay`);
+      warn(`⚠️  config.json providers.${safeProviderName}.modelCosts (${typeof costs}) is invalid — ignoring the overlay`);
       continue;
     }
     const costsRecord = costs as Record<string, unknown>;
@@ -406,12 +493,30 @@ export function sanitizeModelCostsForLoad(parsed: unknown): void {
       }
       delete costsRecord[modelId];
       // Redact the model id: a hand-edit can place a secret in a key name.
-      console.warn(`⚠️  config.json providers.${safeProviderName}.modelCosts.${JSON.stringify(redactSecretString(modelId))} is invalid — ignoring the row`);
+      warn(`⚠️  config.json providers.${safeProviderName}.modelCosts.${JSON.stringify(redactSecretString(modelId))} is invalid — ignoring the row`);
     }
     if (hadEntries && kept === 0) {
       delete p.modelCosts;
-      console.warn(`⚠️  config.json providers.${safeProviderName}.modelCosts has no valid rows left — removing the overlay`);
+      warn(`⚠️  config.json providers.${safeProviderName}.modelCosts has no valid rows left — removing the overlay`);
     }
+  }
+}
+
+/**
+ * Load-time degradation for `providers.<name>.creditPriceUsd`, mirroring
+ * {@link sanitizeModelCostsForLoad}: an invalid hand-edited price is dropped with a warning
+ * instead of failing the parse and falling back to defaults. The schema still rejects it on writes.
+ */
+export function sanitizeCreditPriceForLoad(parsed: unknown, warn: (message: string) => void = console.warn): void {
+  if (!parsed || typeof parsed !== "object") return;
+  const providers = (parsed as Record<string, unknown>).providers;
+  if (!providers || typeof providers !== "object" || Array.isArray(providers)) return;
+  for (const provider of Object.values(providers as Record<string, unknown>)) {
+    if (!provider || typeof provider !== "object" || Array.isArray(provider)) continue;
+    const p = provider as Record<string, unknown>;
+    if (p.creditPriceUsd === undefined || isValidCreditPriceUsd(p.creditPriceUsd)) continue;
+    delete p.creditPriceUsd;
+    warn("⚠️  config.json provider has an invalid creditPriceUsd — ignoring the credit price");
   }
 }
 
@@ -420,12 +525,12 @@ export function sanitizeModelCostsForLoad(parsed: unknown): void {
  * hand edit must not fail the whole config parse; the management boundary stays
  * strict and rejects the same shapes before they can be written.
  */
-export function sanitizeAutoReviewForLoad(parsed: unknown): void {
+export function sanitizeAutoReviewForLoad(parsed: unknown, warn: (message: string) => void = console.warn): void {
   if (!parsed || typeof parsed !== "object") return;
   const root = parsed as Record<string, unknown>;
   if (root.autoReviewOverride !== undefined
     && autoReviewOverrideConfigError(root.autoReviewOverride) !== null) {
-    console.warn("⚠️  config.json autoReviewOverride is invalid — ignoring the override");
+    warn("⚠️  config.json autoReviewOverride is invalid — ignoring the override");
     delete root.autoReviewOverride;
   }
   const providers = root.providers;
@@ -441,7 +546,7 @@ export function sanitizeAutoReviewForLoad(parsed: unknown): void {
     }
     if (provider.autoReviewModel !== undefined
       && autoReviewModelTargetConfigError(provider.autoReviewModel, "autoReviewModel", true) !== null) {
-      console.warn(`⚠️  config.json providers.${safeProviderName}.autoReviewModel is invalid — ignoring the selector`);
+      warn(`⚠️  config.json providers.${safeProviderName}.autoReviewModel is invalid — ignoring the selector`);
       delete provider.autoReviewModel;
     }
     if (provider.autoReviewModelOverrides !== undefined) {
@@ -451,7 +556,7 @@ export function sanitizeAutoReviewForLoad(parsed: unknown): void {
         true,
       );
       if (overridesError) {
-        console.warn(`⚠️  config.json providers.${safeProviderName}.autoReviewModelOverrides is invalid — ignoring the map`);
+        warn(`⚠️  config.json providers.${safeProviderName}.autoReviewModelOverrides is invalid — ignoring the map`);
         delete provider.autoReviewModelOverrides;
       }
     }
@@ -666,6 +771,15 @@ export function normalizePersistedClaudeCode(claudeCode: unknown): OcxConfig["cl
   if (Object.hasOwn(normalized, "cliFirstParty") && typeof normalized.cliFirstParty !== "boolean") {
     delete normalized.cliFirstParty;
   }
+  // A read-only list of extra Claude homes: keep trimmed non-empty strings, drop anything else.
+  if (Object.hasOwn(normalized, "extraConfigDirs")) {
+    const raw = normalized.extraConfigDirs;
+    const kept = Array.isArray(raw)
+      ? raw.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0).map(entry => entry.trim())
+      : [];
+    if (kept.length > 0) normalized.extraConfigDirs = kept;
+    else delete normalized.extraConfigDirs;
+  }
   if (Object.hasOwn(normalized, "subagentEffort") && !isClaudeSubagentEffort(normalized.subagentEffort)) {
     delete normalized.subagentEffort;
   }
@@ -841,6 +955,20 @@ export function malformedCodexPoolWarning(rawParsed: unknown): string | null {
   return `codexPool${field ? `.${field}` : ""} ignored: invalid Codex pool selection policy`;
 }
 
+export function malformedTelemetryWarning(rawParsed: unknown): string | null {
+  const raw = rawConfigRecord(rawParsed);
+  if (!raw || !Object.hasOwn(raw, "telemetry") || raw.telemetry === undefined) return null;
+  const result = telemetryConfigSchema.safeParse(raw.telemetry);
+  if (result.success) return null;
+  const field = result.error.issues[0]?.path.join(".");
+  return `telemetry${field ? `.${field}` : ""} ignored: invalid telemetry consent configuration`;
+}
+
+export function warnDegradedTelemetry(rawParsed: unknown): void {
+  const warning = malformedTelemetryWarning(rawParsed);
+  if (warning) console.warn(`⚠️  config.json ${warning}. Other settings were preserved.`);
+}
+
 /**
  * Warn once per load that the section was dropped.
  *
@@ -904,6 +1032,13 @@ export function malformedNativeSubagentFields(rawParsed: unknown): NativeSubagen
 export function malformedNativeSubagentFieldWarning(field: NativeSubagentPersistedField): string {
   const expected = field === "syncCodexSubagentDefaults" ? "a boolean" : "a string";
   return `${field} ignored: expected ${expected}`;
+}
+
+export const MALFORMED_CODEX_AUTH_METHOD_WARNING = 'codexAuthMethod ignored: using "auto" for Codex pool logins. Expected "auto", "device-only", or omission.';
+
+export function malformedCodexAuthMethodWarning(rawParsed: unknown): string | null {
+  if (codexAuthMethodSchema.safeParse(rawConfigRecord(rawParsed)?.codexAuthMethod).success) return null;
+  return MALFORMED_CODEX_AUTH_METHOD_WARNING;
 }
 
 export function malformedCodexAccountPickerWarning(rawParsed: unknown): string | null {
@@ -997,7 +1132,7 @@ export function warnInheritedFastWireConflicts(configPath: string, config: OcxCo
 }
 
 /** Hand-edited alias mistakes disable only the bad alias; providers and routing survive. */
-export function sanitizeAliasesForLoad(raw: unknown): void {
+export function sanitizeAliasesForLoad(raw: unknown, warn: (message: string) => void = console.warn): void {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
   const root = raw as Record<string, unknown>;
   if (!root.providers || typeof root.providers !== "object" || Array.isArray(root.providers)) return;
@@ -1007,12 +1142,18 @@ export function sanitizeAliasesForLoad(raw: unknown): void {
   const comboAliases = new Set(Object.values((root.combos as Record<string, { alias?: unknown }> | undefined) ?? {})
     .map(combo => typeof combo?.alias === "string" ? combo.alias.toLowerCase() : "").filter(Boolean));
   const accountNamespaces = new Set(Object.keys((root.codexAccountNamespaces as Record<string, unknown> | undefined) ?? {}).map(name => name.toLowerCase()));
-  for (const provider of Object.values(providers)) {
+  for (const [providerName, provider] of Object.entries(providers)) {
+    // #7705: a hand-edited template that would not validate loses only itself, not the config.
+    if (provider.aliasTemplate !== undefined
+      && (typeof provider.aliasTemplate !== "string" || aliasTemplateError(provider.aliasTemplate) !== null)) {
+      warn(`Ignoring invalid alias template for provider ${providerName} in config.json`);
+      delete provider.aliasTemplate;
+    }
     const alias = provider.alias;
     if (typeof alias !== "string" || !isValidProviderName(alias)
       || providerNames.has(alias.toLowerCase()) || claimedProviders.has(alias.toLowerCase())
       || comboAliases.has(alias.toLowerCase()) || accountNamespaces.has(alias.toLowerCase())) {
-      if (alias !== undefined) console.warn("Ignoring invalid or colliding provider alias in config.json");
+      if (alias !== undefined) warn("Ignoring invalid or colliding provider alias in config.json");
       delete provider.alias;
     } else claimedProviders.add(alias.toLowerCase());
     if (!provider.modelAliases || typeof provider.modelAliases !== "object" || Array.isArray(provider.modelAliases)) {
@@ -1026,7 +1167,7 @@ export function sanitizeAliasesForLoad(raw: unknown): void {
       const lower = typeof value === "string" ? value.toLowerCase() : "";
       if (typeof value !== "string" || !MODEL_ALIAS_PATTERN.test(value) || claimed.has(lower)
         || nativeIds.has(lower) || comboAliases.has(lower) || /^(?:gpt-|o1-|o3-|o4-|codex-)/i.test(value)) {
-        console.warn(`Ignoring invalid or colliding model alias for ${id} in config.json`);
+        warn(`Ignoring invalid or colliding model alias for ${id} in config.json`);
         delete aliases[id];
       } else claimed.add(lower);
     }
@@ -1034,7 +1175,7 @@ export function sanitizeAliasesForLoad(raw: unknown): void {
 }
 
 /** Hand-edited display-name mistakes disable only the bad label. */
-export function sanitizeModelDisplayNamesForLoad(raw: unknown): void {
+export function sanitizeModelDisplayNamesForLoad(raw: unknown, warn: (message: string) => void = console.warn): void {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
   const root = raw as Record<string, unknown>;
   if (!root.providers || typeof root.providers !== "object" || Array.isArray(root.providers)) return;
@@ -1046,7 +1187,7 @@ export function sanitizeModelDisplayNamesForLoad(raw: unknown): void {
     const providerLabel = JSON.stringify(redactSecretString(providerName));
     if (!value || typeof value !== "object" || Array.isArray(value)
       || Object.entries(value).length > MODEL_DISCOVERY_MAX_MODELS) {
-      console.warn(`Ignoring invalid modelDisplayNames map for provider ${providerLabel} in config.json`);
+      warn(`Ignoring invalid modelDisplayNames map for provider ${providerLabel} in config.json`);
       delete provider.modelDisplayNames;
       continue;
     }
@@ -1055,7 +1196,7 @@ export function sanitizeModelDisplayNamesForLoad(raw: unknown): void {
       const displayName = typeof rawDisplayName === "string" ? rawDisplayName.trim() : rawDisplayName;
       if (modelDisplayNamesConfigError({ [modelId]: displayName })) {
         const safeModelId = JSON.stringify(redactSecretString(modelId));
-        console.warn(`Ignoring invalid modelDisplayNames entry ${safeModelId} for provider ${providerLabel} in config.json`);
+        warn(`Ignoring invalid modelDisplayNames entry ${safeModelId} for provider ${providerLabel} in config.json`);
         delete labels[modelId];
       } else {
         labels[modelId] = displayName;

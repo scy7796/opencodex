@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import type { OcxProviderConfig } from "../../src/types";
 import { captureWireAdapterHardPins } from "../../src/types";
 import type { ProviderRegistryEntry } from "../../src/providers/registry/types";
@@ -11,6 +11,7 @@ import { applyProviderConfigHints } from "../../src/codex/catalog/model-hints";
 import { captureFastPolicyAuthority } from "../../src/providers/service-tier";
 import {
   clampObservedModelLimits,
+  prepareModelPolicy,
   resolveModelPolicy,
 } from "../../src/providers/resolved-model-policy";
 import { modelRecordValue } from "../../src/reasoning-effort";
@@ -66,6 +67,54 @@ function resolve(
 }
 
 describe("resolved static model policy parity", () => {
+  test("prepared policy reuses a detached provider snapshot across model rows", () => {
+    const ids = Array.from({ length: 600 }, (_, i) => `org/model-${i}`);
+    const configured = provider({ models: ids, modelContextWindows: Object.fromEntries(ids.map((id, i) => [id, 100_000 + i])) });
+    const input = { providerName: "fixture-provider", provider: configured, transportMatchedRegistry: false as const };
+    const prepared = prepareModelPolicy(input);
+    const first = prepared({ modelId: ids[0]! });
+    const last = prepared({ modelId: ids[599]! });
+    expect(last).toEqual(resolveModelPolicy({ ...input, modelId: ids[599]! }));
+    expect(first.provider).toBe(last.provider);
+    expect(Object.isFrozen(last.provider.modelContextWindows)).toBe(true);
+    configured.modelContextWindows![ids[0]!] = 1;
+    expect(prepared({ modelId: ids[0]! }).model.contextWindow).toBe(100_000);
+    expect(first.model.contextWindow).toBe(100_000);
+    expect(last.model.contextWindow).toBe(100_599);
+  });
+
+  test("model override preserves other axes of a case-variant registry row", () => {
+    const policy = resolveModelPolicy({
+      providerName: "fixture-provider",
+      provider: provider(),
+      registryEntry: registry({ modelCapabilities: { [MODEL.toUpperCase()]: {
+        supportsReasoning: true, supportsThinkingToggle: true, supportsReasoningEffort: true,
+      } } }),
+      transportMatchedRegistry: true,
+      modelId: MODEL,
+      modelCapabilities: { supportsReasoningEffort: false },
+    });
+    expect(policy.model).toMatchObject({ supportsReasoning: true, supportsThinkingToggle: true, supportsReasoningEffort: false });
+  });
+
+  test("prepared model overrides do not clone unrelated capability rows", () => {
+    const prepared = prepareModelPolicy({
+      providerName: "fixture-provider",
+      provider: provider({ modelCapabilities: Object.fromEntries(Array.from({ length: 600 }, (_, i) => [
+        `org/model-${i}`, { supportsReasoning: true, supportsThinkingToggle: true },
+      ])) }),
+      transportMatchedRegistry: false,
+    });
+    const clone = spyOn(globalThis, "structuredClone");
+    try {
+      const policy = prepared({ modelId: "org/model-0", modelCapabilities: { supportsThinkingToggle: false } });
+      expect(policy.model).toMatchObject({ supportsReasoning: true, supportsThinkingToggle: false });
+      expect(clone.mock.calls.length).toBeLessThan(2);
+    } finally {
+      clone.mockRestore();
+    }
+  });
+
   test("inline tag opt-in inherits only matching transport defaults and preserves explicit empty lists", () => {
     const entry = registry({ inlineThinkTagModels: [MODEL] });
     expect(resolve(provider(), entry).provider.inlineThinkTagModels).toEqual([MODEL]);
@@ -300,7 +349,7 @@ describe("resolved static model policy parity", () => {
     expect(JSON.stringify(policy)).not.toContain("usable-private-key");
   });
 
-  test("captured unresolved key authority falls back to registry OAuth", () => {
+  test("captured unresolved key authority stays explicit key mode", () => {
     const entry = PROVIDER_REGISTRY.find(candidate => (
       candidate.authKind === "oauth" && candidate.allowKeyAuthOverride === true
     ))!;
@@ -316,7 +365,7 @@ describe("resolved static model policy parity", () => {
         apiKey: reference,
       });
       const authority = routedProviderConfig(entry.id, configured);
-      expect(authority.authMode).toBe("oauth");
+      expect(authority.authMode).toBe("key");
       const policy = resolveModelPolicy({
         providerName: entry.id,
         modelId: entry.defaultModel ?? MODEL,
@@ -861,5 +910,82 @@ describe("resolved static model policy parity", () => {
     }
     expect(configured.modelContextWindows).toEqual({ [operatorKey]: cap });
     expect(entry.modelContextWindows?.[MODEL]).toBe(100_000);
+  });
+});
+
+describe("independent reasoning policy", () => {
+  const id = "synthetic-reasoner";
+  const entry: ProviderRegistryEntry = {
+    id: "synthetic-reasoner", label: "Synthetic reasoner", adapter: "openai-chat",
+    baseUrl: "https://synthetic.example.test/v1", authKind: "key",
+    reasoningEfforts: ["low", "medium", "high"],
+    modelCapabilities: { [id]: {
+      supportsReasoning: true, supportsThinkingToggle: true, supportsReasoningEffort: false, defaultThinkingEnabled: true,
+    } },
+    thinkingToggleModels: [id],
+  };
+  test("registry axes fill beneath exact operator axes without synthetic strength defaults", () => {
+    const provider: OcxProviderConfig = { adapter: entry.adapter, baseUrl: entry.baseUrl,
+      modelCapabilities: { [id]: { supportsThinkingToggle: false, defaultThinkingEnabled: false } },
+      modelReasoningEfforts: { [id]: ["low", "high"] }, modelDefaultReasoningEfforts: { [id]: "high" } };
+    const policy = resolveModelPolicy({ providerName: "synthetic", modelId: id, provider, registryEntry: entry, transportMatchedRegistry: true });
+    expect(policy.model).toMatchObject({ supportsReasoning: true, supportsThinkingToggle: false,
+      supportsReasoningEffort: false, defaultThinkingEnabled: false, reasoningEfforts: [] });
+    expect(policy.model.defaultReasoningEffort).toBeUndefined();
+    expect(policy.provider.modelReasoningEfforts?.[id]).toEqual(["low", "high"]);
+    expect(policy.provenance.model.supportsThinkingToggle).toBe("operator-capability");
+    expect(policy.provenance.model.supportsReasoningEffort).toBe("registry");
+    expect(entry.modelCapabilities?.[id]?.supportsThinkingToggle).toBe(true);
+  });
+  test.each(["synthetic-reasoner", "SYNTHETIC-REASONER"])("case-varied capability overrides remain authoritative for %s", modelId => {
+    const provider: OcxProviderConfig = { adapter: entry.adapter, baseUrl: entry.baseUrl,
+      modelCapabilities: { [id.toUpperCase()]: { supportsThinkingToggle: false, defaultThinkingEnabled: false } } };
+    const policy = resolveModelPolicy({ providerName: "synthetic", modelId, provider, registryEntry: entry, transportMatchedRegistry: true });
+    expect(policy.model).toMatchObject({ supportsReasoning: true, supportsThinkingToggle: false,
+      supportsReasoningEffort: false, defaultThinkingEnabled: false });
+    expect(policy.provenance.model.supportsThinkingToggle).toBe("operator-capability");
+    expect(policy.provenance.model.supportsReasoningEffort).toBe("registry");
+    expect(Object.keys(policy.provider.modelCapabilities ?? {})).toHaveLength(1);
+    const overlay = resolveModelPolicy({ providerName: "synthetic", modelId, provider, registryEntry: entry,
+      transportMatchedRegistry: true, modelCapabilities: { defaultThinkingEnabled: true } });
+    expect(overlay.model).toMatchObject({ supportsReasoning: true, supportsThinkingToggle: false,
+      supportsReasoningEffort: false, defaultThinkingEnabled: true });
+    expect(entry.modelCapabilities?.[id]?.supportsThinkingToggle).toBe(true);
+    expect(provider.modelCapabilities?.[id.toUpperCase()]).toEqual({ supportsThinkingToggle: false, defaultThinkingEnabled: false });
+  });
+  test("case-folded capability declarations govern discovered rows without changing unknown legacy evidence", () => {
+    const provider: OcxProviderConfig = {
+      adapter: entry.adapter,
+      baseUrl: entry.baseUrl,
+      modelCapabilities: { M: { supportsReasoning: false } },
+    };
+    const discovered = {
+      provider: "synthetic",
+      id: "m",
+      supportsReasoning: true,
+      supportsThinkingToggle: true,
+      supportsReasoningEffort: true,
+      reasoningEfforts: ["low", "high"],
+    };
+    const policy = resolveModelPolicy({ providerName: "synthetic", modelId: "m", provider, registryEntry: entry, transportMatchedRegistry: true });
+    expect(policy.model).toMatchObject({ supportsReasoning: false, supportsThinkingToggle: false, supportsReasoningEffort: false });
+    expect(applyProviderConfigHints("synthetic", provider, discovered)).toMatchObject({
+      supportsReasoning: false,
+      supportsThinkingToggle: false,
+      supportsReasoningEffort: false,
+      reasoningEfforts: [],
+    });
+    expect(applyProviderConfigHints("synthetic", { adapter: entry.adapter, baseUrl: entry.baseUrl }, discovered)).toMatchObject(discovered);
+  });
+  test.each(["operator", "registry"])("%s noReasoningModels remains authoritative over every independent declaration", source => {
+    const provider: OcxProviderConfig = { adapter: entry.adapter, baseUrl: entry.baseUrl,
+      modelCapabilities: { [id]: { supportsThinkingToggle: true } },
+      ...(source === "operator" ? { noReasoningModels: [id] } : {}) };
+    const registryEntry = source === "registry" ? { ...entry, noReasoningModels: [id] } : entry;
+    const policy = resolveModelPolicy({ providerName: "synthetic", modelId: id, provider, registryEntry, transportMatchedRegistry: true });
+    expect(policy.model).toMatchObject({ supportsReasoning: false, supportsThinkingToggle: false,
+      supportsReasoningEffort: false, defaultThinkingEnabled: false, reasoningEfforts: [] });
+    expect(policy.provenance.model).toMatchObject({ supportsReasoning: source, supportsThinkingToggle: source,
+      supportsReasoningEffort: source, defaultThinkingEnabled: source });
   });
 });

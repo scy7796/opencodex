@@ -1,4 +1,6 @@
 import { createLinkRelaySessions } from "../../src/server/index/link-relay-sessions";
+import { relayLinkManagementRead } from "../../src/client/link-management-relay";
+import type { LinkIngress } from "../../src/client/link-ingress";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -15,8 +17,13 @@ import {
   sanitizeLinkResponseHeaders,
   type LinkRelayClock,
   type LinkTunnelGate,
+  type LinkAdmissionResult,
 } from "../../src/client/link-relay";
-import { HUB_RELAY_REQUEST_BODY_MAX_BYTES } from "../../src/client/hub-relay";
+import { LinkRelayAuthenticationError, LinkRelayAuthTimeoutError } from "../../src/client/link-relay-transport";
+import type { LinkDiagnosticRecord } from "../../src/link/diagnostics";
+import { LINK_RELAY_AUTH_PATH } from "../../src/link/relay-auth";
+import { HUB_RELAY_REQUEST_BODY_MAX_BYTES, HUB_RELAY_RESPONSE_BODY_MAX_BYTES } from "../../src/client/hub-relay";
+import { HOME_UNREACHABLE_MESSAGE } from "../../src/client/home-unreachable";
 import { startMachineListener } from "../../src/client/machine-listener";
 import { serviceApiTokenFingerprint } from "../../src/lib/service-secrets";
 import type { OcxClientConnectionConfig } from "../../src/types";
@@ -24,7 +31,7 @@ import { removeTreeWithRetry } from "../helpers/remove-tree";
 
 const LINK_KEY = `ocx_data_${"d".repeat(40)}`;
 const target = { tunnelPort: 12000, admissionKey: LINK_KEY };
-const connectedTunnel: LinkTunnelGate = { connected: () => true, pending: () => false, waitForConnected: async () => true };
+const connectedTunnel: LinkTunnelGate = { connected: () => ({ kind: "match" }), pending: () => false, waitForConnected: async () => true };
 // Payload and framing cases provide a proven tunnel; admission cases call the implementation directly.
 function relayLinkDataRequest(
   req: Request,
@@ -112,6 +119,52 @@ afterEach(async () => {
 });
 
 describe("client link HTTP relay", () => {
+  test("source-filtered management reads require the own key and a matching Home echo", async () => {
+    let calls = 0;
+    let payload: unknown = {};
+    const ingress: LinkIngress = { tunnelPort: 12000, apiKeyId: "Key-A", linkId: "lnk_aaaaaaaaaaaaaaaa",
+      policy: {}, linkKey: () => LINK_KEY, relay: { tunnel: connectedTunnel,
+        fetchImpl: (async () => { calls++; return Response.json(payload); }) as typeof fetch } };
+    const call = (query: string, method = "GET") => relayLinkManagementRead(
+      new Request("http://127.0.0.1/api/machine/hub-relay/api/usage", { method }), `/api/usage?${query}`, ingress, "Home");
+    const own = "client=codex&device=key&apiKeyId=Key-A";
+    expect((await call("client=codex&device=all")).status).toBe(403);
+    expect((await call("client=codex&device=key&apiKeyId=Key-B")).status).toBe(403);
+    expect((await call(own, "HEAD")).status).toBe(405);
+    expect(calls).toBe(0);
+    expect((await call(own)).status).toBe(502);
+    payload = { sourceFilter: { client: "codex", device: { kind: "key", id: "Key-B" } } };
+    expect((await call(own)).status).toBe(502);
+    payload = { sourceFilter: { client: "codex", device: { kind: "key", id: "Key-A" } } };
+    expect((await call(own)).status).toBe(200);
+  });
+
+  test("source-filtered reads reject SSE and time out a stalled JSON body", async () => {
+    let stalledCancelled = false;
+    let release!: () => void;
+    const stalled = new ReadableStream<Uint8Array>({ start(controller) { release = () => controller.close(); },
+      cancel() { stalledCancelled = true; } });
+    let response = new Response(new ReadableStream<Uint8Array>({
+      start(controller) { controller.enqueue(new Uint8Array(HUB_RELAY_RESPONSE_BODY_MAX_BYTES + 1)); controller.close(); },
+    }), { headers: { "content-type": "text/event-stream" } });
+    const ingress: LinkIngress = { tunnelPort: 12000, apiKeyId: "Key-A", linkId: "lnk_aaaaaaaaaaaaaaaa",
+      policy: {}, linkKey: () => LINK_KEY, relay: { tunnel: connectedTunnel, headerTimeoutMs: 20,
+        fetchImpl: (async () => response) as typeof fetch } };
+    const call = () => relayLinkManagementRead(new Request("http://127.0.0.1/api/machine/hub-relay/api/usage"),
+      "/api/usage?client=codex&device=key&apiKeyId=Key-A", ingress, "Home");
+    expect((await call()).status).toBe(502);
+    response = new Response(new ReadableStream<Uint8Array>({
+      start(controller) { controller.enqueue(new Uint8Array(HUB_RELAY_RESPONSE_BODY_MAX_BYTES + 1)); controller.close(); },
+    }), { headers: { "content-type": "application/json" } });
+    expect((await call()).status).toBe(502);
+    response = new Response(stalled, { headers: { "content-type": "application/json" } });
+    const pending = call();
+    const result = await Promise.race([pending, new Promise<null>(resolve => setTimeout(() => resolve(null), 250))]);
+    if (result === null) release();
+    expect(result?.status).toBe(502);
+    expect(stalledCancelled).toBe(true);
+  });
+
   test("replaces every caller credential with the link key and filters hop-by-hop headers", () => {
     const caller = new Headers({
       Authorization: "Bearer caller-chatgpt-oauth",
@@ -473,7 +526,7 @@ function manualGate(initiallyPending = true) {
   const state = { pending: initiallyPending, connected: !initiallyPending };
   let open: (connected: boolean) => void = () => {};
   const tunnel: LinkTunnelGate = {
-    connected: () => state.connected,
+    connected: () => ({ kind: state.connected ? "match" : "unavailable" }),
     pending: () => state.pending,
     waitForConnected: timeoutMs => {
       waits.push(timeoutMs);
@@ -496,7 +549,7 @@ describe("client link relay while the tunnel reconnects", () => {
   for (const state of ["missing", "failed", "stopped"] as const) {
     test(`does not send the committed key or fetch while supervision is ${state}`, async () => {
       const forwarded: string[] = [];
-      const unavailable = { pending: () => false, connected: () => false, waitForConnected: async () => false };
+      const unavailable = { pending: () => false, connected: () => ({ kind: "unavailable" as const }), waitForConnected: async () => false };
       const response = await relayLinkDataRequestImpl(relayRequest({ method: "POST", body: "{}" }), target, {
         ...(state === "missing" ? {} : { tunnel: unavailable }),
         fetchImpl: (async (_input, init) => {
@@ -534,7 +587,7 @@ describe("client link relay while the tunnel reconnects", () => {
     let calls = 0;
     const response = await relayLinkDataRequestImpl(new Request("http://127.0.0.1:10100/v1/models"), target, {
       tunnel: {
-        connected: () => connected,
+        connected: () => ({ kind: connected ? "match" : "unavailable" }),
         pending: () => pending,
         waitForConnected: async () => { pending = false; connected = false; return true; },
       },
@@ -587,26 +640,34 @@ describe("client link relay while the tunnel reconnects", () => {
     const response = await pending;
     expect(response.status).toBe(503);
     expect(response.headers.get("retry-after")).toBe("1");
-    expect(await response.json()).toEqual({ error: "link tunnel unavailable" });
+    // OCX-11: the legacy `error` string stays; `code` and `message` are the stable contract.
+    expect(await response.json()).toEqual({
+      error: "link tunnel unavailable",
+      code: "home_unreachable",
+      message: HOME_UNREACHABLE_MESSAGE,
+    });
     expect(calls).toBe(0);
   });
 
-  test("a connected tunnel adds no wait", async () => {
+  test("a connected tunnel adds no wait or routine diagnostic", async () => {
     let waited = 0;
-    const tunnel: LinkTunnelGate = { connected: () => true, pending: () => false, waitForConnected: async () => { waited += 1; return true; } };
+    const records: LinkDiagnosticRecord[] = [];
+    const tunnel: LinkTunnelGate = { connected: () => ({ kind: "match" }), pending: () => false, waitForConnected: async () => { waited += 1; return true; } };
     const response = await relayLinkDataRequest(relayRequest({ method: "POST", body: "{}" }), target, {
       tunnel,
+      diagnostic: row => { records.push(row); },
       fetchImpl: (async () => Response.json({ ok: true })) as typeof fetch,
     });
     expect(response.status).toBe(200);
     expect(waited).toBe(0);
+    expect(records).toEqual([]);
   });
 
   test("never replays a request after a reset, even while the tunnel reconnects", async () => {
     let pending = false;
     let calls = 0;
     let waited = 0;
-    const tunnel: LinkTunnelGate = { connected: () => !pending, pending: () => pending, waitForConnected: async () => { waited += 1; return true; } };
+    const tunnel: LinkTunnelGate = { connected: () => ({ kind: pending ? "unavailable" : "match" }), pending: () => pending, waitForConnected: async () => { waited += 1; return true; } };
     const response = await relayLinkDataRequest(relayRequest({ method: "POST", body: '{"input":"once"}' }), target, {
       tunnel,
       fetchImpl: (async (_input, init) => {
@@ -628,7 +689,7 @@ describe("client link relay while the tunnel reconnects", () => {
     let clock = 1_000;
     const waits: number[] = [];
     const tunnel: LinkTunnelGate = {
-      connected: () => !pending,
+      connected: () => ({ kind: pending ? "unavailable" : "match" }),
       pending: () => pending,
       waitForConnected: async timeoutMs => {
         waits.push(timeoutMs);
@@ -663,7 +724,7 @@ describe("client link relay while the tunnel reconnects", () => {
     calls = 0;
     let spentConnected = false;
     const spent = await relayLinkDataRequest(relayRequest({ method: "POST", body: "{}" }), target, {
-      tunnel: { connected: () => spentConnected, pending: () => !spentConnected,
+      tunnel: { connected: () => ({ kind: spentConnected ? "match" : "unavailable" }), pending: () => !spentConnected,
         waitForConnected: async () => { clock += LINK_RELAY_HOLD_MS; spentConnected = true; return true; } },
       now: () => clock,
       fetchImpl: (async () => {
@@ -687,7 +748,7 @@ describe("client link relay while the tunnel reconnects", () => {
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ input: "x".repeat(100_000) }),
       }), { tunnelPort: port, admissionKey: LINK_KEY }, {
         tunnel: {
-          connected: () => !pending,
+          connected: () => ({ kind: pending ? "unavailable" : "match" }),
           pending: () => pending,
           waitForConnected: async () => {
             home = Bun.serve({ hostname: "127.0.0.1", port, async fetch(req) { received.push(await req.text()); return Response.json({ ok: true }); } });
@@ -729,5 +790,319 @@ describe("client link relay while the tunnel reconnects", () => {
     const response = await pending;
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ relayed: true });
+  });
+});
+
+test("a transient owner deadline retries before forwarding even when diagnostics throw", async () => {
+  const { gate, checks } = observedGate(["deadline", "match"]);
+  let forwarded = 0;
+  const response = await relayLinkDataRequestImpl(relayRequest({ method: "POST", body: "untouched" }), target, {
+    tunnel: gate,
+    diagnostic: () => { throw new Error("diagnostic sink unavailable"); },
+    // This trusted fetch seam records only the final data dispatch.
+    fetchImpl: (async (_url, init) => { forwarded += 1; expect(await new Response(init?.body).text()).toBe("untouched"); return Response.json({ ok: true }); }) as typeof fetch,
+  });
+  expect(response.status).toBe(200);
+  expect(checks()).toBe(2);
+  expect(forwarded).toBe(1);
+});
+
+
+function observedGate(outcomes: Array<LinkAdmissionResult["kind"]>, onCheck?: () => void) {
+  let checks = 0;
+  const gate: LinkTunnelGate = {
+    connected() {
+      const kind = outcomes[Math.min(checks++, outcomes.length - 1)];
+      onCheck?.();
+      return { kind, elapsedMs: kind === "deadline" ? 2000 : 1, generation: 2, state: "connected" };
+    }, pending: () => false, waitForConnected: async () => false,
+  };
+  return { gate, checks: () => checks };
+}
+
+test.each(["mismatch", "lookup_error", "stale", "identity_unknown", "identity_mismatch", "unavailable"] as const)(
+  "does not retry an owner refusal without a deadline: %s", async kind => {
+    const { gate, checks } = observedGate([kind]);
+    let forwards = 0;
+    const response = await relayLinkDataRequestImpl(relayRequest({ method: "POST", body: "private" }), target, {
+      tunnel: gate, fetchImpl: (async () => { forwards++; return new Response("unexpected"); }) as typeof fetch,
+    });
+    expect(response.status).toBe(503);
+    expect(checks()).toBe(1);
+    expect(forwards).toBe(0);
+  });
+
+test("repeated owner deadlines stop after one recovery and correlate the final refusal", async () => {
+  const { gate, checks } = observedGate(["deadline"]);
+  const records: LinkDiagnosticRecord[] = [];
+  const response = await relayLinkDataRequestImpl(relayRequest({ method: "POST" }), target, { tunnel: gate, diagnostic: row => records.push(row) });
+  expect(response.status).toBe(503);
+  expect(checks()).toBe(2);
+  expect(response.headers.get("retry-after")).toBe("1");
+  const requestId = response.headers.get("x-opencodex-link-request-id");
+  expect(requestId).toMatch(/^[0-9a-f-]{36}$/);
+  expect(records.map(row => [row.event, row.outcome, row.attempt, row.requestId])).toEqual([
+    ["relay_retry", "deadline", 1, requestId], ["relay_failure", "deadline", 1, requestId],
+  ]);
+});
+
+test("an auth deadline retries fresh admission and delivers the original body once", async () => {
+  const { gate, checks } = observedGate(["match"]);
+  const records: LinkDiagnosticRecord[] = [];
+  let attempts = 0;
+  const response = await relayLinkDataRequestImpl(relayRequest({ method: "POST", body: "original bytes" }), target, {
+    tunnel: gate, diagnostic: row => { records.push(row); throw new Error("logging unavailable"); },
+    fetchImpl: (async (_url, init) => {
+      if (++attempts === 1) throw new LinkRelayAuthTimeoutError();
+      expect(await new Response(init?.body).text()).toBe("original bytes");
+      return new Response("ok");
+    }) as typeof fetch,
+  });
+  expect(await response.text()).toBe("ok");
+  expect(checks()).toBe(2);
+  expect(attempts).toBe(2);
+  expect(records.map(row => [row.event, row.outcome])).toEqual([
+    ["relay_retry", "auth_timeout"], ["relay_recovered", "recovered"],
+  ]);
+});
+
+test("an upstream 500 after a preflight retry is not reported as recovered", async () => {
+  const { gate, checks } = observedGate(["match"]);
+  const records: LinkDiagnosticRecord[] = [];
+  let attempts = 0;
+  const response = await relayLinkDataRequestImpl(relayRequest({ method: "POST" }), target, {
+    tunnel: gate, diagnostic: row => records.push(row),
+    fetchImpl: (async () => {
+      if (++attempts === 1) throw new LinkRelayAuthTimeoutError();
+      return new Response("upstream failed", { status: 500 });
+    }) as typeof fetch,
+  });
+  expect(response.status).toBe(500);
+  expect(await response.text()).toBe("upstream failed");
+  expect(checks()).toBe(2);
+  expect(attempts).toBe(2);
+  expect(records.map(row => [row.event, row.outcome])).toEqual([["relay_retry", "auth_timeout"]]);
+});
+
+test.each([false, true])("owner and auth deadlines share a single recovery budget (auth first: %s)", async authFirst => {
+  const { gate, checks } = observedGate(authFirst ? ["match", "deadline"] : ["deadline", "match"]);
+  let attempts = 0;
+  const response = await relayLinkDataRequestImpl(relayRequest({ method: "POST", body: "original" }), target, {
+    tunnel: gate, fetchImpl: (async () => { attempts++; throw new LinkRelayAuthTimeoutError(); }) as typeof fetch,
+  });
+  expect(response.status).toBe(503);
+  expect(checks()).toBe(2);
+  expect(attempts).toBe(1);
+});
+
+test.each([new LinkRelayAuthenticationError(), new Error("socket reset after dispatch")])(
+  "never retries authentication refusal or ambiguous transport failure: %s", async failure => {
+    const { gate, checks } = observedGate(["match"]);
+    let attempts = 0;
+    const response = await relayLinkDataRequestImpl(relayRequest({ method: "POST" }), target, {
+      tunnel: gate, fetchImpl: (async () => { attempts++; throw failure; }) as typeof fetch,
+    });
+    expect(response.status).toBe(503);
+    expect(checks()).toBe(1);
+    expect(attempts).toBe(1);
+  });
+
+test("caller cancellation during an owner deadline prevents both recovery and dispatch", async () => {
+  const abort = new AbortController();
+  const { gate, checks } = observedGate(["deadline", "match"], () => abort.abort());
+  let attempts = 0;
+  const response = await relayLinkDataRequestImpl(relayRequest({ method: "POST", signal: abort.signal }), target, {
+    tunnel: gate, fetchImpl: (async () => { attempts++; return new Response("unexpected"); }) as typeof fetch,
+  });
+  expect(response.status).toBe(503);
+  expect(checks()).toBe(1);
+  expect(attempts).toBe(0);
+});
+
+test("a real five-second silent preflight recovers on a new socket and nonce without replaying data", async () => {
+  let challenges = 0, dispatches = 0;
+  const records: LinkDiagnosticRecord[] = [];
+  const nonces: string[] = [];
+  const ports: number[] = [];
+  const sessions = createLinkRelaySessions({ fingerprints: () => [serviceApiTokenFingerprint(LINK_KEY)] });
+  const home = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(req, server) {
+    const url = new URL(req.url);
+    if (url.pathname === LINK_RELAY_AUTH_PATH) {
+      challenges++;
+      nonces.push(url.searchParams.get("nonce")!);
+      ports.push(server.requestIP(req)!.port);
+      expect(req.headers.has("authorization")).toBe(false);
+      if (challenges === 1) return new Promise<Response>(() => {});
+    }
+    return sessions.dispatch(req, server, async data => {
+      dispatches++;
+      expect(await data.text()).toBe("sent exactly once");
+      return new Response("recovered");
+    });
+  } });
+  servers.push(home);
+  const { gate, checks } = observedGate(["match"]);
+  const response = await relayLinkDataRequestImpl(relayRequest({ method: "POST", body: "sent exactly once" }), {
+    ...target, tunnelPort: home.port!, linkId: `lnk_${"a".repeat(16)}`, apiKeyId: "ocx_data_fixture",
+  }, { tunnel: gate, diagnostic: row => records.push(row) });
+  expect(response.status).toBe(200);
+  expect(await response.text()).toBe("recovered");
+  expect(challenges).toBe(2);
+  expect(new Set(nonces).size).toBe(2);
+  expect(new Set(ports).size).toBe(2);
+  expect(checks()).toBe(2);
+  expect(dispatches).toBe(1);
+  const retry = records.find(row => row.event === "relay_retry" && row.outcome === "auth_timeout");
+  expect(retry?.elapsedMs).toBeGreaterThanOrEqual(4500);
+  expect(retry?.elapsedMs).toBeLessThan(10_000);
+}, 12_000);
+
+
+test("repeated auth deadlines stop after the second preflight without dispatching data", async () => {
+  const { gate, checks } = observedGate(["match"]);
+  const records: LinkDiagnosticRecord[] = [];
+  let attempts = 0;
+  const response = await relayLinkDataRequestImpl(relayRequest({ method: "POST", body: "untouched" }), target, {
+    tunnel: gate, diagnostic: row => records.push(row), fetchImpl: (async () => {
+      attempts++;
+      await Bun.sleep(20);
+      throw new LinkRelayAuthTimeoutError();
+    }) as typeof fetch,
+  });
+  expect(response.status).toBe(503);
+  expect(checks()).toBe(2);
+  expect(attempts).toBe(2);
+  expect(records.map(row => [row.event, row.outcome])).toEqual([
+    ["relay_retry", "auth_timeout"], ["relay_failure", "auth_timeout"],
+  ]);
+  for (const record of records) expect(record.elapsedMs).toBeGreaterThanOrEqual(15);
+});
+
+test("concurrent requests keep their recovery budget and correlation separate", async () => {
+  const records: LinkDiagnosticRecord[] = [];
+  const first = observedGate(["deadline"]);
+  const second = observedGate(["deadline"]);
+  const responses = await Promise.all([first, second].map(({ gate }) => relayLinkDataRequestImpl(
+    relayRequest({ method: "POST" }), target, { tunnel: gate, diagnostic: row => records.push(row) },
+  )));
+  const ids = responses.map(response => response.headers.get("x-opencodex-link-request-id"));
+  expect(new Set(ids).size).toBe(2);
+  for (const id of ids) {
+    expect(records.filter(row => row.requestId === id).map(row => [row.event, row.attempt])).toEqual([
+      ["relay_retry", 1], ["relay_failure", 1],
+    ]);
+  }
+  expect(first.checks()).toBe(2);
+  expect(second.checks()).toBe(2);
+});
+
+
+test("an oversized streamed body remains a 413 when the credential-free auth deadline expires", async () => {
+  const records: LinkDiagnosticRecord[] = [];
+  let attempts = 0;
+  const response = await relayLinkDataRequestImpl(relayRequest({ method: "POST", body: new ReadableStream({
+    start(controller) { controller.enqueue(new Uint8Array(4)); controller.close(); },
+  }) }), target, {
+    tunnel: connectedTunnel, bodyLimitBytes: 3, diagnostic: row => records.push(row),
+    fetchImpl: (async () => {
+      attempts++;
+      // The cap may prefetch while authentication is pending, before data dispatch starts.
+      await new Promise<void>(resolve => setTimeout(resolve, 0));
+      throw new LinkRelayAuthTimeoutError();
+    }) as typeof fetch,
+  });
+  expect(response.status).toBe(413);
+  expect(await response.json()).toEqual({ error: "link relay request body too large" });
+  expect(attempts).toBe(1);
+  expect(records.some(row => row.event === "relay_retry")).toBe(false);
+});
+
+/** One raw HTTP/1.1 exchange, so a test can send a request target no URL parser has normalized. */
+async function rawExchange(port: number, head: string, body = ""): Promise<number> {
+  return await new Promise<number>((resolve, reject) => {
+    let data = "";
+    Bun.connect({ hostname: "127.0.0.1", port, socket: {
+      open(socket) { socket.write(head + "\r\n" + body); },
+      data(_socket, chunk) { data += new TextDecoder().decode(chunk); },
+      close() { resolve(Number(/^HTTP\/1\.1 (\d{3})/.exec(data)?.[1] ?? 0)); },
+      error(_socket, error) { reject(error); },
+    } }).catch(reject);
+  });
+}
+
+describe("a link Child's local admin token reads only the Home's quota pool (#8999)", () => {
+  const ADMIN = "child-admin-token-fixture-8999";
+  const POOL = "/v1/link-management/api/quota-pool";
+  let previousAdmin: string | undefined;
+  beforeEach(() => { previousAdmin = process.env.OPENCODEX_ADMIN_AUTH_TOKEN; process.env.OPENCODEX_ADMIN_AUTH_TOKEN = ADMIN; });
+  afterEach(() => {
+    if (previousAdmin === undefined) delete process.env.OPENCODEX_ADMIN_AUTH_TOKEN;
+    else process.env.OPENCODEX_ADMIN_AUTH_TOKEN = previousAdmin;
+  });
+
+  function child() {
+    const seen: { method: string; path: string; headers: Record<string, string>; body: string }[] = [];
+    const hub = authenticatedHome(async req => {
+      const url = new URL(req.url);
+      seen.push({ method: req.method, path: url.pathname + url.search, headers: Object.fromEntries(req.headers), body: await req.text() });
+      return Response.json({ schema: "ocx.quota-pool/1" }, { headers: { "cache-control": "no-store" } });
+    });
+    servers.push(hub);
+    // The key arrives through the runtime's own seam, so the case does not depend on the key file's ACL.
+    const machine = startMachineListener(0, { state: linkConnection(hub.port!), linkTunnel: connectedTunnel, linkKeySource: () => LINK_KEY });
+    servers.push(machine);
+    const get = (target: string, init: RequestInit = {}) => fetch(new URL("/api/machine/hub-relay" + target, machine.url), init);
+    return { seen, get, port: machine.port! };
+  }
+
+  test("GET and HEAD /api/quota-pool reach the Home with the admin token, as Bearer or x-opencodex-api-key", async () => {
+    const h = child();
+    const bearer = await h.get("/api/quota-pool", { headers: { authorization: "Bearer " + ADMIN } });
+    expect(bearer.status).toBe(200);
+    expect(await bearer.json()).toEqual({ schema: "ocx.quota-pool/1" });
+    expect((await h.get("/api/quota-pool?view=1", { headers: { "x-opencodex-api-key": ADMIN } })).status).toBe(200);
+    expect((await h.get("/api/quota-pool", { method: "HEAD", headers: { authorization: "Bearer " + ADMIN } })).status).toBe(200);
+    expect(h.seen.map(entry => [entry.method, entry.path])).toEqual([["GET", POOL], ["GET", POOL + "?view=1"], ["HEAD", POOL]]);
+    // The Home sees the link key the relay attached, never the Child's admin token.
+    for (const entry of h.seen) expect(JSON.stringify(entry.headers)).not.toContain(ADMIN);
+  });
+
+  test("every other path, method and refresh query stays closed to the admin token", async () => {
+    const h = child();
+    const admin = { authorization: "Bearer " + ADMIN };
+    for (const target of ["/api/usage", "/api/providers", "/api/settings", "/api/quota-pool/", "/api/Quota-Pool", "/api/quota-pool%2F", "/api%2Fquota-pool", "/api/quota%2Dpool"]) {
+      const response = await h.get(target, { headers: admin });
+      expect({ target, status: response.status }).toEqual({ target, status: 401 });
+    }
+    for (const method of ["POST", "PUT", "DELETE", "PATCH"]) {
+      const response = await h.get("/api/quota-pool", { method, headers: { ...admin, "content-type": "application/json" }, body: "{}" });
+      expect({ method, status: response.status }).toEqual({ method, status: 401 });
+    }
+    for (const query of ["?refresh=1", "?%72efresh=1", "?view=1&refresh=1&refresh=2", "?reload=1", "?force=true", "?quota=1"]) {
+      const response = await h.get("/api/quota-pool" + query, { headers: admin });
+      expect({ query, status: response.status }).toEqual({ query, status: 403 });
+      expect((await response.json()).code).toBe("link_child_read_only");
+    }
+    expect((await h.get("/api/quota-pool")).status).toBe(401);
+    expect((await h.get("/api/quota-pool", { headers: { authorization: "Bearer not-the-admin-token" } })).status).toBe(401);
+    expect((await h.get("/api/quota-pool", { headers: { ...admin, origin: "http://evil.example" } })).status).toBe(403);
+    expect(h.seen).toEqual([]);
+  });
+
+  test("raw request targets resolve to the quota pool or are refused, and nothing the caller adds reaches the Home", async () => {
+    const h = child();
+    const head = (target: string, extra = "") => "GET " + target + " HTTP/1.1\r\nHost: 127.0.0.1:" + h.port + "\r\nAuthorization: Bearer " + ADMIN + "\r\nConnection: close\r\n" + extra;
+    for (const target of ["/api/machine/hub-relay/api/quota-pool%2F..%2Fusage", "/api/machine/hub-relay/api/quota-pool%252F", "/api/machine/hub-relay//api/quota-pool",
+      "/api/machine/hub-relay/api/%71uota-pool"]) {
+      expect({ target, status: await rawExchange(h.port, head(target)) }).toEqual({ target, status: 401 });
+    }
+    // Dot segments normalize before the check, so they can only ever name the admitted read.
+    expect(await rawExchange(h.port, head("/api/machine/hub-relay/api/usage/../quota-pool"))).toBe(200);
+    const injected = "Cookie: ocx_session=fixture\r\nX-Forwarded-Host: evil.example\r\nForwarded: for=203.0.113.9\r\nX-Opencodex-Link-Id: lnk_ffffffffffffffff\r\nContent-Length: 7\r\n";
+    expect(await rawExchange(h.port, head("/api/machine/hub-relay/api/quota-pool", injected), "smuggle")).toBe(200);
+    expect(h.seen.map(entry => entry.path)).toEqual([POOL, POOL]);
+    const last = h.seen.at(-1)!;
+    expect(last.body).toBe("");
+    for (const value of ["ocx_session", "evil.example", "203.0.113.9", "lnk_ffffffffffffffff", ADMIN]) expect(JSON.stringify(last.headers)).not.toContain(value);
   });
 });

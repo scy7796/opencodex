@@ -1,5 +1,5 @@
 import {
-  MAX_CONFIGURABLE_INBOUND_BODY_BYTES,
+  compressedBodyDecodeLimit,
   MAX_DECOMPRESSED_BODY_BYTES,
   resolveInboundBodyLimitBytes,
 } from "./request-decompress";
@@ -7,17 +7,18 @@ import { withCors, type RequestPolicyView } from "./auth-cors";
 import { codexCompatibleUrl } from "../codex/context-compat";
 import { addFinalRequestLog, markLocalRequestLogRefusal } from "./request-log";
 import type { WorkflowRefusalLog } from "./workflow-refusal";
+import { inboundBodyBudget, bindInboundBodyLease, type InboundBodyBudget } from "./inbound-body-budget";
+import { isGeminiBodyPath } from "./gemini-native-paths";
+import { OLLAMA_JSON_BODY_ROUTES } from "./ollama-native-paths";
 
-/** Admission units, not a bound on process RSS or the size of parsed object graphs. */
-export const MAX_CONCURRENT_INBOUND_BODY_BYTES = MAX_CONFIGURABLE_INBOUND_BODY_BYTES;
-let reservedInboundBodyBytes = 0;
+export { configureInboundBodyBudget, MAX_CONCURRENT_INBOUND_BODY_BYTES } from "./inbound-body-budget";
 
 // Match the HTTP routes whose JSON readers use maxInboundBodyBytes. Keep the
 // current image/search/count_tokens support; management, audio, context relay,
 // and WebSocket frames have separate limits and are not part of this gate.
 // Exported so the contract tests classify the dispatcher's own route list
 // instead of copying it: a new loopback route has to land in one of these two
-// sets, or `tests/server/server-request-body-size.test.ts` fails.
+// sets, or `tests/server/inbound-body-admission.test.ts` fails.
 export const CONFIGURABLE_JSON_BODY_ROUTES: ReadonlySet<string> = new Set([
   "/v1/responses",
   "/v1/responses/compact",
@@ -26,6 +27,7 @@ export const CONFIGURABLE_JSON_BODY_ROUTES: ReadonlySet<string> = new Set([
   "/v1/messages/count_tokens",
   "/v1/images/generations",
   "/v1/images/edits",
+  "/v1/videos",
   "/v1/alpha/search",
 ]);
 
@@ -41,6 +43,7 @@ export const UNGATED_LOOPBACK_ROUTES: ReadonlySet<string> = new Set([
   "/v1/realtime",
   "/v1/realtime/calls",
   "/v1/live",
+  "/v1/live/sessions",
 ]);
 
 export class InboundBodyCapacityError extends Error {
@@ -134,11 +137,22 @@ function retainUntilResponseSettles(response: Response, signal: AbortSignal, rel
   return wrapped;
 }
 
+/** A body that will be decoded: any Content-Encoding other than identity. */
+function encodedBody(req: Request): boolean {
+  const encoding = req.headers.get("content-encoding")?.trim().toLowerCase();
+  return encoding !== undefined && encoding !== "" && encoding !== "identity";
+}
+
 /**
- * Own one raised-limit HTTP request from before body reading through response
- * EOF/error or settled cancellation. Call only at the admitted HTTP boundary,
+ * Own one raised-limit or encoded HTTP request from before body reading through response
+ * EOF/error or settled cancellation. An encoded body joins the shared budget at every limit
+ * (#3023): it reserves what it may decode to (`compressedBodyDecodeLimit` of its declared wire
+ * bytes, or the whole limit without a declaration) before a byte is read, and the reader shrinks
+ * that to the measured size, so the decoded bodies held at once stay within the budget however
+ * small their wire bytes are. An identity body at the default limit is not gated, as before. Call only at the admitted HTTP boundary,
  * after auth/origin checks, not from readers or internal combo/translation hops.
  * pathname is the same canonical pathname used by the server's dispatcher.
+ * The optional budget/wait override isolates lifecycle tests from the process-wide owner.
  */
 export async function withRaisedInboundBodyAdmission(
   req: Request,
@@ -146,10 +160,14 @@ export async function withRaisedInboundBodyAdmission(
   configuredLimit: number | undefined,
   work: () => Promise<Response>,
   onRefusal: (response: Response) => Response = response => response,
+  options?: { budget?: InboundBodyBudget; maxWaitMs?: number; onAdmissionError?: (error: unknown) => Response },
 ): Promise<Response> {
   const maxBytes = resolveInboundBodyLimitBytes(configuredLimit);
-  if (req.method !== "POST" || !CONFIGURABLE_JSON_BODY_ROUTES.has(pathname)
-    || maxBytes <= MAX_DECOMPRESSED_BODY_BYTES || req.signal.aborted) {
+  // Native Ollama generation routes are served only on the authenticated listener, so they sit in
+  // their own set: the loopback oracle checks CONFIGURABLE_JSON_BODY_ROUTES against that allowlist.
+  const raised = maxBytes > MAX_DECOMPRESSED_BODY_BYTES;
+  if (req.method !== "POST" || !(CONFIGURABLE_JSON_BODY_ROUTES.has(pathname) || OLLAMA_JSON_BODY_ROUTES.has(pathname) || isGeminiBodyPath(pathname))
+    || !(raised || encodedBody(req)) || req.signal.aborted) {
     return work();
   }
   const declared = req.headers.get("content-length");
@@ -159,18 +177,29 @@ export async function withRaisedInboundBodyAdmission(
     // protocol-specific 413 win over temporary capacity refusal, unchanged.
     return work();
   }
-  if (maxBytes > MAX_CONCURRENT_INBOUND_BODY_BYTES - reservedInboundBodyBytes) {
+  const reservation = raised || !Number.isFinite(declaredBytes) ? maxBytes : compressedBodyDecodeLimit(declaredBytes, maxBytes);
+  let lease;
+  try {
+    lease = await (options?.budget ?? inboundBodyBudget).acquire(reservation, req.signal, options?.maxWaitMs);
+  } catch (error) {
+    cancelUnreadBody(req, error);
+    if (options?.onAdmissionError) return options.onAdmissionError(error);
+    throw error;
+  }
+  if (!lease) {
     const error = new InboundBodyCapacityError();
     cancelUnreadBody(req, error);
     return onRefusal(capacityResponse(pathname, error));
   }
-  reservedInboundBodyBytes += maxBytes;
-  let released = false;
-  const release = (): void => {
-    if (released) return;
-    released = true;
-    reservedInboundBodyBytes -= maxBytes;
-  };
+  // An immediate grant can race a disconnect before this async function resumes.
+  if (req.signal.aborted) {
+    lease.release();
+    cancelUnreadBody(req, req.signal.reason);
+    if (options?.onAdmissionError) return options.onAdmissionError(req.signal.reason);
+    throw req.signal.reason;
+  }
+  const unbind = bindInboundBodyLease(req, lease);
+  const release = (): void => { unbind(); lease.release(); };
   try {
     return retainUntilResponseSettles(await work(), req.signal, release);
   } catch (error) {
@@ -190,6 +219,8 @@ export function runAdmittedBodyWork(
   configuredLimit: number | undefined,
   work: () => Promise<Response>,
   refusalLog?: WorkflowRefusalLog,
+  mapRefusal?: (response: Response) => Response,
+  onAdmissionError?: (error: unknown) => Response,
 ): Promise<Response> {
   return withRaisedInboundBodyAdmission(req, codexCompatibleUrl(req.url).pathname, configuredLimit, work, refused => {
     if (refusalLog) {
@@ -200,6 +231,6 @@ export function runAdmittedBodyWork(
       });
       refusalLog.onLogged?.();
     }
-    return withCors(refused, req, policy);
-  });
+    return withCors(mapRefusal ? mapRefusal(refused) : refused, req, policy);
+  }, onAdmissionError ? { onAdmissionError } : undefined);
 }

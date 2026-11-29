@@ -1,8 +1,8 @@
-import { describe, expect, test } from "bun:test";
-import { Agent, request as httpRequest } from "node:http";
+import { describe, expect, jest, test } from "bun:test";
+import { Agent, createServer, request as httpRequest, type RequestListener } from "node:http";
 import type { Server } from "bun";
 import { gzipSync } from "node:zlib";
-import { fetchBoundLinkRelay, LinkRelayAuthenticationError } from "../../src/client/link-relay-transport";
+import { fetchBoundLinkRelay, LinkRelayAuthenticationError, LinkRelayAuthTimeoutError, probeLinkRelayPreflight } from "../../src/client/link-relay-transport";
 import { relayLinkDataRequest, HOME_INITIATED_LINK_TUNNEL } from "../../src/client/link-relay";
 import { createLinkRelaySessions } from "../../src/server/index/link-relay-sessions";
 import { createLinkListenerLifecycle } from "../../src/server/index/link-listener";
@@ -10,7 +10,7 @@ import { createOptionalListenerSet } from "../../src/server/index/optional-liste
 import { serviceApiTokenFingerprint } from "../../src/lib/service-secrets";
 import type { LinkStore } from "../../src/link/store";
 import type { OcxConfig } from "../../src/types";
-import { LINK_RELAY_AUTH_PATH, LINK_RELAY_SESSION_HEADER, linkRelayChallenge, linkRelayProof } from "../../src/link/relay-auth";
+import { LINK_RELAY_AUTH_PATH, LINK_RELAY_PROBE_HEADER, LINK_RELAY_SESSION_HEADER, linkRelayChallenge, linkRelayProof } from "../../src/link/relay-auth";
 
 const key = `ocx_data_${"a".repeat(40)}`, pendingKey = `ocx_data_${"b".repeat(40)}`;
 const keyId = "test-link-key", linkId = "lnk_0123456789abcdef";
@@ -43,6 +43,19 @@ async function rawGet(url: URL, agent: Agent, headers?: Record<string, string>) 
   });
 }
 
+async function withHttpPeer(handler: RequestListener, run: (port: number) => Promise<void>) {
+  const server = createServer(handler);
+  try {
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("missing peer port");
+    await run(address.port);
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  }
+}
+
 describe("connection-bound link relay", () => {
   test("direction and both identities are authenticated", () => {
     const nonce = "c".repeat(64);
@@ -68,6 +81,8 @@ describe("connection-bound link relay", () => {
       expect(response.status).toBe(200); expect(await response.json()).toEqual({ ok: true });
       expect(peers).toHaveLength(2); expect(peers[0]).toBe(peers[1]);
       expect(seen[0]!.has("authorization")).toBe(false);
+      // A relayed request's preflight reserves its session; only readiness probes are probe-only.
+      expect(seen[0]!.has(LINK_RELAY_PROBE_HEADER)).toBe(false);
       expect(seen[1]!.get("authorization")).toBe(`Bearer ${key}`);
       expect(bodies).toEqual(['{"input":"hello"}']);
     } finally { await home.stop(true); }
@@ -108,14 +123,138 @@ describe("connection-bound link relay", () => {
 
   test("an unrecognized or invalid peer gets no credentials or body, and missing identity refuses locally", async () => {
     const requests: Request[] = [];
-    const home = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: req => { requests.push(req); return new Response(null, { status: 404 }); } });
+    const home = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: req => {
+      requests.push(req);
+      return new Response(null, requests.length === 1 ? { status: 404 }
+        : { status: 204, headers: { "x-opencodex-link-proof": "0".repeat(64) } });
+    } });
     try {
       await expect(fetchBoundLinkRelay(target(home.port!), `${home.url}v1/models`, {})).rejects.toBeInstanceOf(LinkRelayAuthenticationError);
       expect(requests).toHaveLength(1); expect(requests[0]!.headers.has("authorization")).toBe(false);
       expect(requests[0]!.method).toBe("GET"); expect(requests[0]!.body).toBeNull();
+      await expect(fetchBoundLinkRelay(target(home.port!), `${home.url}v1/models`, {})).rejects.toBeInstanceOf(LinkRelayAuthenticationError);
+      expect(requests).toHaveLength(2);
+      expect(requests[1]!.headers.has("authorization")).toBe(false); expect(requests[1]!.body).toBeNull();
       await expect(fetchBoundLinkRelay({ tunnelPort: home.port!, admissionKey: key }, `${home.url}v1/models`, {})).rejects.toThrow();
-      expect(requests).toHaveLength(1);
+      expect(requests).toHaveLength(2);
     } finally { await home.stop(true); }
+  });
+
+  test("a silent actual peer expires only the credential-free auth deadline without touching the body", async () => {
+    const authTimeoutMs = 20;
+    const seen: Array<{ url: string; authorization: string | undefined; body: string }> = [];
+    let bodyRead = false, bodyCancelled = false;
+    const body = new ReadableStream({
+      pull() { bodyRead = true; }, cancel() { bodyCancelled = true; },
+    }, { highWaterMark: 0 });
+    await withHttpPeer(req => {
+      const record = { url: req.url!, authorization: req.headers.authorization, body: "" };
+      seen.push(record);
+      req.on("data", chunk => { record.body += chunk.toString(); });
+      // Keep the peer silent and expire the caller's clock after the real probe arrives.
+      req.once("end", () => jest.advanceTimersByTime(authTimeoutMs));
+    }, async port => {
+      // A missing probe still releases the socket and restores real timers.
+      const signal = AbortSignal.timeout(2_000); // well inside the 5 s test timeout
+      jest.useFakeTimers();
+      try {
+        await expect(fetchBoundLinkRelay(target(port), `http://127.0.0.1:${port}/v1/responses`, {
+          method: "POST", headers: { authorization: `Bearer ${key}` }, body, signal,
+        }, { authTimeoutMs })).rejects.toBeInstanceOf(LinkRelayAuthTimeoutError);
+      } finally { jest.useRealTimers(); }
+      expect(seen).toHaveLength(1);
+      expect(new URL(seen[0]!.url, "http://peer").pathname).toBe(LINK_RELAY_AUTH_PATH);
+      expect(seen[0]!.authorization).toBeUndefined(); expect(seen[0]!.body).toBe("");
+      expect(bodyRead).toBe(false); expect(bodyCancelled).toBe(false); expect(body.locked).toBe(false);
+    });
+  });
+
+  test("parent abort during a real auth probe is not an auth deadline", async () => {
+    const parent = new AbortController();
+    let probes = 0;
+    await withHttpPeer(() => { probes++; parent.abort(new DOMException("caller stopped", "AbortError")); }, async port => {
+      const error = await fetchBoundLinkRelay(target(port), `http://127.0.0.1:${port}/v1/models`, {
+        signal: parent.signal,
+      }, { authTimeoutMs: 40 }).catch(error => error);
+      expect(error).toBeInstanceOf(Error);
+      expect(error).not.toBeInstanceOf(LinkRelayAuthTimeoutError);
+      expect(probes).toBe(1);
+    });
+  });
+
+  for (const failure of ["header timeout", "reset"] as const) {
+    test(`post-proof data ${failure} is never a preflight auth timeout`, async () => {
+      const parent = new AbortController();
+      const dataReceived = gate();
+      const timeoutReason = new DOMException("data headers timed out", "TimeoutError");
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let pending: Promise<unknown> | undefined;
+      let resetData: (() => void) | undefined;
+      let settled = false;
+      let probes = 0, dataRequests = 0;
+      jest.useFakeTimers();
+      try {
+        await withHttpPeer((req, res) => {
+          const url = new URL(req.url!, "http://peer");
+          if (url.pathname === "/checkpoint") { res.writeHead(204); res.end(); return; }
+          if (url.pathname === LINK_RELAY_AUTH_PATH) {
+            probes++;
+            res.writeHead(204, { "x-opencodex-link-proof": linkRelayProof(fp, "listener", keyId, linkId,
+              url.searchParams.get("nonce")!)! });
+            res.end(); return;
+          }
+          dataRequests++;
+          resetData = () => req.socket.destroy();
+          dataReceived.resolve();
+        }, async port => {
+          const checkpointAgent = new Agent({ keepAlive: true, maxSockets: 1 });
+          const checkpoint = async () => {
+            // Real HTTP round trips advance native socket/close processing while fake time stays fixed.
+            for (let turn = 0; turn < 2; turn++) {
+              expect((await rawGet(new URL(`http://127.0.0.1:${port}/checkpoint`), checkpointAgent)).status).toBe(204);
+            }
+          };
+          try {
+            pending = fetchBoundLinkRelay(target(port), `http://127.0.0.1:${port}/v1/models`, {
+              headers: { authorization: `Bearer ${key}` }, signal: parent.signal,
+            }, { authTimeoutMs: 20 }).then(
+              response => { settled = true; return response; },
+              error => { settled = true; return error; },
+            );
+            expect(await Promise.race([
+              dataReceived.promise.then(() => "data"),
+              pending.then(() => "settled-before-data"),
+            ])).toBe("data");
+            expect(probes).toBe(1); expect(dataRequests).toBe(1);
+            if (failure === "reset") resetData!();
+            else {
+              timer = setTimeout(() => parent.abort(timeoutReason), 40);
+              jest.advanceTimersByTime(20);
+              await checkpoint();
+              expect(parent.signal.aborted).toBe(false);
+              expect(settled).toBe(false);
+              jest.advanceTimersByTime(19);
+              await checkpoint();
+              expect(parent.signal.aborted).toBe(false);
+              expect(settled).toBe(false);
+              jest.advanceTimersByTime(1);
+              expect(parent.signal.aborted).toBe(true);
+              expect(parent.signal.reason).toBe(timeoutReason);
+            }
+            const error = await pending;
+            expect(error).toBeInstanceOf(Error);
+            expect(error).not.toBeInstanceOf(LinkRelayAuthTimeoutError);
+          } finally { checkpointAgent.destroy(); clearTimeout(timer); parent.abort(); await pending; }
+        });
+      } finally { jest.useRealTimers(); }
+    });
+  }
+
+  test("auth deadline overrides must be finite and positive", async () => {
+    for (const authTimeoutMs of [0, -1, NaN, Infinity]) {
+      await expect(fetchBoundLinkRelay(target(1), "http://127.0.0.1:1/v1/models", {}, { authTimeoutMs }))
+        .rejects.toBeInstanceOf(RangeError);
+    }
   });
 
   test("a removed last link cannot release its port while an authenticated response is still streaming", async () => {
@@ -162,6 +301,30 @@ describe("connection-bound link relay", () => {
       await drain; expect(done).toBe(true);
       expect((await rawGet(proofUrl(home.port!).url, agent)).status).toBe(404);
     } finally { agent.destroy(); await home.stop(true); }
+  });
+
+  test("a readiness preflight is proven without reserving a session or holding the listener's drain", async () => {
+    let dispatched = 0;
+    const book = createLinkRelaySessions({ fingerprints: () => [fp], reservationMs: 60_000 });
+    const home = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: (req, server) => book.dispatch(req, server,
+      async () => { dispatched++; return new Response("data"); }) });
+    const agent = new Agent({ keepAlive: true, maxSockets: 1 });
+    try {
+      expect(await probeLinkRelayPreflight(target(home.port!), { timeoutMs: 2_000 })).toBe("ok");
+      // A probe-marked proof is still a valid answer, but its nonce authorizes nothing afterwards.
+      const { url, proof } = proofUrl(home.port!);
+      const answered = await rawGet(url, agent, { [LINK_RELAY_PROBE_HEADER]: "1" });
+      expect(answered.status).toBe(204);
+      expect(answered.headers["x-opencodex-link-proof"]).toBe(proof.expected);
+      expect((await rawGet(new URL("/v1/models", home.url), agent, { [LINK_RELAY_SESSION_HEADER]: proof.nonce })).status).toBe(404);
+      expect(dispatched).toBe(0);
+      // With nothing reserved, a drain settles in the same turn instead of after the lease.
+      const settled = await Promise.race([
+        book.drain().then(() => "drained"),
+        new Promise<string>(resolve => setImmediate(() => resolve("pending"))),
+      ]);
+      expect(settled).toBe("drained");
+    } finally { book.abortReservations(); agent.destroy(); await home.stop(true); }
   });
 
   test("real optional-listener lookup accepts current and pending keys, but expiry, commit, abort and removal revoke old proofs", async () => {

@@ -1,3 +1,4 @@
+import { wasAccountAutoPaused } from "./account-auto-pause";
 import { anthropicModelFamily } from "./anthropic-model-quota";
 /** Narrow pre-output account recovery, fenced to the bearer that physically sent the turn. */
 import { readBoundedResponseBody } from "../lib/bounded-body";
@@ -35,6 +36,13 @@ export function bindAnthropicRefusalCredentialForSend(response: Response, owner:
 export function carryAnthropicRefusalCredential(source: Response, target: Response): void {
   const sent = responseCredentials.get(source);
   if (sent) responseCredentials.set(target, sent);
+}
+
+/** Classify a replay by the credential that sent the refusal, even after store selection moves. */
+export function anthropicRefusalCredentialChanged(response: Response, replacement: OAuthAccessSnapshot): boolean {
+  const sent = responseCredentials.get(response);
+  return !sent || sent.provider !== replacement.provider || sent.accountId !== replacement.accountId
+    || sent.generation !== replacement.generation;
 }
 
 /** Recheck after body consumption: a late refusal cannot acquire a replacement login's authority. */
@@ -117,6 +125,12 @@ export async function rotateAnthropicAccountOnResponseForInstance(
   const { pauseAnthropicRateAdmission, anthropicRatePauseUntil } = anthropicRatePolicyFor(instance);
   const { recordAnthropicAccountRefusal, rotateAnthropicAccountOnRefusal,
     hasAnthropicFailoverQuorum, isAnthropicAccountPoolEnabled, pickAlternateAnthropicAccount } = routing;
+  if (wasAccountAutoPaused(response)) {
+    routing.clearAnthropicSessionAffinityForAccount(sent.accountId);
+    if (!options.canRetry || options.signal?.aborted) return null;
+    return pickAlternateAnthropicAccount(options.config, sent.accountId, Date.now(),
+      options.currentDecision ? options.currentDecision() : options.decision ?? null, options.model, options.excludedAccountIds);
+  }
   const ownedCurrent = () => {
     if (configuredAnthropicInstance(options.config, instance) !== instance
       || !anthropicPhysicalSendOwnershipIsCurrent(sent)) return undefined;

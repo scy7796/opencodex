@@ -3,8 +3,8 @@ import ModelCatalogSettingsPanels from "../components/ModelCatalogSettingsPanels
 import ModelDisplayNameDialog from "../components/ModelDisplayNameDialog";
 import ModelPriceDialog from "../components/ModelPriceDialog";
 import ModelSettingsDialog from "../components/ModelSettingsDialog";
-import { fetchCodexAppServerState } from "../codex-app-server-state";
-import type { AppServerStateOutcome } from "../codex-app-server-state";
+import { fetchCodexAppServerState, type AppServerStateOutcome } from "../codex-app-server-state";
+import { ModelsReloadFocusBoundary } from "./models-reload-focus-boundary";
 import { useCodexRestart } from "../use-codex-restart";
 import { confirmAction } from "../action-dialogs";
 import { editModelAlias, editProviderAlias } from "./models-alias-editing";
@@ -17,7 +17,9 @@ import { modelLabel } from "../model-display";
 import { formatProviderDisplayName, providerDisplaySlug } from "../provider-icons";
 import { readJsonIfOk, readJsonOrThrow } from "../fetch-json";
 import { ownRecordValue } from "../own-record-value";
-import { describeIntegrationRefusalParts } from "./integrations/refusal-copy";
+import { IntegrationRefreshWarning } from "../components/integration-refresh-warning";
+import { rowVisibilityTarget, savedRowVisible } from "../model-visibility-rows";
+import { ModelsOverallPanel } from "./models-overall/ModelsOverallPanel";
 import { readSessionListCache, writeSessionListCache } from "../session-list-cache";
 import { setClientResourceData } from "../client-resource";
 import { createBoundedFetch, type BoundedFetch } from "../bounded-fetch";
@@ -80,21 +82,27 @@ import {
   REASONING_EFFORT_LEVELS,
   routedModelOptions,
   parseContextWindowDraft,
+  normalizeV2Status,
   type ModelPresetView,
   type ModelRow,
   type ProviderContextCapsResponse,
-  type ShadowCallData,
   type V2Status,
 } from "./models-shared";
 import { DiscoveryDependencyHint, EmptyProviderHint } from "./models-provider-hints";
+import PlaintextV2ConsentModal from "../components/PlaintextV2ConsentModal";
 import SubagentSurfaceWarningModal from "../components/SubagentSurfaceWarningModal";
-import { SUBAGENT_SURFACE_GUIDE_URL, readSubagentSurfaceAdvisory } from "../subagent-surface";
+import { SUBAGENT_SURFACE_GUIDE_URL, confirmsPlaintextV2Mode, readSubagentSurfaceAdvisory, subagentSurfaceModes, type SubagentSurfaceMode } from "../subagent-surface";
 import { shadowCallModelOptions } from "./dashboard-shared";
-import { shadowSourceModelBadge, shadowSourceModelLabel } from "./shadow-call-source";
+import { ShadowCallSettingsRow } from "./shadow-call-settings-row";
 import { ModelCatalogDelivery } from "./models-catalog-state";
 import { CustomModelsSummary, InfoHint, ModelsSettingsPanel, SettingsRow } from "./models-settings-panel";
 import { modelsSettingsSummary } from "./models-settings-summary";
 import { useAutoReviewSettings } from "./use-auto-review-settings";
+import { useShadowCallSettings } from "./use-shadow-call-settings";
+import { Button } from "@/components/ui-v2/button";
+import { ModelsAbout } from "../components/v2-models/models-about";
+import { ModelsProviderRail } from "../components/v2-models/models-provider-rail";
+import { ProviderMark } from "../components/v2-models/provider-mark";
 
 type CachedModelsPage = {
   models: ModelRow[];
@@ -106,17 +114,18 @@ type CachedModelsPage = {
   contextCapValue: number;
 };
 
-/** One subtitle per tab: only one panel is visible, so only one description applies. */
-const SUBTITLE_TKEY: Record<ModelsTab, TKey> = {
-  catalog: "models.subtitle",
-  combos: "models.subtitle.combos",
-  routing: "models.subtitle.routing",
-  compatibility: "models.subtitle.compatibility",
+/** One plain lead line per tab; a longer description (if any) opens from the "?" beside it. */
+const SUBTITLE_TKEY: Record<ModelsTab, [lede: TKey, about?: TKey]> = {
+  catalog: ["modelsV2.ledeCatalog", "models.subtitle"],
+  overall: ["modelsOverall.lede"],
+  combos: ["modelsV2.ledeCombos", "models.subtitle.combos"],
+  routing: ["models.subtitle.routing"],
+  compatibility: ["models.subtitle.compatibility"],
 };
 
 interface ModelDiscoveryView {
-  policy: "on" | "off";
-  providers: Record<string, "on" | "off" | "inherit">;
+  policy: "on" | "off" | "admit";
+  providers: Record<string, "on" | "off" | "admit" | "inherit">;
   recentArrivals: Record<string, Array<{ id: string; at: string; state: string }>>;
 }
 
@@ -133,6 +142,7 @@ export default function Models({ apiBase, restartEpoch = 0, connected = false, c
   // catalog route here would register a phantom endpoint with the CLI parity
   // sweep, which reads GUI sources for api paths.)
   const [appServerState, setAppServerState] = useState<AppServerStateOutcome["state"]>(null);
+  const reloadHeadRef = useRef<HTMLButtonElement>(null), reloadBannerRef = useRef<HTMLButtonElement>(null);
   // A restart request outlives a navigation away from this page, so its completion
   // callback must not set state after unmount.
   const appServerMounted = useRef(true);
@@ -173,7 +183,7 @@ export default function Models({ apiBase, restartEpoch = 0, connected = false, c
   // onSettled, not a per-button callback: the sidebar control knows nothing about
   // this page, and a restart succeeding there must still clear the banner here.
   const { restarting: codexRestarting, restart: handleCodexRestart } = useCodexRestart(apiBase, {
-    onSettled: () => { void reloadAppServerState(); },
+    onSettled: () => { void reloadAppServerState(); }, restoreFocusFallback: previous => previous?.hasAttribute("data-models-reload-action") ? reloadBannerRef.current ?? reloadHeadRef.current : null,
     // Reported through the shell, not this page's toast: a restart takes up to 30s and
     // outlives a navigation away, and an outcome that says app-servers are still running
     // must not be discarded because the user moved on while waiting for it.
@@ -187,9 +197,6 @@ export default function Models({ apiBase, restartEpoch = 0, connected = false, c
     void reloadAppServerState();
     return cancelAppServerRead;
   }, [apiBase, cancelAppServerRead, reloadAppServerState, restartEpoch]);
-
-
-
   /*
    * Tab state. The hash is the source of truth, so refresh, bookmark, and
    * Back/Forward keep the choice — same contract as `#logs` / `#logs/debug`.
@@ -224,6 +231,8 @@ export default function Models({ apiBase, restartEpoch = 0, connected = false, c
   }, [activateTab]);
 
   const catalogActive = tab === "catalog";
+  // Overall reads the same catalog rows; only the catalog resource follows it there.
+  const catalogDataActive = catalogActive || tab === "overall";
 
   /** Counts reported up by the panels that own the underlying lists. */
   const [comboCount, setComboCount] = useState<number | null>(null);
@@ -363,6 +372,7 @@ export default function Models({ apiBase, restartEpoch = 0, connected = false, c
   const [v2HelpOpen, setV2HelpOpen] = useState(false);
   /** A base/v2 selection waiting on the approval dialog. Null while nothing is pending. */
   const [pendingSurface, setPendingSurface] = useState<"default" | "v2" | null>(null);
+  const [plaintextConsent, setPlaintextConsent] = useState<string | null>(null);
   const [customModalOpen, setCustomModalOpen] = useState(false);
   const [displayNameModel, setDisplayNameModel] = useState<ModelRow | null>(null);
   const [priceModel, setPriceModel] = useState<ModelRow | null>(null);
@@ -444,8 +454,7 @@ export default function Models({ apiBase, restartEpoch = 0, connected = false, c
   const [contextError, setContextError] = useState("");
   const [hoveredModel, setHoveredModel] = useState<{ namespaced: string; rect: DOMRect } | null>(null);
   const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [shadowCall, setShadowCall] = useState<ShadowCallData | null>(null);
-  const [shadowCallSaving, setShadowCallSaving] = useState(false);
+  const { shadowCall, shadowCallSaving, loadShadowCall, saveShadowCall } = useShadowCallSettings({ apiBase, publishFeedback, t });
 
   // App owns the in-session view mode; fallback to persisted mode for isolated renders/tests.
   const [selectedProvider, setSelectedProvider] = useState<string | null>(null);
@@ -472,16 +481,6 @@ export default function Models({ apiBase, restartEpoch = 0, connected = false, c
     [models, shadowModelOptions, autoReview?.model],
   );
 
-  const loadShadowCall = useCallback(async () => {
-    const bounded = createBoundedFetch(15_000);
-    try {
-      const r = await fetch(`${apiBase}/api/shadow-call-settings`, { signal: bounded.signal });
-      const data = await readJsonIfOk<ShadowCallData>(r);
-      if (data) setShadowCall(data);
-    } catch { /* old server / network: keep the section disabled */ }
-    finally { bounded.clear(); }
-  }, [apiBase]);
-
   const loadV2 = useCallback(async () => {
     // Never let a toggle in flight be clobbered by the poll (same single-flight rule as models).
     if (v2BusyRef.current) return;
@@ -498,13 +497,7 @@ export default function Models({ apiBase, restartEpoch = 0, connected = false, c
       const data = await readJsonIfOk<V2Status>(r);
       if (!fresh()) return;
       if (!data || typeof data.enabled !== "boolean") { setV2(null); return; }
-      setV2({
-        enabled: data.enabled,
-        agentsMaxThreadsConflict: data.agentsMaxThreadsConflict === true,
-        maxConcurrentThreadsPerSession: typeof data.maxConcurrentThreadsPerSession === "number" ? data.maxConcurrentThreadsPerSession : null,
-        multiAgentMode: data.multiAgentMode === "v1" || data.multiAgentMode === "v2" ? data.multiAgentMode : "default",
-        keepNativeChatGptOnV1: data.keepNativeChatGptOnV1 === true,
-      });
+      setV2(normalizeV2Status(data));
     } catch {
       if (fresh()) setV2(null); // old server / network: hide the section instead of guessing
     } finally {
@@ -582,7 +575,7 @@ export default function Models({ apiBase, restartEpoch = 0, connected = false, c
     // reads Combos or Routing is exactly the hidden work this workspace avoids.
     // Live model discovery is slow; the catalog gets a raised deadline so a slow
     // response is never misread as a hung one.
-    { isEmpty: () => false, pollMs: 10_000, initialData: cached ?? undefined, enabled: catalogActive, deadlineMs: 60_000 },
+    { isEmpty: () => false, pollMs: 10_000, initialData: cached ?? undefined, enabled: catalogDataActive, deadlineMs: 60_000 },
   );
   const catalogState = catalogResource.state;
 
@@ -1075,21 +1068,6 @@ export default function Models({ apiBase, restartEpoch = 0, connected = false, c
 
   const setAll = () => { void putCap({ setAll: !allCapped }); };
 
-  const saveShadowCall = async (patch: Partial<ShadowCallData>) => {
-    if (!shadowCall || shadowCallSaving) return;
-    setShadowCallSaving(true);
-    setShadowCall({ ...shadowCall, ...patch });
-    try {
-      await fetch(`${apiBase}/api/shadow-call-settings`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(patch),
-      });
-    } finally {
-      setShadowCallSaving(false);
-    }
-  };
-
   /**
    * Both v2 surface writes adopt the response directly instead of calling
    * `loadV2()`. `loadV2` returns early while `v2BusyRef` is still held by the
@@ -1117,13 +1095,13 @@ export default function Models({ apiBase, restartEpoch = 0, connected = false, c
           setStatus(t("models.saveFailed"));
           return;
         }
-        setV2({
-          enabled: data.enabled,
-          agentsMaxThreadsConflict: data.agentsMaxThreadsConflict === true,
-          maxConcurrentThreadsPerSession: typeof data.maxConcurrentThreadsPerSession === "number" ? data.maxConcurrentThreadsPerSession : null,
-          multiAgentMode: data.multiAgentMode === "v1" || data.multiAgentMode === "v2" ? data.multiAgentMode : "default",
-          keepNativeChatGptOnV1: data.keepNativeChatGptOnV1 === true,
-        });
+        // Fail closed like the CLI: the write is unconfirmed unless the full contract returns.
+        if (body.multiAgentMode === "v2-plaintext" && !confirmsPlaintextV2Mode(data)) {
+          setOk(false);
+          setStatus(t("models.saveFailed"));
+          return;
+        }
+        setV2(normalizeV2Status(data));
         setOk(true);
         setStatus(t("models.v2Applied"));
         setV2Note((data.warnings ?? []).join(" "));
@@ -1139,12 +1117,14 @@ export default function Models({ apiBase, restartEpoch = 0, connected = false, c
     }
   };
 
-  const setMultiAgentMode = async (mode: "v1" | "default" | "v2") => {
+  const setMultiAgentMode = async (mode: SubagentSurfaceMode) => {
     if (!v2 || v2.multiAgentMode === mode) return;
     // v1 applies immediately: confirming a move toward the safe default would be noise.
     // base and v2 both put ChatGPT-native parents on the v2 surface, where a task handed
     // to a routed child is undeliverable ciphertext, so those wait for an answer.
     if (mode === "v1") { await putV2Setting({ multiAgentMode: "v1" }); return; }
+    // v2-plaintext uses its own consent dialog; its PUT carries the plaintext acknowledgement.
+    if (mode === "v2-plaintext") { setPlaintextConsent(apiBase); return; }
     setPendingSurface(mode);
   };
 
@@ -1173,7 +1153,7 @@ export default function Models({ apiBase, restartEpoch = 0, connected = false, c
     } catch { setModelDiscovery(null); }
   };
 
-  const saveModelDiscovery = async (policy: "on" | "off", provider?: string) => {
+  const saveModelDiscovery = async (policy: "on" | "off" | "admit", provider?: string) => {
     const r = await fetch(`${apiBase}/api/model-discovery`, {
       method: "PUT", headers: { "content-type": "application/json" },
       body: JSON.stringify({ policy, provider: provider ?? null }),
@@ -1237,11 +1217,10 @@ export default function Models({ apiBase, restartEpoch = 0, connected = false, c
     : null;
 
   const putV2Threads = async (value: number) => {
-    // Same guards as the flag toggle: single-flight + server-side idempotence
-    // (setMaxConcurrentThreads no-ops on equal value), so a re-selected current
-    // value or a double click can never double-write config.toml.
+    // Validate both child and backend units before the single-flight write.
     if (!v2 || v2BusyRef.current) return;
-    if (!Number.isInteger(value) || value < 1) { publishFeedback(false, t("models.v2ThreadsInvalid")); return; }
+    const threadLimit = childCountToThreadLimit(value, v2.enabled);
+    if (!Number.isSafeInteger(value) || value < 1 || !Number.isSafeInteger(threadLimit)) { publishFeedback(false, t("models.v2ThreadsInvalid")); return; }
     if (v2ThreadsChildren === value) return;
     setV2Busy(true);
     v2BusyRef.current = true;
@@ -1252,7 +1231,7 @@ export default function Models({ apiBase, restartEpoch = 0, connected = false, c
       const r = await fetch(`${apiBase}/api/v2`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ maxConcurrentThreadsPerSession: childCountToThreadLimit(value, v2.enabled) }),
+        body: JSON.stringify({ maxConcurrentThreadsPerSession: threadLimit }),
       });
       try {
         const data = await readJsonOrThrow<V2Status & { warnings?: string[] }>(r, t("models.saveFailed"));
@@ -1261,13 +1240,7 @@ export default function Models({ apiBase, restartEpoch = 0, connected = false, c
           setStatus(t("models.saveFailed"));
           return;
         }
-        setV2({
-          enabled: data.enabled,
-          agentsMaxThreadsConflict: data.agentsMaxThreadsConflict === true,
-          maxConcurrentThreadsPerSession: typeof data.maxConcurrentThreadsPerSession === "number" ? data.maxConcurrentThreadsPerSession : null,
-          multiAgentMode: data.multiAgentMode === "v1" || data.multiAgentMode === "v2" ? data.multiAgentMode : "default",
-          keepNativeChatGptOnV1: data.keepNativeChatGptOnV1 === true,
-        });
+        setV2(normalizeV2Status(data));
         setOk(true);
         setStatus(t("models.v2ThreadsApplied"));
         setShowThreadsCustom(false);
@@ -1471,6 +1444,68 @@ export default function Models({ apiBase, restartEpoch = 0, connected = false, c
          enable,
        );
      };
+    const presetControl = (() => {
+      // #2465: Preset / All / Custom. Only providers with a shipped preset get the
+      // control — a provider with nothing to curate would show a dead switch.
+      const preset = presets[provider];
+      if (!preset) return null;
+      const busyHere = busy || presetBusy !== null;
+      const stale = preset.mode === "custom"
+        && preset.appliedVersion !== undefined
+        && preset.appliedVersion < preset.availableVersion;
+      return (
+        <>
+          <div className="segmented models-segmented" role="radiogroup" aria-label={t("models.presetLabel")}>
+            {(["preset", "all"] as const).map(mode => (
+              <button
+                key={mode}
+                type="button"
+                role="radio"
+                aria-checked={preset.mode === mode}
+                className={`btn btn-sm${preset.mode === mode ? " btn-primary" : " btn-ghost"}`}
+                style={{
+                  background: preset.mode === mode ? undefined : "transparent",
+                  color: preset.mode === mode ? undefined : "var(--muted)",
+                }}
+                disabled={busy || busyHere || selectionPending}
+               onClick={(e) => {
+                 e.stopPropagation();
+                 // Switching from a custom selection destroys it, so consent first.
+                 void applyPreset(provider, mode, mode === "preset" && preset.mode === "custom" ? preset : undefined);
+               }}
+              >
+                {t(`models.presetMode_${mode}` as TKey)}
+              </button>
+            ))}
+            {/* Custom is a STATE, not a destination: it activates on edit. Shown as a
+                disabled segment so the current mode is never ambiguous. */}
+            {preset.mode === "custom" && (
+              <button
+                type="button"
+                role="radio"
+                aria-checked
+                className="btn btn-sm btn-primary"
+                disabled
+              >{t("models.presetMode_custom")}</button>
+            )}
+          </div>
+          {preset.mode === "preset" && (
+            <span className="muted mono text-label">
+              {t("models.presetSummary", {
+                count: String(preset.presetCount),
+                total: String(preset.totalCount),
+                version: String(preset.availableVersion),
+              })}
+            </span>
+          )}
+          {stale && (
+            <span className="badge badge-amber" role="status">
+              {t("models.presetUpdateAvailable", { version: String(preset.availableVersion) })}
+            </span>
+          )}
+        </>
+      );
+    })();
     return (
       <div key={provider} className="card models-provider-card">
        <div className={`row group-head models-provider-head${isCollapsed ? "" : " open"}`}>
@@ -1482,8 +1517,9 @@ export default function Models({ apiBase, restartEpoch = 0, connected = false, c
             style={{ flex: "1 1 auto", border: 0, background: "transparent", padding: 0, color: "inherit", cursor: "pointer", textAlign: "left" }}
           >
           <IconChevron style={{ width: 14, height: 14, color: "var(--muted)", transform: isCollapsed ? "none" : "rotate(90deg)", transition: "transform .12s" }} />
+          <ProviderMark name={provider} />
           <span className="text-body font-semibold" style={{ whiteSpace: "nowrap" }}>{providerDisplaySlug(provider)}</span>
-          {aliases.providers[provider] && <span className="models-chip mono text-caption">{aliases.providers[provider]}</span>}
+          {aliases.providers[provider] && <span className="models-chip models-chip--identifier mono text-caption">{aliases.providers[provider]}</span>}
           {nativeProviderGroup && <span className="models-chip muted mono text-caption">{t("models.nativeGroupLabel")}</span>}
          {discoveryFailure && (
            <span
@@ -1494,10 +1530,19 @@ export default function Models({ apiBase, restartEpoch = 0, connected = false, c
              {t("models.discoveryFailedBadge")}
            </span>
          )}
-          <span className="muted mono text-label">{t("models.active", { active: activeCount, total: scoped.length })}</span>
+          <span className="muted mono text-label models-provider-count">{t("models.active", { active: activeCount, total: scoped.length })}</span>
           {recentForProvider.length > 0 && <span className="models-chip mono text-caption">{t("models.newCount", { count: recentForProvider.length })}</span>}
+          {isCollapsed && capOn && <span className="models-chip muted mono text-caption">{t("models.contextCappedValue", { value: fmtK(capDisplayValue) })}</span>}
           </button>
            <div className="row models-provider-actions">
+             {presetControl}
+             <div className="models-bulk" role="group" aria-label={t("modelsV2.bulkLabel")}>
+               <button type="button" className="btn btn-ghost btn-sm text-caption" disabled={(busy && !visibility.pending) || allOn || selectionPending} onClick={() => bulkToggle(true)}>{t("models.allOn")}</button>
+               <button type="button" className="btn btn-ghost btn-sm text-caption" disabled={(busy && !visibility.pending) || allOff || selectionPending} onClick={() => bulkToggle(false)}>{t("models.allOff")}</button>
+             </div>
+           </div>
+           {/* The rare per-provider settings: a quiet second line, shown while the card is open. */}
+           {!isCollapsed && <div className="row models-provider-actions models-provider-tools" role="group" aria-label={t("modelsV2.providerTools")}>
              <button type="button" className="btn btn-ghost btn-sm models-alias-edit" aria-label={t("models.editProviderAlias")} title={t("models.editProviderAlias")} onClick={() => void saveProviderAlias(provider)}><IconPencil style={{ width: 14, height: 14 }} /></button>
             <Switch
               on={aliases.defaults.providers[provider] ?? aliases.defaults.global}
@@ -1528,70 +1573,6 @@ export default function Models({ apiBase, restartEpoch = 0, connected = false, c
                 aria-haspopup="dialog"
               ><span aria-hidden="true">+</span> {t("models.customAdd")}</button>
              }
-             {(() => {
-               // #2465: Preset / All / Custom. Only providers with a shipped preset get the
-               // control — a provider with nothing to curate would show a dead switch.
-               const preset = presets[provider];
-               if (!preset) return null;
-               const busyHere = busy || presetBusy !== null;
-               const stale = preset.mode === "custom"
-                 && preset.appliedVersion !== undefined
-                 && preset.appliedVersion < preset.availableVersion;
-               return (
-                 <>
-                   <div className="segmented models-segmented" role="radiogroup" aria-label={t("models.presetLabel")}>
-                     {(["preset", "all"] as const).map(mode => (
-                       <button
-                         key={mode}
-                         type="button"
-                         role="radio"
-                         aria-checked={preset.mode === mode}
-                         className={`btn btn-sm${preset.mode === mode ? " btn-primary" : " btn-ghost"}`}
-                         style={{
-                           background: preset.mode === mode ? undefined : "transparent",
-                           color: preset.mode === mode ? undefined : "var(--muted)",
-                         }}
-                         disabled={busy || busyHere || selectionPending}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          // Switching from a custom selection destroys it, so consent first.
-                          void applyPreset(provider, mode, mode === "preset" && preset.mode === "custom" ? preset : undefined);
-                        }}
-                       >
-                         {t(`models.presetMode_${mode}` as TKey)}
-                       </button>
-                     ))}
-                     {/* Custom is a STATE, not a destination: it activates on edit. Shown as a
-                         disabled segment so the current mode is never ambiguous. */}
-                     {preset.mode === "custom" && (
-                       <button
-                         type="button"
-                         role="radio"
-                         aria-checked
-                         className="btn btn-sm btn-primary"
-                         disabled
-                       >{t("models.presetMode_custom")}</button>
-                     )}
-                   </div>
-                   {preset.mode === "preset" && (
-                     <span className="muted mono text-label">
-                       {t("models.presetSummary", {
-                         count: String(preset.presetCount),
-                         total: String(preset.totalCount),
-                         version: String(preset.availableVersion),
-                       })}
-                     </span>
-                   )}
-                   {stale && (
-                     <span className="badge badge-amber" role="status">
-                       {t("models.presetUpdateAvailable", { version: String(preset.availableVersion) })}
-                     </span>
-                   )}
-                 </>
-               );
-             })()}
-             <button type="button" className="btn btn-ghost btn-sm text-caption" disabled={(busy && !visibility.pending) || allOn || selectionPending} onClick={() => bulkToggle(true)}>{t("models.allOn")}</button>
-            <button type="button" className="btn btn-ghost btn-sm text-caption" disabled={(busy && !visibility.pending) || allOff || selectionPending} onClick={() => bulkToggle(false)}>{t("models.allOff")}</button>
             <div className="models-cap-cluster">
               {/* The label names the FUNCTION. It used to be `models.capValue` -
                   "기본 128k" - which is a value masquerading as a name: even a
@@ -1663,28 +1644,11 @@ export default function Models({ apiBase, restartEpoch = 0, connected = false, c
                 aria-haspopup="dialog"
               >{t("models.contextSettings")}</button>
             </div>
-          </div>
+          </div>}
         </div>
         {!isCollapsed && (
           <div className="models-provider-body">
             {nativeProviderGroup && <p className="muted text-label models-provider-hint">{t("models.nativeHint")}</p>}
-            {!nativeProviderGroup && modelDiscovery && (
-              <div className="row models-provider-hint">
-                <span className="muted text-label">{t("models.newPolicyProvider")}</span>
-                <div className="segmented models-segmented" role="radiogroup" aria-label={t("models.newPolicyProvider")}>
-                  {(["off", "on"] as const).map(mode => (
-                    <button key={mode} type="button" role="radio"
-                      aria-checked={(modelDiscovery.providers[provider] ?? "inherit") === mode}
-                      className={`btn btn-sm${(modelDiscovery.providers[provider] ?? "inherit") === mode ? " btn-primary" : " btn-ghost"}`}
-                      onClick={() => void saveModelDiscovery(mode, provider)}>
-                      {t(`models.newPolicy_${mode}` as TKey)}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
-            {!nativeProviderGroup && <ProviderFastRow summary={providers.find(p => p.name === provider)} apiBase={apiBase}
-              onSaved={(saved, message) => { publishFeedback(saved, message); if (saved) void load(true); }} />}
             {rows.length === 0 && (
               <EmptyProviderHint liveModels={liveModels} discovery={discovery} showFailureBadge={false} />
             )}
@@ -1692,29 +1656,47 @@ export default function Models({ apiBase, restartEpoch = 0, connected = false, c
                 explains the dependency; #4075 is the reporter having to discover on their own
                 that turning discovery off is what makes a manually added model usable. */}
             {rows.length > 0 && discoveryFailure && <DiscoveryDependencyHint />}
-            {pricingKnown && (
-              <div className="row models-provider-hint">
+            {/* One filter bar over the list: find, narrow to free rows, and how new rows arrive. */}
+            {(rows.length > PAGE / 2 || pricingKnown || (!nativeProviderGroup && modelDiscovery)) && <div className="row models-provider-filters">
+              {rows.length > PAGE / 2 && (
+                <input
+                  className="input"
+                  placeholder={t("models.search")}
+                  value={search[provider] ?? ""}
+                  onChange={e => setSearch(prev => ({ ...prev, [provider]: e.target.value }))}
+                  aria-label={t("models.search")}
+                />
+              )}
+              {pricingKnown && (
                 <Switch
                   on={freeOnlyOn}
                   onClick={() => setFreeOnly(prev => ({ ...prev, [provider]: !freeOnlyOn }))}
                   label={t("models.freeOnly")}
                   showLabel
                 />
-              </div>
-            )}
+              )}
+              {!nativeProviderGroup && modelDiscovery && (
+                <div className="row models-provider-hint">
+                  <span className="muted text-label">{t("models.newPolicyProvider")}</span>
+                  <div className="segmented models-segmented" role="radiogroup" aria-label={t("models.newPolicyProvider")}>
+                    {(["off", "on", "admit"] as const).map(mode => (
+                      <button key={mode} type="button" role="radio"
+                        aria-checked={(modelDiscovery.providers[provider] ?? "inherit") === mode}
+                        className={`btn btn-sm${(modelDiscovery.providers[provider] ?? "inherit") === mode ? " btn-primary" : " btn-ghost"}`}
+                        onClick={() => void saveModelDiscovery(mode, provider)}>
+                        {t(`models.newPolicy_${mode}` as TKey)}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>}
+            {!nativeProviderGroup && <ProviderFastRow summary={providers.find(p => p.name === provider)} apiBase={apiBase}
+              onSaved={(saved, message) => { publishFeedback(saved, message); if (saved) void load(true); }} />}
             {/* Reads `scoped`, not `filtered`: with a search term that matches nothing, the
                 honest message is the search one, not "this provider has no free models". */}
             {freeOnlyActive && scoped.length === 0 && rows.length > 0 && (
               <p className="muted text-label" role="status">{t("models.noFreeMatch")}</p>
-            )}
-            {rows.length > PAGE / 2 && (
-              <input
-                className="input"
-                placeholder={t("models.search")}
-                value={search[provider] ?? ""}
-                onChange={e => setSearch(prev => ({ ...prev, [provider]: e.target.value }))}
-                aria-label={t("models.search")}
-              />
             )}
              {visible.map(m => {
                // The row reflects the same final-visibility answer as the count and the picker.
@@ -1732,6 +1714,14 @@ export default function Models({ apiBase, restartEpoch = 0, connected = false, c
                  >
                    <div className="row models-model-row">
                      <Switch on={!off} onClick={() => void applyVisibility("models", provider, [{ id: m.id, native: m.native === true }], off)} disabled={(busy && !visibility.pending) || m.initialSelectionPending} label={m.native ? m.id : m.namespaced} />
+                    <span className="models-model-main">
+                    {aliases.models[provider]?.[m.id] && <strong className="mono text-control">{aliases.models[provider][m.id].alias}</strong>}
+                    <span className="models-model-identity">
+                      <code className="mono text-control" style={{ color: off ? "var(--faint)" : "var(--text)", textDecoration: off ? "line-through" : "none" }}>{m.native ? modelLabel(m.id) : m.namespaced}</code>
+                      {!m.native && m.displayName?.trim() && m.displayName.trim() !== m.namespaced && (
+                        <span className="models-model-friendly text-caption">{m.displayName.trim()}</span>
+                      )}
+                    </span>
                     {m.initialSelectionPending && <span className="models-chip muted" role="status">{t("models.initialSelectionPending")}</span>}
                     {/* #1711: listed and selectable, but every usable target is out of credit.
                         Not a visibility change and not the operator's disable flag — the row is
@@ -1741,14 +1731,14 @@ export default function Models({ apiBase, restartEpoch = 0, connected = false, c
                         {t("models.inactiveNoCredit")}
                       </span>
                     )}
-                     {aliases.models[provider]?.[m.id] && <strong className="mono text-control">{aliases.models[provider][m.id].alias}</strong>}
-                     <span className="models-model-identity">
-                       <code className="mono text-control" style={{ color: off ? "var(--faint)" : "var(--text)", textDecoration: off ? "line-through" : "none" }}>{m.native ? modelLabel(m.id) : m.namespaced}</code>
-                       {!m.native && m.displayName?.trim() && m.displayName.trim() !== m.namespaced && (
-                         <span className="models-model-friendly text-caption">{m.displayName.trim()}</span>
-                       )}
-                     </span>
-                     {aliases.models[provider]?.[m.id]?.source === "builtin" && <span className="models-chip muted text-caption">{t("models.aliasAuto")}</span>}
+                    {aliases.models[provider]?.[m.id]?.source === "builtin" && <span className="models-chip muted text-caption">{t("models.aliasAuto")}</span>}
+                    {m.custom && <span className="models-chip muted mono text-caption">{t("models.customBadge")}</span>}
+                    {!m.native && m.provider !== "combo" && m.manualPricing === true && <span className="models-chip muted text-caption">{t("pricing.override.badge")}</span>}
+                    {!m.custom && recentIds.has(m.id) && <span className="badge badge-amber">{t("models.newBadge")}</span>}
+                    {m.contextCapped && <span className="models-chip muted mono text-caption">{t("models.contextCappedValue", { value: fmtK(m.contextCap ?? contextCapValue) })}</span>}
+                    </span>
+                    {/* Per-model edits, right-aligned like a table's action column. */}
+                    <span className="models-model-actions" role="group" aria-label={t("modelsV2.modelActions")}>
                      <button type="button" className="btn btn-ghost btn-sm" aria-label={t("models.editModelAlias")} title={t("models.editModelAlias")} onClick={() => void saveModelAlias(provider, m.id)}><IconPencil style={{ width: 13, height: 13 }} /></button>
                      {!m.native && !m.custom && (
                        <button
@@ -1767,31 +1757,22 @@ export default function Models({ apiBase, restartEpoch = 0, connected = false, c
                          {t("models.displayNameAction")}
                        </button>
                      )}
-                     {m.custom && (
-                       <span className="models-chip muted mono text-caption">
-                         {t("models.customBadge")}
-                       </span>
-                     )}
                      {!m.native && m.provider !== "combo" && (
-                       <>
-                         {m.manualPricing === true && <span className="models-chip muted text-caption">{t("pricing.override.badge")}</span>}
-                         <button
-                           type="button"
-                           className="btn btn-ghost btn-sm text-caption models-display-name-trigger"
-                           aria-haspopup="dialog"
-                           aria-label={t("pricing.override.actionLabel", { model: m.namespaced })}
-                           onClick={event => {
-                             priceTriggerRef.current = event.currentTarget;
-                             setPriceModel(m);
-                           }}
-                         >
-                           {t("pricing.override.action")}
-                         </button>
-                       </>
+                       <button
+                         type="button"
+                         className="btn btn-ghost btn-sm text-caption models-display-name-trigger"
+                         aria-haspopup="dialog"
+                         aria-label={t("pricing.override.actionLabel", { model: m.namespaced })}
+                         onClick={event => {
+                           priceTriggerRef.current = event.currentTarget;
+                           setPriceModel(m);
+                         }}
+                       >
+                         {t("pricing.override.action")}
+                       </button>
                      )}
                      {!m.native && !m.custom && m.provider !== "combo" && <button type="button" className="btn btn-ghost btn-sm text-caption models-display-name-trigger" aria-haspopup="dialog" aria-label={t("models.settingsTitle", { model: m.namespaced })} onClick={() => setSettingsModel(m)}>{t("models.customEdit")}</button>}
-                     {!m.custom && recentIds.has(m.id) && <span className="badge badge-amber">{t("models.newBadge")}</span>}
-                     {m.contextCapped && <span className="models-chip muted mono text-caption">{t("models.contextCappedValue", { value: fmtK(m.contextCap ?? contextCapValue) })}</span>}
+                    </span>
                    </div>
                    {hoveredModel?.namespaced === m.namespaced && (() => {
                      const r = hoveredModel.rect;
@@ -1971,13 +1952,7 @@ export default function Models({ apiBase, restartEpoch = 0, connected = false, c
           <Switch on={aliases.defaults.global} onClick={() => void setDefaultAliases(!aliases.defaults.global)} label={t("models.useDefaultAliasesGlobal")} />
           <button type="button" className="btn btn-ghost btn-sm" onClick={() => setShowAliases(value => !value)}>{t("models.aliases")}</button>
         </SettingsRow>
-        <SettingsRow label={t("models.shadowCallIntercept")} hint={<Tooltip content={t("models.shadowCallInterceptHint", { models: shadowSourceModelLabel(shadowCall?.sourceModels) })} side="top" maxWidth={320}><span style={{ cursor: "help" }} aria-label={t("models.shadowCallInterceptHint", { models: shadowSourceModelLabel(shadowCall?.sourceModels) })}>ⓘ</span></Tooltip>} busy={!shadowCall}>
-          <code className="text-caption models-shadow-warning" style={{ opacity: 0.6 }}>{t("models.shadowCallOriginal", { models: shadowSourceModelBadge(shadowCall?.sourceModels) })}</code>
-          <Switch on={shadowCall?.enabled ?? false} onClick={() => void saveShadowCall({ enabled: !shadowCall?.enabled })} disabled={!shadowCall || shadowCallSaving} label={t("models.shadowCallIntercept")} />
-          <div className="models-shadow-model-slot">
-            <Select value={shadowCall?.model ?? ""} options={shadowCallOptions} onChange={v => { setShadowCall(c => c ? { ...c, model: v } : c); void saveShadowCall({ model: v }); }} disabled={!shadowCall || shadowCallSaving || !shadowCall.enabled} label={t("models.shadowCallIntercept")} />
-          </div>
-        </SettingsRow>
+        <ShadowCallSettingsRow shadowCall={shadowCall} saving={shadowCallSaving} modelOptions={shadowCallOptions} onSave={patch => void saveShadowCall(patch)} />
 
         <SettingsRow label={t("models.autoReviewOverride")} hint={<Tooltip content={t("models.autoReviewOverrideHint")} side="top" maxWidth={320}><span style={{ cursor: "help" }} aria-label={t("models.autoReviewOverrideHint")}>ⓘ</span></Tooltip>} busy={!autoReview}>
           <Switch on={autoReview?.enabled ?? false} onClick={() => void saveAutoReview({ enabled: !autoReview?.enabled })} disabled={!autoReview || autoReviewSaving} label={t("models.autoReviewOverride")} />
@@ -1989,7 +1964,7 @@ export default function Models({ apiBase, restartEpoch = 0, connected = false, c
         {(v2Loading || v2) && (
           <SettingsRow label={t("models.v2Label")}>
             <div className="segmented models-segmented" role="radiogroup" aria-label={t("models.v2Label")}>
-              {(["v1", "default", "v2"] as const).map(mode => (
+              {subagentSurfaceModes(v2?.supportsPlaintextV2Mode === true).map(mode => (
                 <button
                   key={mode}
                   type="button"
@@ -2046,6 +2021,14 @@ export default function Models({ apiBase, restartEpoch = 0, connected = false, c
             onDismiss={() => setPendingSurface(null)}
           />
         )}
+        {plaintextConsent === apiBase && (
+          <PlaintextV2ConsentModal
+            busy={v2Busy}
+            onConfirm={() => void putV2Setting({ multiAgentMode: "v2-plaintext", plaintextAgentMessagesAcknowledged: true })
+              .finally(() => setPlaintextConsent(null))}
+            onDismiss={() => setPlaintextConsent(null)}
+          />
+        )}
       </div>
 
       {v2 && (
@@ -2091,6 +2074,7 @@ export default function Models({ apiBase, restartEpoch = 0, connected = false, c
             <span className="mono text-label" style={{ color: "var(--err, #e5484d)" }}>{t("models.v2Conflict")}</span>
           )}
           {v2Note && <span className="muted text-label">{v2Note}</span>}
+          {v2.plaintextAgentMessagesEnabled === true && <span className="muted text-label">{t("models.v2PlaintextOn")}</span>}
         </div>
       )}
 
@@ -2535,6 +2519,14 @@ export default function Models({ apiBase, restartEpoch = 0, connected = false, c
     </>
   );
 
+  // Fixed-position apply feedback, shown by both tabs that toggle models (catalog and Overall).
+  const actionToast = status ? (
+    <div className={`action-toast notice ${ok ? "notice-ok" : "notice-err"}`} role="status" aria-live="polite">
+      {ok ? <IconCheck /> : <IconAlert />}
+      <span>{status}</span>
+    </div>
+  ) : null;
+
   /*
    * The catalog tab body: everything this page rendered before it grew tabs. It keeps
    * `.models-workspace-shell`, so the wider-column rule and every workspace style below
@@ -2542,25 +2534,10 @@ export default function Models({ apiBase, restartEpoch = 0, connected = false, c
    */
   const catalogPanel = (
     <div className="models-workspace-shell">
-      {status && (
-        <div className={`action-toast notice ${ok ? "notice-ok" : "notice-err"}`} role="status" aria-live="polite">
-          {ok ? <IconCheck /> : <IconAlert />}
-          <span>{status}</span>
-        </div>
-      )}
+      {actionToast}
       {/* Keep the last-good catalog interactive but make a failed revalidation explicit. */}
       {catalogState.showError && <Notice tone="err">{t("models.loadFail")}</Notice>}
-      {integrationFailures.length > 0 && <div className="models-integration-warning">
-        <Notice tone="warn">
-          {t("models.integrationRefreshWarning")}
-          <ul>{integrationFailures.map(row => <li key={`${row.client}:${row.profileId ?? "all"}`}>
-            {row.client}{row.profileId === undefined ? "" : `:${row.profileId}`}: {describeIntegrationRefusalParts(t, {
-              clientId: row.client, message: row.reason === "integration_mutation_busy" ? t("integrations.error.busy") : row.reason,
-              reason: row.refusalReason, snapshotPath: row.snapshotPath, residual: row.residual,
-            })}
-          </li>)}</ul>
-        </Notice>
-      </div>}
+      <IntegrationRefreshWarning failures={integrationFailures} />
       <ModelsSettingsPanel title={t("models.settingsPanel.title")} attentionLabel={t("models.settingsPanel.attention")}
         warn={!!(v2?.enabled && v2.agentsMaxThreadsConflict) || v2Note !== "" || pickerResource.state.showError}
         summary={modelsSettingsSummary(t, { multiAgentMode: v2?.multiAgentMode, v2Threads: v2ThreadsChildren, keepNativeOnV1: v2?.keepNativeChatGptOnV1 === true,
@@ -2570,46 +2547,11 @@ export default function Models({ apiBase, restartEpoch = 0, connected = false, c
         {controlsBlock}
       </ModelsSettingsPanel>
       <div className="models-workspace-root" aria-busy={visibility.pending || catalogState.refreshing || undefined}>
-        <aside className="models-workspace-rail" aria-label={t("nav.models")}>
-          <div className="models-workspace-rail-header">
-            <span className="models-workspace-rail-title">{t("models.workspace.providers")}</span>
-            <span className="models-workspace-rail-count">{groups.length}</span>
-          </div>
-          <div className="models-workspace-rail-list">
-            <button
-              type="button"
-              className={`models-workspace-rail-row${selectedProvider === null ? " models-workspace-rail-row--selected" : ""}`}
-              onClick={() => setSelectedProvider(null)}
-              aria-current={selectedProvider === null ? "true" : undefined}
-            >
-              <span className="models-workspace-rail-name">{t("models.workspace.allProviders")}</span>
-              <span className="models-workspace-rail-meta">{t("models.active", { active: effectiveVisibleCount, total: models.length })}</span>
-            </button>
-            {groups.map(group => {
-              const { provider, rows } = group;
-              // Same final-visibility rule as the provider card, so the rail never disagrees with it.
-              const activeCount = rows.filter(m => modelVisible(
-                selectedModelMap,
-                provider,
-                m.id,
-                m.native === true,
-                disabled.has(m.namespaced),
-              )).length;
-              return (
-                <button
-                  key={provider}
-                  type="button"
-                  className={`models-workspace-rail-row${selectedProvider === provider ? " models-workspace-rail-row--selected" : ""}`}
-                  onClick={() => setSelectedProvider(provider)}
-                  aria-current={selectedProvider === provider ? "true" : undefined}
-                >
-                  <span className="models-workspace-rail-name">{formatProviderDisplayName(provider, t)}</span>
-                  <span className="models-workspace-rail-meta">{t("models.active", { active: activeCount, total: rows.length })}</span>
-                </button>
-              );
-            })}
-          </div>
-        </aside>
+        <ModelsProviderRail selected={selectedProvider} onSelect={setSelectedProvider}
+          all={{ active: effectiveVisibleCount, total: models.length }}
+          // Same final-visibility rule as the provider card, so the rail never disagrees with it.
+          items={groups.map(({ provider, rows }) => ({ provider, total: rows.length,
+            active: rows.filter(m => modelVisible(selectedModelMap, provider, m.id, m.native === true, disabled.has(m.namespaced))).length }))} />
         <section className="models-workspace-main" aria-label={t("models.workspace.mainAria")}>
           {collapseControls}
           <div className="models-provider-list">
@@ -2627,28 +2569,33 @@ export default function Models({ apiBase, restartEpoch = 0, connected = false, c
 
   return (
     <>
-      <div className="page-head">
-        <h2>{t("nav.models")}</h2>
-        <div className="page-head-actions">
-          <button type="button" className="sidebar-orb"
-            onClick={() => { void handleCodexRestart(); }} disabled={codexRestarting}
-            aria-label={codexRestarting ? t("dash.codexRestarting") : t("dash.codexRestart")}
-            title={codexRestarting ? t("dash.codexRestarting") : t("dash.codexRestart")}>
-            <IconRefresh />
-          </button>
-        </div>
-      </div>
-      <CodexStaleBanner
-        state={appServerState}
-        controller={{ restarting: codexRestarting, restart: handleCodexRestart }}
-      />
-      <ModelsTabStrip tab={tab} onSelect={selectTab} meta={tabMeta} />
       {/*
-        One subtitle for the active tab. The catalog adds its delivery process folded to one
-        line, rendered here rather than in the panel because hidden panels stay mounted.
+        Title, one plain line for the active tab, and the one page action. The long
+        description and the catalog's delivery process open from "?", rendered here rather
+        than in the panel because hidden panels stay mounted.
       */}
-      <p className="page-sub">{t(SUBTITLE_TKEY[tab])}</p>
-      {tab === "catalog" && <ModelCatalogDelivery connected={connected} catalogSyncedAt={catalogSyncedAt} />}
+      <ModelsReloadFocusBoundary stale={appServerState === "stale"} headRef={reloadHeadRef} bannerRef={reloadBannerRef}>
+        <div className="page-head">
+          <div className="ui-v2 flex min-w-0 flex-col gap-1">
+            <h2 className="m-0 text-title font-semibold tracking-[-0.025em] text-fg">{t("nav.models")}</h2>
+            <p className="m-0 text-[14px] leading-5 text-fg-muted">{t(SUBTITLE_TKEY[tab][0])}</p>
+          </div>
+          <div className="page-head-actions">
+            {SUBTITLE_TKEY[tab][1] && <ModelsAbout key={tab} text={t(SUBTITLE_TKEY[tab][1])}>
+              {tab === "catalog" && <ModelCatalogDelivery connected={connected} catalogSyncedAt={catalogSyncedAt} />}
+            </ModelsAbout>}
+            {appServerState !== "stale" && <Button data-models-reload-action ref={reloadHeadRef} variant="outline" size="sm" onClick={() => { void handleCodexRestart(); }} disabled={codexRestarting}>
+              <span className={codexRestarting ? "inline-flex animate-spin" : "inline-flex"}><IconRefresh aria-hidden="true" /></span>
+              {codexRestarting ? t("dash.codexRestarting") : t("dash.codexRestart")}
+            </Button>}
+          </div>
+        </div>
+        <CodexStaleBanner
+          state={appServerState} actionRef={reloadBannerRef}
+          controller={{ restarting: codexRestarting, restart: handleCodexRestart }}
+        />
+      </ModelsReloadFocusBoundary>
+      <ModelsTabStrip tab={tab} onSelect={selectTab} meta={tabMeta} />
 
       {/*
         Panels mount lazily and then stay mounted, hidden — a half-typed combo draft
@@ -2682,6 +2629,21 @@ export default function Models({ apiBase, restartEpoch = 0, connected = false, c
               )
               : catalogPanel}
         </ErrorBoundary>
+      </div>
+
+      <div className="models-tab-panel" role="tabpanel" id={modelsPanelDomId("overall")} aria-labelledby={modelsTabDomId("overall")} hidden={tab !== "overall"}>
+        {mounted.has("overall") && actionToast}
+        {mounted.has("overall") && (
+          <ErrorBoundary pageName={t("models.tab.overall")} title={t("errorBoundary.title")} message={t("errorBoundary.message")}
+            detailsLabel={t("errorBoundary.details")} reloadLabel={t("errorBoundary.reload")}>
+            {/* Same rows, same visibility rule, same queue and switch gate as the catalog rows. */}
+            <ModelsOverallPanel rows={groups.flatMap(group => group.rows)} failures={integrationFailures}
+              loading={catalogCold} error={catalogColdFailure} stale={catalogState.showError} onRetry={() => catalogResource.refresh()}
+              isOn={row => visibility.visible(row.provider, row.id, row.native === true, savedRowVisible(selectedModelMap, disabled, row))}
+              switchDisabled={row => (busy && !visibility.pending) || row.initialSelectionPending === true}
+              onToggle={(row, enable) => void applyVisibility("models", row.provider, [rowVisibilityTarget(row)], enable)} />
+          </ErrorBoundary>
+        )}
       </div>
 
       {/*

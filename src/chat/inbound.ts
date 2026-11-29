@@ -5,10 +5,28 @@
  * Same translate-and-replay pattern as Claude Messages: the produced body must pass
  * responsesRequestSchema so routing/OAuth/pool/sidecars are inherited unchanged.
  */
+import { normalizedClientExtraContent } from "../responses/provider-opaque-metadata";
 import { chatImageUrlFromPart } from "./image-parts";
-import { untranslatedChatInputMedia, untranslatedInputMediaMessage } from "../responses/input-media";
+import { signedReasoningInputItems } from "./reasoning-details";
+import { chatAudioToResponsesPart, untranslatedChatInputMedia, untranslatedInputMediaMessage } from "../responses/input-media";
+import { chatBodyVideoRefusal } from "../responses/video-input";
 
 export class ChatCompletionsRequestError extends Error {}
+
+/**
+ * A video the Chat conversion cannot carry (outside user content, or over the inline cap). The
+ * Chat handler answers it as 400 `unsupported_input_modality`, the code the Responses core uses.
+ */
+export class ChatUnsupportedInputModalityError extends ChatCompletionsRequestError {
+  readonly code = "unsupported_input_modality";
+}
+
+/** The refusal for a Chat body's video, or undefined. Shared by both Chat conversions. */
+export function chatVideoRefusal(kind: string | undefined, raw: unknown): ChatUnsupportedInputModalityError | undefined {
+  if (kind === "video") return new ChatUnsupportedInputModalityError(untranslatedInputMediaMessage("video"));
+  const refusal = chatBodyVideoRefusal(raw);
+  return refusal ? new ChatUnsupportedInputModalityError(refusal) : undefined;
+}
 
 type Rec = Record<string, unknown>;
 type ChatCompletionsRoutingBody = Rec & { model: string; messages: unknown[] };
@@ -33,7 +51,7 @@ export function assertChatCompletionsRoutingBody(raw: unknown): asserts raw is C
 // Pi's "off" thinking level onto it (src/clients/config-export.ts). Dropping it here let a
 // provider default re-enable thinking the caller had explicitly turned off — and for the
 // Anthropic families that think by default, omission is not the same as disabled.
-const OUTPUT_CONFIG_EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]);
+export const OUTPUT_CONFIG_EFFORTS: ReadonlySet<string> = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]);
 const OUTPUT_CONFIG_SUMMARIES = new Set(["auto", "concise", "detailed", "none"]);
 
 export function contentToText(content: unknown): string {
@@ -75,7 +93,7 @@ export function videoFromPart(part: Rec): { url: string; processing?: string } |
   return null;
 }
 
-function userContentToBlocks(content: unknown): Rec[] {
+function userContentToBlocks(content: unknown, allowInlineAudio?: boolean): Rec[] {
   if (typeof content === "string") {
     return content.length > 0 ? [{ type: "input_text", text: content }] : [];
   }
@@ -111,7 +129,8 @@ function userContentToBlocks(content: unknown): Rec[] {
       continue;
     }
     const file = fileFromPart(raw);
-    if (file) blocks.push(file);
+    const attachment = file ?? (allowInlineAudio ? chatAudioToResponsesPart(raw) : undefined);
+    if (attachment) blocks.push(attachment);
   }
   return blocks;
 }
@@ -220,7 +239,9 @@ function toolCallsToItems(
     if (!name) name = knownNameByCallId.get(callId) ?? "";
     if (!name) throw new ChatCompletionsRequestError("tool_calls entries require function.name");
     knownNameByCallId.set(callId, name);
-    input.push({ type: "function_call", call_id: callId, name, arguments: args });
+    // A Gemini thought signature rides on extra_content (the Responses carrier); keep only a
+    // well-formed one so a malformed echo is dropped instead of failing the request.
+    input.push({ type: "function_call", call_id: callId, name, arguments: args, ...(normalizedClientExtraContent(raw.extra_content) ?? {}) });
     awaitingToolResult.add(callId);
   }
 }
@@ -435,15 +456,37 @@ function resolveReasoningSummary(raw: Rec): string | undefined {
   return undefined;
 }
 
+function resolveThinkingEnabled(raw: Rec): boolean | undefined {
+  return isRec(raw.reasoning) && typeof raw.reasoning.enabled === "boolean" ? raw.reasoning.enabled
+    : isRec(raw.thinking) && ["enabled", "disabled"].includes(String(raw.thinking.type)) ? raw.thinking.type === "enabled" : undefined;
+}
+
+/** Client delivery only: never put this default in the upstream body or parsed options. */
+export function chatRawReasoningVisible(raw: Rec): boolean {
+  if (resolveReasoningSummary(raw) === "none") return false;
+  const enabled = resolveThinkingEnabled(raw);
+  return enabled ?? resolveReasoningEffort(raw) !== "none";
+}
+
 /**
  * Translate an OpenAI Chat Completions request body into a /v1/responses request body.
  * Throws ChatCompletionsRequestError (-> 400) on malformed input.
  */
-export function chatCompletionsToResponsesBody(raw: unknown): Rec {
+export interface ChatResponsesProjectionOptions {
+  /**
+   * The route is one first-party Anthropic destination that cannot change credential domain, so
+   * signed thinking a client returns in `reasoning_details` may be replayed to it (#7429).
+   * Every other route keeps the plaintext projection.
+   */
+  acceptAnthropicReasoningSignatures?: boolean;
+  allowInlineAudio?: boolean;
+}
+
+export function chatCompletionsToResponsesBody(raw: unknown, options: ChatResponsesProjectionOptions = {}): Rec {
   assertChatCompletionsRoutingBody(raw);
-  // Only the translated path reaches this function. Native Chat can retain its
-  // provider-specific file/audio blocks; projecting them here would discard them.
-  const unsupportedMedia = untranslatedChatInputMedia(raw);
+  const unsupportedMedia = untranslatedChatInputMedia(raw, options.allowInlineAudio);
+  const videoRefusal = chatVideoRefusal(unsupportedMedia, raw);
+  if (videoRefusal) throw videoRefusal;
   if (unsupportedMedia) {
     throw new ChatCompletionsRequestError(untranslatedInputMediaMessage(unsupportedMedia));
   }
@@ -499,7 +542,7 @@ export function chatCompletionsToResponsesBody(raw: unknown): Rec {
       }
       case "user": {
         beginConversationTurn();
-        const blocks = userContentToBlocks(msg.content);
+        const blocks = userContentToBlocks(msg.content, options.allowInlineAudio);
         if (blocks.length > 0) input.push({ type: "message", role: "user", content: blocks });
         break;
       }
@@ -510,7 +553,13 @@ export function chatCompletionsToResponsesBody(raw: unknown): Rec {
         // is no attachment point on the message itself, and the parser buffers a
         // reasoning item and prepends it to the NEXT assistant message. Emitting it
         // here keeps that adjacency intact.
-        const reasoningText = assistantReasoningText(msg);
+        const signedReasoning = options.acceptAnthropicReasoningSignatures === true
+          ? signedReasoningInputItems(msg.reasoning_details)
+          : undefined;
+        const reasoningText = signedReasoning ? undefined : assistantReasoningText(msg);
+        // Signed entries carry their own text, so `reasoning_content` (the same text) is not
+        // projected a second time beside them.
+        if (signedReasoning) input.push(...signedReasoning);
         if (reasoningText !== undefined) {
           // `summary` is required on a reasoning input item by the OpenAI Responses API, and our
           // own responsesRequestSchema marks it optional, so a summary-less item validated locally
@@ -525,6 +574,8 @@ export function chatCompletionsToResponsesBody(raw: unknown): Rec {
             content: [{ type: "reasoning_text", text: reasoningText }],
           });
         }
+        // An Opus progress update also sits in `content`. The wire has no marker that tells it
+        // from answer text, so the content is replayed as sent, as it was before #7429.
         const blocks = assistantContentToBlocks(msg.content);
         if (blocks.length > 0) input.push({ type: "message", role: "assistant", content: blocks });
         if (msg.tool_calls !== undefined) {
@@ -654,9 +705,11 @@ function applyChatSettings(raw: ChatCompletionsRoutingBody, body: Rec): void {
 
   const effort = resolveReasoningEffort(raw);
   const summary = resolveReasoningSummary(raw);
-  if (effort || summary !== undefined) {
+  const enabled = resolveThinkingEnabled(raw);
+  if (effort || summary !== undefined || enabled !== undefined) {
     body.reasoning = {
       ...(effort ? { effort } : {}),
+      ...(enabled !== undefined ? { enabled } : {}),
       summary: summary ?? "auto",
     };
   }

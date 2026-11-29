@@ -1,20 +1,21 @@
 <p align="center">
-  <img src="../assets/banner.png" alt="opencodex —— 面向 Codex、Claude Code、Claude Desktop 和 Grok Build 的通用提供商代理" width="100%">
+  <img src="../assets/banner.png" alt="opencodex — 连接 Codex、Claude Code、Claude Desktop、Grok Build 等工具的本地网关" width="100%">
 </p>
 
-<h3 align="center">make codex open!</h3>
-<p align="center"><b>面向 OpenAI Codex、Claude Code、Claude Desktop 和 Grok Build 的通用提供商代理</b><br>
-两条命令，它们就都能跑你指定的任意 LLM。</p>
+<h3 align="center">一个本地网关，连接你的 AI 编程工具与模型。</h3>
+<p align="center"><b>在 Codex、Claude Code、Claude Desktop 和 Grok Build 中使用你选择的模型，<br>并通过托管配置连接 OpenCode、Pi、Qoder、WorkBuddy、Kilo、Cline、T3 Code 等工具。</b><br>
+<a href="https://opencodex.me/zh-cn/reference/client-support/">查看所有受支持的工具 →</a></p>
+<p align="center">GOAT 的一部分：在任意模型、任意机器上运行你的编码智能体 → <a href="https://trygoat.ai">trygoat.ai</a></p>
 
 <p align="center">
   <a href="https://x.com/claudeebum"><img src="https://img.shields.io/badge/%40claudeebum-000000?logo=x&logoColor=white" alt="在 X 上关注 @claudeebum"></a>
   <a href="https://www.npmjs.com/package/@bitkyc08/opencodex"><img src="https://img.shields.io/npm/v/@bitkyc08/opencodex?color=cb3837&label=npm&logo=npm" alt="npm 版本"></a>
-  <a href="https://github.com/lidge-jun/opencodex/blob/main/LICENSE"><img src="https://img.shields.io/npm/l/@bitkyc08/opencodex?color=blue" alt="许可证"></a>
+  <a href="https://github.com/lidge-jun/opencodex/blob/dev/LICENSE"><img src="https://img.shields.io/npm/l/@bitkyc08/opencodex?color=blue" alt="许可证"></a>
   <img src="https://img.shields.io/node/v/@bitkyc08/opencodex?logo=node.js&label=node" alt="Node 版本">
 </p>
 
 ```bash
-npm install -g @bitkyc08/opencodex
+npm install -g --allow-scripts=bun @bitkyc08/opencodex
 ocx start
 ```
 
@@ -77,21 +78,17 @@ Sol 驱动会话，并调用 Kimi K3 子代理。
 </table>
 
 <p align="center">
-  <a href="../README.md">English</a> · <a href="README.fr.md">Français</a> · <a href="README.ko.md">한국어</a> · <b>简体中文</b> · <a href="README.zh-TW.md">繁體中文</a> · <a href="README.ru.md">Русский</a> · <a href="README.ja.md">日本語</a> · <a href="README.tr.md">Türkçe</a> · 📖 <a href="https://opencodex.me/zh-cn/"><b>完整文档 →</b></a>
+  <a href="../README.md">English</a> · <a href="README.fr.md">Français</a> · <a href="README.ko.md">한국어</a> · <b>简体中文</b> · <a href="README.zh-TW.md">繁體中文</a> · <a href="README.ru.md">Русский</a> · <a href="README.ja.md">日本語</a> · <a href="README.tr.md">Türkçe</a> · <a href="README.es.md">Español</a> · 📖 <a href="https://opencodex.me/zh-cn/"><b>完整文档 →</b></a>
 </p>
 
-opencodex 是一个轻量级本地代理，把 Codex 的 Responses API 翻译成你的提供商所讲的协议 ——
-流式传输、工具调用、推理令牌、图片，双向都通。用 Claude、Gemini、Grok、GLM、DeepSeek、Kimi、
-Qwen、Ollama 或任意其他 LLM 搭配 Codex、Claude Code、Claude Desktop 和 Grok Build。它还能为
-Codex 认证管理一个 **ChatGPT 账户池**：添加账户，在仪表板中刷新配额，让新会话自动路由到
-使用量最低的健康账户，而已有线程则固定在启动它们的账户上。
+opencodex 是连接编程工具与模型提供商的轻量级本地网关。它接受 Responses、Chat Completions 和 Anthropic Messages API 请求，并将请求转换为提供商使用的协议；在客户端、模型和提供商支持的情况下，传递流式输出、工具调用、推理和图像。你可以在 Codex、Claude Code、Claude Desktop、Grok Build 及[客户端支持页面](https://opencodex.me/zh-cn/reference/client-support/)列出的工具中使用 Claude、Gemini、Grok、GLM、DeepSeek、Kimi、Qwen、Ollama 等提供商。
 
 ## 快速开始
 
 ### 个人安装（CLI）
 
 ```bash
-npm install -g @bitkyc08/opencodex   # Node 18+；Bun 运行时会自动捆绑
+npm install -g --allow-scripts=bun @bitkyc08/opencodex   # Node 18+；Bun 运行时会自动捆绑
 ocx start                         # 代理 + 仪表板：localhost:10100
 ```
 
@@ -100,6 +97,21 @@ ocx start                         # 代理 + 仪表板：localhost:10100
 打开 **http://localhost:10100**，在 Web 仪表板中完成所有配置 —— 添加提供商
 （40 多个内置，或任意 OpenAI 兼容端点）、选择模型、管理账户。随时运行 `ocx gui`
 可重新打开仪表板。
+
+### 连接你的工具
+
+连接你正在使用的工具：
+
+| 工具 | 连接方式 |
+|---|---|
+| Codex | 打开仪表盘 **路由** 页面上的 Codex 开关，然后照常运行 `codex`。在本地监听下，这会让 Codex 内置提供商指向代理。使用终端时，请在仪表盘添加提供商之前运行 `ocx init` 并接受其 Codex 提示。 |
+| Claude Code | 安装 `claude` CLI 后运行 `ocx claude`。它会在需要时启动代理，并通过代理启动 Claude Code。 |
+| Claude Desktop | 运行 `ocx claude desktop`。全新安装时会为整个应用设置网关配置；已有的 first-party 设置会保持原样，可运行 `ocx claude desktop apply --gateway` 明确切换。详见 [Claude Code 指南](https://opencodex.me/zh-cn/guides/claude-code/)。 切换后请完全退出并重新打开 Claude Desktop。 |
+| Grok Build | 在本地监听且启用 Grok 集成时，若 `~/.grok` 存在，`ocx start` 会注册模型；在 Grok Build 中选择 `ocx-*` 模型。远程配置请参见 [Grok Build 指南](https://opencodex.me/zh-cn/guides/grok-build/)。添加提供商后，重启代理（或在启用 Codex 自启动时运行 `ocx ensure`）以刷新列表。 |
+| 有托管集成的工具 | 使用仪表盘 **路由** 页面，或运行 `ocx integration client enable --client <id>`。 |
+| 其他工具 | 将自定义 OpenAI 兼容 base URL 设为 `http://localhost:10100/v1`，或将 Anthropic base URL 设为 `http://localhost:10100`。 |
+
+[客户端支持页面](https://opencodex.me/zh-cn/reference/client-support/)列出了各工具的接入方式及所用协议。
 
 <details>
 <summary><b>桌面应用（测试版）</b></summary>
@@ -112,7 +124,7 @@ ocx start                         # 代理 + 仪表板：localhost:10100
 | 平台 | 文件 | 说明 |
 |---|---|---|
 | macOS 13+（Apple Silicon 和 Intel） | `OpenCodex-<version>-macos.dmg` | 通用构建，使用 Developer ID 签名并完成公证 |
-| Windows (x64) | `OpenCodex-<version>-windows-x64.msi` | 尚未进行代码签名：SmartScreen 会询问一次，选择 **更多信息 → 仍要运行** |
+| Windows (x64) | `OpenCodex-<version>-windows-x64.msi` | 正在通过 SignPath Foundation 推出代码签名（[代码签名政策](https://opencodex.me/zh-cn/reference/code-signing/)）；在版本签名之前，SmartScreen 会询问一次，选择 **更多信息 → 仍要运行** |
 | Linux (x86_64) | `OpenCodex-<version>-linux-x86_64.AppImage` 或 `-linux-amd64.deb` | 托盘需要支持 AppIndicator 的桌面环境 |
 
 每个文件在发布页面上都带有对应的 `.sha256`。在 macOS 14+ 上，应用还附带一个
@@ -125,16 +137,6 @@ WidgetKit 扩展，可显示代理状态、今日用量和提供商配额；它�
 [`AGENTS_INSTALL.md`](../AGENTS_INSTALL.md#where-things-are-installed)列出了写入磁盘的所有内容。
 
 </details>
-
-### ChatGPT 账户池
-
-opencodex 还能为 Codex 认证管理一个 **ChatGPT 账户池**。添加多个 ChatGPT / Codex 账户，
-在仪表板中刷新它们的 5 小时 / 每周 / 30 天配额。在配额路由下，新会话可以使用
-使用量最低的健康账户；round-robin 和 fill-first 则各自使用自己的策略。现有 Codex
-线程通常会保持对启动它的账户的亲和性，因此长时间的 SSH、tmux 或移动端连接的会话
-不会在对话中途跳账户 —— 但配额重新评估、故障转移、账户排除、亲和性过期，或
-401/403 与 429 恢复，仍可能重新绑定。给账户设定选择顺序，以便其中某个账户 ——
-通常是你的 Codex Desktop 登录 —— 只在其他账户耗尽后才被选中。
 
 ### 赞助商
 
@@ -153,6 +155,10 @@ opencodex 还能为 Codex 认证管理一个 **ChatGPT 账户池**。添加多�
 <tr>
 <td width="180"><a href="https://tokenlab.sh/r/OPENCODEX"><picture><source media="(prefers-color-scheme: dark)" srcset="../assets/sponsors/tokenlab-dark.png"><img src="../assets/sponsors/tokenlab-light.png" alt="TokenLab" width="150"></picture></a></td>
 <td>感谢 <a href="https://tokenlab.sh/r/OPENCODEX">TokenLab</a> 赞助本项目！TokenLab 为编程智能体提供统一的多模型 API，一枚 API Key 即可接入主流模型，支持 OpenAI Responses、Chat Completions、Anthropic Messages 和 Gemini 原生 API 格式，以及流式输出和工具调用。同时提供 MCP 服务器和 Agent Skills，方便接入现有工作流；交付模式可选，按量付费。在添加提供商选择器中选择 <code>TokenLab</code>，或运行 <code>ocx provider add tokenlab</code>。</td>
+</tr>
+<tr>
+<td width="180"><a href="https://runapi.co"><img src="../assets/sponsors/runapi.png" alt="RunAPI" width="64"></a></td>
+<td>感谢 <a href="https://runapi.co">RunAPI</a> 赞助本项目！RunAPI 是统一的 AI API 网关，一个 API Key 即可使用涵盖 OpenAI、Anthropic、Google、xAI、DeepSeek、阿里巴巴、Moonshot 等厂商 200 多个模型的目录，通过 OpenAI Chat Completions 与 Responses、Anthropic Messages 以及 Gemini 原生 API 格式提供（可用格式因模型而异）。智能路由会为每个请求选择快速稳定的供应商节点，并在故障时自动切换；按量付费，价格通常远低于官方标准价。在添加提供商选择器中选择 <code>RunAPI</code>，或运行 <code>ocx provider add runapi</code>。</td>
 </tr>
 </tbody>
 </table>
@@ -194,7 +200,7 @@ services:
   hub:
     pull_policy: build
     build:
-      context: https://github.com/lidge-jun/opencodex.git#main
+      context: https://github.com/lidge-jun/opencodex.git#dev
       dockerfile: Dockerfile
       target: runtime
       args:
@@ -239,14 +245,17 @@ bun run src/cli/index.ts start
 <summary>面向 agent</summary>
 
 ```bash
-npm install -g @bitkyc08/opencodex
+npm install -g --allow-scripts=bun @bitkyc08/opencodex
 ocx start     # 或 `ocx service`
 ocx init      # 交互式设置：写入 ~/.opencodex/config.json 并接入 Codex
 ```
 
-`ocx init` 从不启动代理；先启动也可以，后启动也可以 —— 两种顺序都可行，但
-`ocx provider add`、`ocx combo set` 这类无头命令会连接**正在运行的**代理，无法访问时
-以非零状态退出。`ocx status` / `ocx doctor` / `ocx health` 报告运行状态。
+可以在运行 `ocx init` 之前或之后启动代理；`ocx init` 本身不会启动代理。
+`ocx provider add` 无需正在运行的代理即可保存本地配置。指定 `--sync` 时，
+命令先保存提供商，再通过正在运行的代理将模型同步到 Codex。如果无法连接代理，
+提供商仍会保留已保存的配置，但命令以非零状态退出。代理启动后请运行 `ocx sync`。
+`ocx provider add --live` 和 `ocx combo set` 都需要正在运行的代理。
+`ocx status` / `ocx doctor` / `ocx health` 报告运行状态。
 
 > **正在安装或运行 opencodex 的代理：** 请阅读
 > [`AGENTS_INSTALL.md`](../AGENTS_INSTALL.md)。交互式 `ocx start` 可能会询问一次是否为
@@ -271,14 +280,6 @@ Bun，Windows 也不需要 WSL。如果 npm 拦截了捆绑运行时的安装脚
 
 - **在 Codex、Claude Code、Claude Desktop 和 Grok Build 中使用任意 LLM** —— 开箱即用
   40 多个提供商，各自保留自己的原生界面。
-- **池化 ChatGPT 账户** —— 线程亲和性、感知配额的自动切换、冷却以及
-  fail-closed 认证处理。
-
-  > **提供商政策说明：** 账户池仅用于路由和运行韧性；它不保证能避开提供商的速率限制、
-  > 执法、停用或其他账户处置。OpenCodex 不支持用额外账户规避提供商限制，也不支持
-  > 在人与人之间共享账户凭证。你有责任遵守各提供商的现行条款。见
-  > [Codex Auth 账户池指南](https://opencodex.me/zh-cn/guides/web-dashboard/)
-  > 以及 [OpenAI 现行使用条款](https://openai.com/policies/terms-of-use/)。
 - **Combos** —— 一个虚拟模型 id，跨提供商做故障转移或加权 round-robin。见
   [combo 指南](https://opencodex.me/zh-cn/guides/combos/)。
 - **任意模型上的子代理** —— 把路由模型放进 Codex 的子代理选择器，带 v1/v2
@@ -300,13 +301,13 @@ Bun，Windows 也不需要 WSL。如果 npm 拦截了捆绑运行时的安装脚
 
 OpenCodex 在下列类别中跟踪进程保留状态。每一类都有文档化的边界：
 
-- **14 个保留存储**（请求日志、调试环、图片缓存、模型缓存、视觉
+- **15 个保留存储**（请求日志、调试环、图片缓存、模型缓存、视觉
   描述、光标 blob、responses 续写等）按字节记账，并由应用自有的内存预算
   （默认 256 MiB）逐出；其中 native control replay 存储是固定的，
   不会被逐出。
 - **4 个观测缓冲区**（翻译累加器、图片/OAuth/Grok 尾部）会监测飞行中的字节压力，
   但不做逐出。
-- **31 个状态存储注册** 负责过期扫描（60 秒间隔）和配置世代对账，从而移除过期的
+- **32 个状态存储注册** 负责过期扫描（60 秒间隔）和配置世代对账，从而移除过期的
   提供商/账户键。
 - **路径与指纹备忘**（工作区元数据、加固身份、安装盐、模式提示能力）使用按插入顺序的
   LRU 上限（8–128 条）。
@@ -415,10 +416,34 @@ npm uninstall -g @bitkyc08/opencodex
 
 ## 远程访问
 
-默认情况下 opencodex 绑定到 `127.0.0.1`，无需额外认证。绑定超出
-回环（`"hostname": "0.0.0.0"`）**必须**提供 bearer 令牌 —— 没有
-`OPENCODEX_API_AUTH_TOKEN` 时代理会拒绝启动，并且每个客户端请求都必须把它放在
-`x-opencodex-api-key` 中。详情：[配置参考](https://opencodex.me/zh-cn/reference/configuration/)。
+opencodex 默认绑定 `127.0.0.1`，数据平面无需额外认证。绑定到回环以外的地址
+（例如 `"hostname": "0.0.0.0"`）**需要配置客户端 API 密钥或共享数据令牌**。
+共享令牌来自 `OPENCODEX_API_AUTH_TOKEN`、`OCX_API_TOKEN_FILE` 或安装后仅所有者
+可访问的 `service-api-token` 文件。推理客户端在 `x-opencodex-api-key` 中发送
+受支持的凭据。管理操作使用单独的管理员凭据。详情见[配置参考](https://opencodex.me/zh-cn/reference/configuration/)。
+
+## 高级用法
+
+面向高级用户的自托管选项。启用前请先查看各提供商的条款。
+
+### ChatGPT 账户池
+
+opencodex 还能为 Codex 认证管理一个 **ChatGPT 账户池**。添加多个 ChatGPT / Codex 账户，
+在仪表板中刷新它们的 5 小时 / 每周 / 30 天配额。在配额路由下，新会话可以使用
+使用量最低的健康账户；round-robin 和 fill-first 则各自使用自己的策略。现有 Codex
+线程通常会保持对启动它的账户的亲和性，因此长时间的 SSH、tmux 或移动端连接的会话
+不会在对话中途跳账户 —— 但配额重新评估、故障转移、账户排除、亲和性过期，或
+401/403 与 429 恢复，仍可能重新绑定。给账户设定选择顺序，以便其中某个账户 ——
+通常是你的 Codex Desktop 登录 —— 只在其他账户耗尽后才被选中。
+
+- **池化 ChatGPT 账户** —— 线程亲和性、感知配额的自动切换、冷却以及
+  fail-closed 认证处理。
+
+  > **提供商政策说明：** 账户池仅用于路由和运行韧性；它不保证能避开提供商的速率限制、
+  > 执法、停用或其他账户处置。OpenCodex 不支持用额外账户规避提供商限制，也不支持
+  > 在人与人之间共享账户凭证。你有责任遵守各提供商的现行条款。见
+  > [Codex Auth 账户池指南](https://opencodex.me/zh-cn/guides/web-dashboard/)
+  > 以及 [OpenAI 现行使用条款](https://openai.com/policies/terms-of-use/)。
 
 ## 文档
 
@@ -451,6 +476,16 @@ bun run test
 
 经由维护者转写或重实现落地、且提交未点名原作者的贡献者工作，记录在
 **[CREDITS.md](../CREDITS.md)**。
+
+## 代码签名政策 (Code signing policy)
+
+Windows 二进制文件正在改用 Authenticode 签名（[#7207](https://github.com/lidge-jun/opencodex/issues/7207)）。推出进度、签名验证方法和完整政策见 [Windows 代码签名指南](https://opencodex.me/zh-cn/reference/code-signing/)。
+
+Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+- Committers and reviewers: [lidge-jun](https://github.com/lidge-jun)
+- Approvers: [lidge-jun](https://github.com/lidge-jun)
+- Privacy: opencodex sends one anonymous daily usage summary (a per-day install hash that changes daily, version, release channel, platform, install channel, provider kind, coarse model family, active minutes and request, token and error counts; never prompts, model outputs, keys, accounts, hostnames or paths) to telemetry.opencodex.me, and only after the person installing or operating it has seen the notice in the dashboard or an interactive CLI prompt and has not declined. It can be turned off in that notice, in the Windows installer ("Send anonymous usage statistics", checked by default), in Proxy details, or with ocx telemetry disable, OCX_TELEMETRY=0 or DO_NOT_TRACK=1. Only project-wide aggregates of this anonymous data are public. A separate public leaderboard profile is off unless you connect one yourself (dashboard Home or ocx telemetry profile connect); it shares only a chosen handle, display name and colour and your daily request, token and model-family totals, never your anonymous telemetry ID, and disconnecting deletes it. Everything else goes only to the providers and services you configure. See the [telemetry guide](https://opencodex.me/zh-cn/guides/telemetry/).
 
 ## 免责声明
 

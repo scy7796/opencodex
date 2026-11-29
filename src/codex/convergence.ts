@@ -1,9 +1,10 @@
 import { projectAntigravitySelectedModels } from "../providers/antigravity-effort-families";
-import { configuredUltraFastSlugs } from "./catalog/configured-tiers";
+import { configuredUltraFastSlugs, retainedFlexPolicyBySlug } from "./catalog/configured-tiers";
 import { join } from "node:path";
-import { sameCatalogHealPath } from "./catalog/heal-observation";
+import { compareCatalogHealPaths } from "./catalog/heal-observation";
 
 import { getConfigDir, saveConfigPreservingClaudeCode, ultraFastTierEnabled, websocketsEnabled, withExpectedConfigGenerationSync } from "../config";
+import { resolveMultiAgentMode } from "../config/multi-agent-surface";
 import { reconcileSuccessfulModelDiscoveries } from "../providers/new-model-policy";
 import { pendingModelSelectionProviders } from "../providers/initial-model-selection";
 import { COMBO_NAMESPACE } from "../combos";
@@ -37,7 +38,6 @@ import {
   import {
   catalogBackupPathFor,
   catalogHasRoutedEntries,
-  findSupportedNativeTemplate,
   legacyCatalogBackupPath,
   nativeMultiAgentDefaults,
   parseCatalogJson,
@@ -53,7 +53,7 @@ import {
   orderForSubagents,
   } from "./catalog/sync";
   import { multiAgentV2EnabledFromConfigText } from "./features";
-  import { enforceCatalogSlugUniqueness, exactComboCatalogSlugs } from "./catalog/aggregation";
+  import { comboCatalogDescriptions, enforceCatalogSlugUniqueness, exactComboCatalogSlugs } from "./catalog/aggregation";
   import {
   isNativeAliasCatalogEntry,
   accountBoundNativeOpenAiSlugs,
@@ -64,6 +64,7 @@ import {
   nativeContextLimits,
   shouldIncludeAccountBoundNativeOpenAi,
   shouldIncludeNativeOpenAi,
+  shouldUpgradeToUpstreamEntry,
 } from "./catalog/metadata";
 import {
   trustedAccountBoundNativeCatalogSlug,
@@ -77,7 +78,9 @@ import { suppressedSyntheticMaxCatalogSlugs } from "./catalog/model-hints";
 import { codexRuntimeStatePath, peekCodexRuntimeProcessCache } from "./runtime";
 import { codexAccountNamespaceEntries, isMainCodexAccountTarget } from "./account-namespaces";
 import { MAIN_CODEX_ACCOUNT_ID } from "./main-account";
-import { applyNativeAccessPrograms } from "./catalog/access-programs";
+import { applyNativeRosterMetadata } from "./catalog/access-programs";
+import { advanceNativeInheritanceTemplate, captureNativeInheritanceTemplate } from "./catalog/native-template";
+import { omitDisabledNativeCatalogEntries } from "./catalog/native-omission";
 import {
   availableAccountGatedNativeModels,
   codexModelEntitlementStateForAccount,
@@ -96,6 +99,8 @@ import {
 import { ACCOUNT_GATED_NATIVE_OPENAI_MODELS } from "./catalog/native-models";
 import { providerCodexAccountMode } from "../providers/registry";
 import { OPENAI_CODEX_PROVIDER_ID } from "../providers/openai-tiers";
+import { resolveRoutedCatalogDefaults } from "../config/schema/routed-catalog-defaults";
+import { observeModelCacheRevision } from "./model-cache";
 import { withCatalogWriteSerialization } from "./catalog-write-serialization";
 import {
   auditRefusedCatalogReplacement,
@@ -160,6 +165,7 @@ interface CandidateState {
   readonly notices: readonly CatalogNotice[];
   readonly modelEntitlements: CodexModelEntitlementSnapshot;
   readonly discoveryConfig?: OcxConfig;
+  readonly providerContentRevisions: ReadonlyMap<string, string>;
   /** Routed namespaces this candidate empties only because the driving config lacks them. */
   readonly routedRemoval: UnconfiguredRoutedRemoval | null;
 }
@@ -269,13 +275,12 @@ function prepareCatalog(
 ): RawCatalog {
   const catalog = JSON.parse(JSON.stringify(source.catalog)) as RawCatalog;
   // Strict selector: an unknown bare row must never become the routed template (#2813).
-  const template = findSupportedNativeTemplate(catalog);
+  const template = captureNativeInheritanceTemplate(catalog, config.omitDisabledNativeModels === true);
   const enabled = filterCatalogVisibleModels(routedModels, config);
   const featured = config.subagentModels ?? [];
   const ordered = orderForSubagents(enabled, featured);
   const modelPickerOrder = config.modelPickerOrder ?? [];
-  const multiAgentMode = config.multiAgentMode === "v1" || config.multiAgentMode === "v2"
-    ? config.multiAgentMode : "default";
+  const multiAgentMode = resolveMultiAgentMode(config);
   const exactComboSlugs = exactComboCatalogSlugs(config);
   const bareEligibleAccountIds = providerCodexAccountMode(
     OPENAI_CODEX_PROVIDER_ID,
@@ -296,6 +301,13 @@ function prepareCatalog(
     ...desktopAllowlistSuppressedNativeSlugs(config),
     ...[...ACCOUNT_GATED_NATIVE_OPENAI_MODELS].filter(slug => !availableBareGatedNativeSlugs.has(slug)),
   ]);
+  // An omitted source still needs the same upgrade/normalization as a visible native.
+  // Keep independent combo-alias and entitlement suppression authoritative.
+  if (template && shouldUpgradeToUpstreamEntry(template)
+    && (!ACCOUNT_GATED_NATIVE_OPENAI_MODELS.has(String(template.slug)) || availableBareGatedNativeSlugs.has(String(template.slug)))
+    && !desktopAllowlistSuppressedNativeSlugs({ ...config, omitDisabledNativeModels: false }).has(String(template.slug))) {
+    suppressedBareNativeSlugs.delete(String(template.slug));
+  }
   const hasPhysicalComboProvider = Object.hasOwn(config.providers, COMBO_NAMESPACE);
   const enabledProviders = Object.entries(config.providers).filter(([, provider]) => provider.disabled !== true);
   const includeNativeOpenAi = shouldIncludeNativeOpenAi(config);
@@ -342,6 +354,7 @@ function prepareCatalog(
     disabledNativeAccountSlugs: new Set(),
     multiAgentV2Enabled,
     openaiContextCap,
+    routedCatalogDefaults: resolveRoutedCatalogDefaults(config),
   });
   const accountBoundEntries = accountSelectors.length === 0
     ? []
@@ -373,6 +386,7 @@ function prepareCatalog(
   const mergedModels = mergeCatalogEntriesFromObservedState({
     ultraFastTier: ultraFastTierEnabled(config),
     configuredUltraFastSlugs: configuredUltraFastSlugs(ordered),
+    retainedFlexPolicyBySlug: retainedFlexPolicyBySlug(config.providers ?? {}, catalogModels, ordered),
     modelPickerOrder,
     accountSelectors,
     catalogModels,
@@ -392,6 +406,7 @@ function prepareCatalog(
     multiAgentV2Enabled,
     keepNativeChatGptOnV1: config.keepNativeChatGptOnV1 === true,
     exactComboSlugs,
+    comboDescriptions: comboCatalogDescriptions(config),
     hasPhysicalComboProvider,
     includeNativeOpenAi,
     accountBoundEntries,
@@ -406,7 +421,7 @@ function prepareCatalog(
       warningPolicy: "suppress",
     },
   });
-  applyNativeAccessPrograms(mergedModels, modelEntitlements, accountTargets);
+  applyNativeRosterMetadata(mergedModels, modelEntitlements, accountTargets, openaiContextCap, catalogModels);
   clampCatalogModelsToObservedCodexSupport(
     mergedModels,
     source.runtimeSupport.kind === "available"
@@ -414,12 +429,13 @@ function prepareCatalog(
       : null,
   );
   finalizeAutoReviewModelOverride(mergedModels, catalogModels, config);
+  advanceNativeInheritanceTemplate(catalog, mergedModels, shouldUpgradeToUpstreamEntry);
   // The second writer of this file. A dashboard model toggle, a combo edit, or a Codex account
   // login reaches `convergeCodexCatalog` and commits through `fixedCommit`, never through
   // `writeRetainedCatalogSync`, so the #4730 uniqueness guard has to stand here too or the same
   // `source-invalid` rejection returns by a different route. Silent because this merge runs under
   // `warningPolicy: "suppress"`.
-  catalog.models = enforceCatalogSlugUniqueness(mergedModels, false);
+  catalog.models = enforceCatalogSlugUniqueness(omitDisabledNativeCatalogEntries(mergedModels, config), false);
   return catalog;
 }
 
@@ -450,11 +466,13 @@ export async function gatherCodexCatalogCandidate(
     const authOutcomes: CatalogGatherProviderAuthOutcome[] = [];
     const providerModelOutcomes: CatalogGatherProviderModelOutcome[] = [];
     const discoveryPolicies: CatalogProviderDiscoveryPolicySnapshot[] = [];
+    const providerContentRevisions = new Map<string, string>();
     providerGatherStarted = true;
     const [routedModels, modelEntitlements] = await Promise.all([
       gatherRoutedModelsForCatalogGather(snapshot.config, session, {
         providerAuthOutcomes: authOutcomes,
         providerModelOutcomes,
+        providerContentRevisions,
         discoveryPolicySnapshots: discoveryPolicies,
       }),
       resolveAdmittedCodexModelEntitlements(snapshot.config),
@@ -559,6 +577,7 @@ export async function gatherCodexCatalogCandidate(
         ? { legacyBackup: { path: paths.legacyBackup, content: pristineBytes } } : {}),
       notices: Object.freeze([...notices]),
       modelEntitlements,
+      providerContentRevisions,
       ...(discoveryChanged ? { discoveryConfig } : {}),
       routedRemoval: unconfiguredRoutedRemoval(active, preparedCatalog, snapshot.config),
     });
@@ -673,7 +692,7 @@ export async function commitCodexCatalogCandidate(
       const guarded = withExpectedConfigGenerationSync(state.generation, () => {
         const invalid = revalidateCandidate(state);
         if (invalid) return invalid;
-        if (lifecycle.expectedCatalogPath !== undefined && !sameCatalogHealPath(state.catalog.path, lifecycle.expectedCatalogPath)) {
+        if (lifecycle.expectedCatalogPath !== undefined && compareCatalogHealPaths(state.catalog.path, lifecycle.expectedCatalogPath) !== "same") {
           return { kind: "stale", reason: "target-identity" } as const;
         }
         if (lifecycle.beforeCommit && lifecycle.beforeCommit() !== true) return { kind: "stale", reason: "process-local" } as const;
@@ -684,6 +703,11 @@ export async function commitCodexCatalogCandidate(
           auditRefusedCatalogReplacement(permit, state.home, state.catalog, "unbacked-routed-removal");
           console.warn(`[opencodex] ${unbackedRoutedRemovalMessage(state.routedRemoval.namespaces.length)}`);
           return { kind: "refused", reason: "unbacked-routed-removal" } as const;
+        }
+        for (const [provider, revision] of state.providerContentRevisions) {
+          if (observeModelCacheRevision(provider) !== revision) {
+            return { kind: "stale", reason: "process-local" } as const;
+          }
         }
         return fixedCommit(state, permit);
       });

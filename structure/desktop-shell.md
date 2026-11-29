@@ -5,7 +5,7 @@ discovers the loopback proxy, lazily retries management authentication, starts
 the bundled `ocx` sidecar only when the configured endpoint is unreachable,
 and owns the tray, autostart, single-instance, and window lifecycle behavior.
 
-The desktop Cargo package requires Rust 1.88 or newer.
+The desktop Cargo package requires Rust 1.90 or newer, matching its pinned Tauri build, runtime, utils and updater crates.
 The manual-poll test in `desktop/src-tauri/src/process_spawn.rs` uses `std::task::Waker::noop()` (stable since Rust 1.85).
 The lockfile selects patched `serde_with` and `time` releases, with compatible exact
 `serde` and `serde_json` pins in `desktop/src-tauri/Cargo.toml`. Build and test with the
@@ -137,6 +137,16 @@ window, closes the usage popup if it is open, and loads the dashboard if a hidde
 it. This is separate from the single-instance callback, which handles a second process notifying
 the existing one.
 
+The macOS tray's **Hide Dock icon** checkbox is a local desktop preference. The
+`desktop/src-tauri/src/dock.rs` marker in the desktop app configuration directory
+is loaded before AppKit launches and updated before the live preference changes.
+When the preference is enabled, showing the dashboard keeps the app in accessory
+mode while the window can still take focus. A failed tray installation restores
+Dock access when startup shows the dashboard. The shell reads the current
+dashboard visibility, preference, and tray verdict in the same main-thread
+turn that applies both native policies. The preference and its tray item are
+macOS-only and do not depend on the proxy.
+
 The host window also answers whether the dashboard is visible at all. Windows WebView2 is reported
 to keep `document.visibilityState === "visible"` while the Tauri window sits hidden in the tray
 (tauri issues #10592 and #6864; macOS WKWebView does flip it, measured), so a hidden dashboard went
@@ -169,8 +179,10 @@ no proxy of this home is left running. A service that failed while the proxy hap
 satisfies the second and not the first, and it is exactly the case that may respawn the runtime a
 moment later. Nothing kills the child.
 
-A drain that does not complete within `DRAIN_DEADLINE` is **not** recorded as a drain. It becomes
-`DrainFailed`, and an unidentifiable runtime becomes `OwnershipUnknown`. A user's quit still
+A drain that does not complete within `runtime_stop::DEADLINE` (30 seconds; 75 on Windows, where the
+CLI's checked service stop needs longer, see [desktop supervision](ops/desktop-supervision.md)) is
+**not** recorded as a drain. It becomes `DrainFailed`, and an unidentifiable runtime becomes
+`OwnershipUnknown`. A user's quit still
 proceeds from either — refusing to close when the user asked is the worse answer, and a standing
 runtime is recoverable with `ocx stop`. A coordinated restart does not: coming back onto a runtime
 that was never stopped puts the user on the old version while they believe they upgraded. A runtime
@@ -191,6 +203,10 @@ sequence brings one back in recovery mode. A runtime already stopped from the tr
 explicitly requests startup while that update drain is in flight; that newer request wins over the
 captured stopped intent. A quit's drain is never aborted.
 
+Without the window, `ocx update --desktop` installs the same signed Windows MSI from the bundled
+`ocx.exe` and restarts the runtime still serving the old version; the app's own updater path is
+unchanged ([headless Windows Desktop update](ops/desktop-supervision.md#headless-windows-desktop-update)).
+
 > Decision record: [ADR-6033](decisions/ADR-6033-desktop-update-intent.md)
 
 The Tauri updater also publishes a bounded desktop snapshot over its identity-bound ProxyClient. A random process-session id travels in the embedded dashboard URL, and the dashboard requests GET /api/update/badge?surface=desktop&session=<id>. A normal browser keeps the package badge. The shell posts each updater-state change and a 60-second heartbeat; if the proxy loses the snapshot or the shell stops, the desktop badge becomes unknown after 180 seconds. This display path never installs an update or replaces the signed Tauri result. The tray shows the same pending state: macOS draws a blue child NSView dot over the template status-item image; Windows/Linux swap a generated dotted PNG when a tray host exists. The Windows base glyph is unchanged.
@@ -201,7 +217,7 @@ commands. Tray and page installation share one atomic claim before taking `Pendi
 a failed download or drain restores that pending signed update and reenables retry. The
 page returns through the startup sequence's resolved dashboard URL, independently of the
 one-time initial navigation claim. The loopback dashboard has no updater IPC permission.
-Install/download failures with a known version show a manual-download hint and that version's GitHub release link; navigation errors do not.
+Install errors identify the failed stage. Only a package download request failure with a known version shows the manual-download hint and release link. Signature, runtime and installer diagnostics use bounded messages on the page. The native log retains the detailed error.
 
 The window may navigate to the `tauri://` scheme, to the loopback endpoint the sequence resolved,
 and on Windows to `tauri.localhost`, which is where the pinned Tauri serves the app itself because
@@ -235,7 +251,11 @@ stops answering Quit.
 
 ## Keeping the runtime alive
 
-`desktop/src-tauri/src/supervisor.rs` brings back a runtime that went away without the app asking.
+`desktop/src-tauri/src/supervisor.rs` brings back a runtime that went away without the app asking; [native recovery evidence](desktop-recovery.md) preserves this supervision across the child-free backoff.
+The recovery listener credits an actual startup, confirmed owned runtime or scheduled recovery,
+not the exit coordinator's generic desire for a runtime. A terminal ordinary launch failure and
+guest attachment alone do not grant that credit; the existing watchdog can still schedule a later
+recovery. Generation-bound activity and reservations preserve the handoff into the next run.
 The startup sequence used to run only at launch and from the failure page's retry, so a runtime that
 exited later — a crash, a terminal `ocx stop`, or a restart the runtime carried out by handing the
 port to a detached grandchild the app could not see — left the port refusing connections until the
@@ -300,134 +320,15 @@ decision is appended to
 
 ## Runtime ownership, from the app's side
 
-`desktop/src-tauri/src/identity.rs` holds this installation's own install id: an opaque value minted
-once into the app's config directory and never rewritten, exclusively so two launches racing each
-other answer to the same one. It exists because the recorded claim names the owning *installation*,
-so the app needs a value of its own to compare against; an id kept only in the shared record would
-be whoever wrote it last, and a reinstalled app could not tell its own prior consent from another
-installation's. The cost is that a reinstall which keeps the directory keeps its consent and one
-that loses it asks again.
-
-`desktop/src-tauri/src/ownership.rs` mirrors the claim, the three answers a read can give and the
-comparison, all of which are defined by
-[background-service runtime ownership](runtime.md#background-service-runtime-ownership) and not
-here. The shell does not read the record: resolving a claim means reading every state path and
-failing closed on an unreadable one, on a corrupt anchor and on paths that disagree, and a second
-weaker implementation of a question core already answers is the mistake this tree has made before.
-The bundled CLI answers ownership and takeover compatibility through `ocx resolve --json`.
-It also answers how the live runtime's version compares to the bundled CLI's
-(`versionSkew.relation`; future relation strings read as unknown without discarding the live answer), and the shell acts on the direction instead of reparsing the
-warning: `proxy-newer` makes a supported takeover a downgrade, so the run attaches as a
-guest with the versions, downgrade risk and verbatim CLI warning rather than asking consent to it. Every other guest path — held
-consent, an unreadable owner, a blocked takeover, a declined prompt, a recovery — appends
-the CLI's warning to its phase detail, and the consent panel shows it beside the subject.
-Unknown ownership never means "nobody owns it". A supported offer shows the endpoint, home
-and owner. After consent, the shell resolves again and refuses a changed answer without
-invoking stop. It passes the approved token, endpoint and PID to the CLI's opt-in guarded stop.
-That command checks the evidence and manager-to-PID binding under its ownership mutation lease
-before action; it stops the manager or approved PID, waits within a bounded deadline for PID
-exit and endpoint silence, and only then requires definitive manager inactivity. A manager
-that remains active or becomes unreadable produces terminal `manager-still-active`, not a stop
-receipt. The shell also treats `approval-changed`, unreadable output and child timeout as
-terminal before its own silence wait or claim. Only parsed `stopped` or validated exit-79
-`history-incomplete` proceeds to the refused-probe receipt and `ocx service claim`, which
-rechecks the approved subject and compatibility. Declining attaches as a guest; a failed claim
-does not pretend a stopped runtime was restored.
-
-Live supervision is a third independent fact, alongside liveness and durable ownership.
-On macOS and Linux, the read-only probe verifies that the runtime's direct parent is
-`opencodex-desktop` and the child executable is that app's sibling `ocx`; two complete
-process snapshots must agree. The target runtime PID, `ocx.pid`, and the PID in
-`runtime-port.json` must agree wherever present; mismatches make supervision unknown.
-The attestation secret is never included in supervision evidence. On Windows, `ocx.pid` and `runtime-port.json` must both name the runtime PID; its direct parent must be a live `opencodex-desktop.exe`; both images must have drive-qualified paths, with the runtime matching the Desktop image's sibling `ocx.exe` case-insensitively; parent and child must share a session; and the parent must have been created strictly before the child.
-Two snapshots must agree, with one bounded PowerShell `Win32_Process` read per snapshot and a six-second budget for the inspection. Inconclusive evidence is `unknown`, retaining `desktopSeen` when a Desktop image was observed. Windows Start at Login is not verified, so live supervision never grants startup protection there.
-
-Command guards use this live evidence independently of login registration and durable ownership.
-Each guarded service command, Node/Bun update run and dashboard restart decision uses one
-`createSupervisionLatch()` from `src/service/desktop-supervision.mjs`: `desktop` or
-`unknown` with `desktopSeen: true` blocks; only a later positive `none` clears it. A later
-plain `unknown` or `unsupported` cannot clear a prior block. Without a prior block, plain
-unknown and unsupported preserve the existing durable-owner and liveness decisions.
-Service install, repair, start and restart refuse before mutation, including registration staging.
-Update gates re-read supervision before stop, package replacement, restoration and recovery;
-they refuse even for a separate npm/Bun install. Use the app updater for its bundle, or quit
-Desktop before updating the CLI install. Service stop and uninstall remain available.
-These decisions follow [runtime ownership](runtime.md#background-service-runtime-ownership).
-
-The bypass ledger classifies these guards as **early warning**, not enforcement:
-
-| Guard | Surface / tier | Known limit and residual risk | Pass-through assertion |
-| --- | --- | --- | --- |
-| Service install/repair/start/restart | CLI before mutation / E3 | Older PATH CLIs or inconclusive evidence without Desktop seen can allow a second supervisor. | With no prior block, none/unsupported preserve ordinary command behavior. |
-| Node/Bun update, including pre-stop and recovery | CLI / E3 | Same limits; Desktop can start after the last check inside the stop window, leaving a short race. | None preserves the ordinary update decision. |
-| Dashboard restart veto | Server route / E3 | Older runtimes lack this guard. | None preserves the ordinary restart decision. |
-| Stop guidance | Notice only / E1 | Desktop may restart the stopped proxy. | `stop --json` neither probes nor emits the notice. |
-
-When ownership is `none`, `src/service/desktop-startup.ts` can report
-`supervisor: { supervisorPid, runtimePid, app }` with `owned: false`. Restart safety
-credits this live supervision only when that same app's Start at Login registration is
-verified, the proxy is running, and the diagnostic is fresh and viable. This evidence
-never creates or changes an ownership claim; unknown ownership and CLI-owned claims do
-not enter the unowned diagnostic branch. Unverified login registration produces Desktop
-recovery guidance with no recommended shell command.
-
-Older runtimes cannot report this evidence. When an attested live startup verdict has
-no desktop diagnostic but a local probe verifies Desktop supervision of that live PID,
-status and doctor use the shared selector's local verdict; status JSON records
-`startupSource: "local-supervision-override"`. The service summary uses that selected
-verdict too. On Windows, the local reading may be owned or unowned but must bind to the same runtime and supervisor PIDs; macOS and Linux require an unowned local reading. A live verdict that already carries desktop diagnostics remains authoritative.
+Durable ownership reads, takeover consent and live-supervision evidence — including
+the Windows probe's trusted system-directory acquisition and the shared
+`createSupervisionLatch` blocking contract — are owned by
+[Desktop supervision](ops/desktop-supervision.md#runtime-ownership-from-the-apps-side).
 
 ### Desktop runtime ownership acceptance
 
-The consent surface labels the exact ownership subject it is about to record. A relaunch of the
-same desktop installation reuses consent when the recorded `owner` and app-local `installId`
-still match; the generation is deliberately not part of that comparison, because the recorded
-claim this app holds is its own consent, not a freshness token.
-Package update and service repair also preserve that grant and its generation ceiling through
-`preservedConsent`; they do not perform a new subject comparison. The write path is stricter than the relaunch
-path: a different `owner`, different `installId`, moved `consentGeneration` or unreadable ownership record is not reuse
-there — a pending approval is revalidated against the full
-subject, so a grant, a release or a re-grant that moved the generation between the prompt and
-the write cannot be claimed by the stale approval. On relaunch the same list narrows to the
-comparison itself: a different `owner` or `installId` makes the app ask again, and an
-unreadable record refuses closed rather than reading as unowned.
-Uninstall or an explicit handback releases only the live claim and keeps the generation
-ceiling, so a later grant cannot be mistaken for the old one. A runtime still attached to an
-old package-owned registration is only attachable as a guest until an ownership-aware CLI
-records protocol support; the shell must not treat that attachment as durable takeover consent.
-
-`desktop/src-tauri/src/first_run.rs` turns Start at Login on once per installation,
-before the tray is built so its checkbox reads the resulting state. A menu bar app
-that is not running has no menu bar item, so leaving autostart off by default left an
-installed app absent after a reboot. The marker in the app config directory is written
-before the login item is touched and is never removed, so a user who turns the setting
-off keeps it off; writing it afterwards would let a failed enable retry on every launch.
-The behaviour is not macOS-only. The autostart plugin implements the macOS and Linux
-registrations and reads or disables the current-user Windows Run entry. Shell enables
-on Windows write a quoted executable path followed by `--autostart`, preserving the
-plugin's registration name and Task Manager explicit-enable semantics. A Windows-specific
-launch-origin migration marker revisits older registrations once, only when already
-enabled; entries disabled in the tray or Task Manager stay disabled.
-
-The macOS tray item and the macOS side of this migration judge the login item the way Startup
-safety does; see [Desktop Start at Login](desktop-start-at-login.md).
-
-The WidgetKit extension in `app/` needs three things that Xcode's app-extension target
-would supply on its own, and SwiftPM has no such target: `@main` on
-`OpenCodexWidgetBundle`, the `-e _NSExtensionMain` linker entry, and
-`-application-extension` — the compiler spelling of `APPLICATION_EXTENSION_API_ONLY` — all
-in `app/Package.swift`. Any one missing yields a widget that never appears: without
-`@main` the linker drops the bundle and the extension registers with nothing to offer, and
-without the entry override ExtensionFoundation traps during bootstrap. Nothing observable
-distinguishes these from a working widget, because the bundle still builds, signs and
-registers. `com.apple.security.app-sandbox` is also mandatory — `pkd` refuses to register
-an unsandboxed plug-in at all — which is why the shell writes its snapshot into the
-extension's own container rather than a shared App Group, which ad-hoc signing cannot use.
-
-`desktop/scripts/prepare-sidecar.ts` maps Rust target triples to the standalone
-Bun targets and prepares the external binary plus dashboard resources used by
-Tauri. Generated files under desktop/src-tauri/binaries/ and
-desktop/src-tauri/resources/ remain ignored.
+Consent subject comparison, generation ceilings and relaunch reuse are described in
+[Desktop supervision](ops/desktop-supervision.md#desktop-runtime-ownership-acceptance).
 
 ### Packaged native keyring binding
 
@@ -441,6 +342,11 @@ searches the launch working directory. Source and npm installs retain ordinary p
 resolution and never probe beside the shared Bun or Node executable. Compiled installs derive
 their asset root from the executable's canonical real path, so a symlinked launcher still finds
 the addon shipped with the real binary.
+
+`desktop/scripts/prepare-sidecar.ts` maps Rust target triples to the standalone
+Bun targets and prepares the external binary plus dashboard resources used by
+Tauri. Generated files under desktop/src-tauri/binaries/ and
+desktop/src-tauri/resources/ remain ignored.
 
 The macOS bundle verifier launches the signed sidecar from a disposable unrelated directory and
 requires its bounded, load-only keyring probe to expose both native constructors. It does not read
@@ -471,6 +377,67 @@ Installing, repairing and removing the Desktop-owned `ocx` command on PATH is do
 
 ## Release packaging and updater
 
+### Windows installer telemetry choice
+
+SignPath Foundation's conditions require software that sends usage data to display its privacy
+policy during installation and to include an installation option that disables it. The MSI links
+`desktop/src-tauri/wix/telemetry-choice.wxs` through `bundle.windows.wix.fragmentPaths` and
+`componentGroupRefs` in `tauri.conf.json`. The fragment is generated by
+`desktop/scripts/telemetry-installer-dialog.ts` from `src/telemetry/disclosure.ts`, the text the
+CLI prompt prints, and `tests/clients/desktop-telemetry-installer.test.ts` fails when the committed
+file is stale. It inserts `OcxTelemetryDlg` between Tauri's `WelcomeDlg` and `InstallDirDlg`
+(`Order="3"` overrides the template's `Order="2"` route) with the disclosure, a policy link and a
+"Send anonymous usage statistics" checkbox. Both route overrides are conditioned on `NOT Installed`,
+so an installed product's patch route (`WelcomeDlg` to `VerifyReadyDlg`) stays as Tauri wrote it.
+
+The choice is machine-wide: `HKLM\Software\OpenCodex\Telemetry` holds `InstallerChoice` (`send`
+or `optout`) and `InstallerChoiceStamp` (`[Date] [Time]` of the decision). HKLM is what lets a
+silent install run as SYSTEM (Intune, SCCM) or approved by another administrator reach the people
+who use the app; Tauri's MSI is per-machine and needs elevation, so there is no per-user install.
+`OCX_TELEMETRY_CHOICE` has no default. A command-line value other than `send` (`off`, `0`, a typo)
+becomes `optout` first (`OcxTelemetryNormalizeChoice`, compared with `""` because a bare property
+whose value is the integer 0 evaluates false; every condition in the fragment compares
+explicitly for the same reason, which a test enforces). A value passed on the command line gets a new stamp
+(`OcxTelemetryStampExplicit`, before `AppSearch`), but only while no stamp is set, so the stamp the
+UI phase hands to the install phase is never replaced. Otherwise `AppSearch` reads the previous
+choice and stamp and carries them (`OcxTelemetryKeepChoice`, `OcxTelemetryKeepStamp`). That keeps
+an opt-out, with its old stamp, through in-app updates (`/passive`, no UI sequence), reduced-UI
+(`/qr`) and maintenance runs, and the early removal of the old product in a major upgrade; a first
+install defaults to `send`. The box starts checked unless the install already carries an opt-out
+(compared case-insensitively with `~<>`). Pressing Next records the box, and issues a new stamp only
+when the box differs from the carried choice (`OCX_TELEMETRY_CHOICE ~<> OCX_TELEMETRY_PREVIOUS_CHOICE`),
+so continuing past a carried opt-out does not apply it again over a later dashboard enable; when
+the box ends equal to the carried choice after Back and another Next, the stamp the page started
+from (`OCX_TELEMETRY_CARRIED_STAMP`, saved in the UI sequence) is restored. A page note says
+leaving the box checked keeps the current choice, because `send` is never acted on. The installer
+test evaluates the fragment's conditions through both MSI phases for fresh, silent, reduced-UI and
+upgrade installs and repeated Next clicks. The page's Next goes straight to `InstallDirDlg`, so the
+test also asserts no license file is configured (Tauri routes through `LicenseAgreementDlg` only then).
+
+`desktop/src-tauri/src/installer_telemetry.rs` runs in the startup sequence before `resolve::run`,
+so before the app resolves, attaches to or starts any proxy, with its own 10-second cap. It reads
+the HKLM choice (64-bit view, then 32-bit) and the same two values under the user's own
+`HKCU\Software\OpenCodex\Telemetry`, which an administrator can set for one account. Any value
+other than `send` counts as an opt-out, as in the installer; it is pending when its stamp differs
+from the one this user last applied for that
+scope: `AppliedInstallerStamp` for HKLM and `AppliedUserInstallerStamp` for HKCU, both written under
+the user's HKCU key. Pending opt-outs run the bundled `ocx telemetry disable --json` once (on a
+fresh install it holds the decline as `pendingDecision` in `telemetry-state.json` without creating
+`config.json`, so `ocx init` still runs setup) and, after a clean exit, each pending stamp is
+recorded for this user. Each opt-out therefore applies once per user, and a later dashboard choice
+is not overridden until an install records a new opt-out. `send` from either scope is never acted
+on, and the module has no path that enables telemetry, so no installer value turns a saved decline
+back on. Registry access goes through the `InstallerRegistry` trait, which the module's unit tests
+replace with an in-memory registry. If the decline did not persist, `sidecar::start` adds
+`OCX_TELEMETRY=0` to a sidecar this app starts, and the save is retried in the background
+(`RETRY_DELAYS`, up to about 13 minutes) and on the next launch; a proxy the app only attaches to
+follows the decline once a retry succeeds. If the stamp could not be recorded, the next launch saves
+the decline again, which can override a dashboard enable made in between; that errs toward
+privacy. An MSI install puts no `ocx.exe` on PATH; the terminal command comes from this app, so on a
+first install the app runs before any proxy from that install. Once the app has installed the
+terminal command, `ocx service install` can register a logon task that starts a proxy without the
+app; an opt-out recorded by a later manual upgrade reaches that proxy when the app next starts.
+
 ### Linux packaged-shell acceptance
 
 The ordinary hosted Linux lane builds both AppImage and deb bundles with updater artifacts disabled,
@@ -490,8 +457,8 @@ The lane takes about 15 minutes, so a pull request selects it only through the `
 (`scripts/build-standalone.ts`, `scripts/standalone-targets.ts`, `src/lib/standalone.ts`,
 `src/lib/bun-runtime.ts`), native keyring staging (`scripts/standalone-keyring.ts`,
 `src/lib/keyring-native.ts`), `package.json`, `bun.lock` and `ci.yml` itself. Ordinary `src/**` and
-`gui/**` edits do not run it on a pull request; promotion pushes to `main` and `preview` and
-`workflow_dispatch` always do, so a packaging regression from such an edit surfaces at promotion.
+`gui/**` edits do not run it on a pull request; a manual `workflow_dispatch` on `dev` always does,
+so a packaging regression from such an edit surfaces in the batched full run.
 
 Extraction is intentional. A GitHub-hosted runner is disposable but its package database is still a
 shared job resource, and a normal pull request does not need passwordless package installation or GUI
@@ -530,9 +497,17 @@ packaging matrices, verifies every checksum and every updater signature, and wri
 platforms to have updater signatures. Publication waits for that verification, and the
 attachment job uploads the verified bundle only after the verification receipt names
 the same version and commit.
-Updater signature verification decodes Tauri’s outer-base64 minisign box, checks the
+Updater signature verification uses the shared offline minisign primitive in
+`src/update/minisign.mjs`. Its release adapter preserves the existing trimmed
+trusted-comment convention; the strict primitive verifies exact comment bytes
+and grants no update or installation authority by itself. It decodes Tauri’s outer-base64 minisign box, checks the
 `ED` signature over the BLAKE2b-512 digest against the pinned key, and verifies the
 trusted-comment signature. Missing or malformed fields fail before publication.
+`scripts/generate-update-trust-root.ts` derives identical offline root files at
+`src/update/trust-root.json` and `desktop/src-tauri/update-trust-root.json` from
+the pinned public key and emits their digest in `src/update/update-trust-anchor.mjs`;
+`--check` detects drift. These files do not yet authorize
+updates or change the Tauri updater's existing trust configuration.
 On macOS, in-app updates download `OpenCodex-<version>-macos.app.tar.gz`; the DMG is for
 the first installation.
 
@@ -553,6 +528,18 @@ The macOS desktop shell writes the WidgetKit snapshot to
 The schema version is `1`; the Rust writer refreshes it every five minutes after an
 immediate first write. The WidgetKit appex reads this privacy-safe file and performs no
 network access.
+
+The WidgetKit extension in `app/` needs three things that Xcode's app-extension target
+would supply on its own, and SwiftPM has no such target: `@main` on
+`OpenCodexWidgetBundle`, the `-e _NSExtensionMain` linker entry, and
+`-application-extension` — the compiler spelling of `APPLICATION_EXTENSION_API_ONLY` — all
+in `app/Package.swift`. Any one missing yields a widget that never appears: without
+`@main` the linker drops the bundle and the extension registers with nothing to offer, and
+without the entry override ExtensionFoundation traps during bootstrap. Nothing observable
+distinguishes these from a working widget, because the bundle still builds, signs and
+registers. `com.apple.security.app-sandbox` is also mandatory — `pkd` refuses to register
+an unsandboxed plug-in at all — which is why the shell writes its snapshot into the
+extension's own container rather than a shared App Group, which ad-hoc signing cannot use.
 
 ## The tray icon opens a usage popup
 

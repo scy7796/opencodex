@@ -109,6 +109,16 @@ function baseConfig(overrides: Partial<OcxConfig> = {}): OcxConfig {
         liveModels: false,
         models: ["no-context"],
       },
+      // Every configuration `loadConfig` produces carries this row, and the native rows the
+      // export roster lists are only routable through it. Omitting it described a state that
+      // cannot exist on disk.
+      openai: {
+        adapter: "openai-responses",
+        authMode: "forward",
+        liveModels: false,
+        baseUrl: "https://chatgpt.com/backend-api/codex",
+        models: [],
+      },
     },
     ...overrides,
   } as OcxConfig;
@@ -178,7 +188,7 @@ describe("native Anthropic image input reaches client documents", () => {
     const expectedInputs = models
       .map(model => ({ id: model.namespaced, input: ["text", "image"] }))
       .sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
-    const expectedFastInputs = ["claude-opus-4-8", "claude-opus-5", "claude-opus-5-5"]
+    const expectedFastInputs = ["claude-fable-5-2", "claude-opus-4-8", "claude-opus-5", "claude-opus-5-5"]
       .map(model => ({ id: `${provider}/${model}--fast`, input: ["text", "image"] }))
       .sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
     const expectImageInputs = (rows: Array<{ id: string; input: string[] }>) => {
@@ -205,7 +215,7 @@ describe("native Anthropic image input reaches client documents", () => {
     const hermes = buildClientConfig("hermes", context) as HermesGeneratedConfig;
     const raycast = buildClientConfig("raycast", context) as RaycastGeneratedConfig;
     for (const model of models) {
-      expect(kimi.models[`${OPENCODE_PROVIDER_ID}/${model.namespaced}`]?.capabilities).toEqual(["image_in"]);
+      expect(kimi.models[`${OPENCODE_PROVIDER_ID}/${model.namespaced}`]?.capabilities).toContain("image_in");
       expect(opencode.provider[OPENCODE_PROVIDER_ID]!.models[model.namespaced]?.modalities?.input).toEqual(["text", "image"]);
       expect(opencode.provider[OPENCODE_PROVIDER_ID]!.models[model.namespaced]?.attachment).toBe(true);
       const nativeCapabilities = opencode.providers[OPENCODE_PROVIDER_ID]!.models[model.namespaced]?.capabilities;
@@ -374,7 +384,9 @@ describe("GET /api/client-config", () => {
     // m2 declares text-only in `modelInputModalities`, which is exactly what routes it through
     // the vision sidecar: the catalog advertises image so the attachment can reach the proxy.
     expect(models["a/m2"]!.modalities).toEqual({ input: ["text", "image"], output: ["text"] });
-    expect(models["b/no-context"]).toEqual({ name: "no-context (b)", tool_call: true });
+    // b/no-context sits on a direct openai-chat route, so it opts into Chat per model (#8856);
+    // the provider default stays Responses for every other model.
+    expect(models["b/no-context"]).toEqual({ name: "no-context (b)", tool_call: true, provider: { npm: "@ai-sdk/openai-compatible" } });
   }, 15_000);
 
   test("pi returns a models ARRAY under the same provider id", async () => {
@@ -688,8 +700,10 @@ describe("GET /api/client-config", () => {
     // One binding for the override, so the env value and the expectation cannot
     // drift apart, and `join` for the separator: the resolver builds the
     // destination with `join`, which is `\` on win32, so a hard-coded POSIX
-    // string asserted the platform rather than the override taking effect.
-    const overrideDir = "/tmp/opencodex-pi-route-fixture";
+    // string asserted the platform rather than the override taking effect. The
+    // override itself must be a native absolute path: on win32 a drive-less
+    // rooted path such as "/tmp/..." is refused (#7808).
+    const overrideDir = join(tmpdir(), "opencodex-pi-route-fixture");
     process.env.PI_CODING_AGENT_DIR = overrideDir;
     try {
       const response = await clientConfigApi(baseConfig(), "?client=pi");

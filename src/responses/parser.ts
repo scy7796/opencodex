@@ -12,7 +12,7 @@ import type {
   OcxToolCall,
   OcxReasoningReplayScopeRef,
 } from "../types";
-import { createToolChoiceResolver, namespacedToolName } from "../types";
+import { namespacedToolName } from "../types";
 import { responsesRequestSchema } from "./schema";
 import { providerMetadataFromResponsesFunctionCall } from "./provider-opaque-metadata";
 import { lookupReplayThoughtSignature } from "./thought-signature-replay";
@@ -22,11 +22,12 @@ import { previousResponseReplayPrefixLength } from "./state";
 import { decodeReasoningEnvelope } from "./reasoning-envelope";
 import { hasRoutedIdentity, nameRoutedIdentity } from "../adapters/identity";
 import { extractHostedWebSearch, WEB_SEARCH_TOOL_NAME } from "../web-search/synthetic-tool";
+import { rewriteReplayedWebSearchCells } from "./web-search-replay";
 import { buildImageTool, extractHostedImageGeneration, IMAGE_GEN_TOOL_NAME } from "../images/synthetic-tool";
 import { toolSearchDescription, toolSearchParameters } from "./tool-search-compat";
 
 import { isObj, inputContentParts, outputTextOf, outputToToolResultContent, toolOutputContainsEncryptedContent } from "./parser-content";
-import { mapToolChoice, buildTools, customToolNamespaces } from "./parser-tools";
+import { mapToolChoice, buildTools, customToolNamespaces, explicitToolChoices } from "./parser-tools";
 import { parseTextFormat } from "./parser-text-format";
 import { externalTaskInputContent } from "./task-input";
 import { normalizeVisualizationContext } from "./visualization-directives";
@@ -184,8 +185,8 @@ function attachPendingReasoningToCallOwner(
 
 const REASONING_EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max"]);
 
-export function hasValidatedActiveReasoningEffort(options: Pick<OcxRequestOptions, "reasoning">): boolean {
-  return options.reasoning !== undefined && options.reasoning !== "none";
+export function hasValidatedActiveReasoningEffort(options: Pick<OcxRequestOptions, "reasoning" | "thinkingEnabled">): boolean {
+  return options.thinkingEnabled ?? (options.reasoning !== undefined && options.reasoning !== "none");
 }
 
 
@@ -216,6 +217,12 @@ function nameDestinationContent(
   return changed ? parts : content;
 }
 
+/**
+ * Validate a Responses body and normalize its tools, options and conversation.
+ * Restores signed or opaque reasoning from replayed items; late signatures require
+ * adjacent output ownership and retain thinking/signature ordering.
+ * @throws Error when the body fails Responses schema validation.
+ */
 export function parseRequest(
   body: unknown,
   parseOptions?: { replayCacheScope?: OcxReasoningReplayScopeRef },
@@ -232,7 +239,15 @@ export function parseRequest(
   // Built before the item loop: a custom_tool_call echoed back in `input` needs the
   // namespace from the request's own tool catalog to survive the round trip.
   const customToolNamespacesByName = customToolNamespaces(data.tools);
+  // Stash the hosted web_search config (if Codex enabled it) so the proxy can run searches via the
+  // sidecar for routed providers. buildTools still drops the hosted tool; the sidecar path
+  // re-injects a synthetic function tool only when it will actually handle the call. The same
+  // declaration decides how replayed search cells are rebuilt below.
+  const webSearch = extractHostedWebSearch(data.tools as unknown[] | undefined);
+  // With search declared, replayed hosted cells become web_search call/output pairs (#7269).
+  const webSearchReplay = webSearch && Array.isArray(data.input) ? rewriteReplayedWebSearchCells(data.input) : undefined;
   const systemPrompt: string[] = [];
+  const proxySystemPrompt: NonNullable<OcxContext["proxySystemPrompt"]> = [];
   // Responses reasoning siblings belong to the following assistant, including across call items.
   // Keep them off the message list until that assistant arrives; turn boundaries clear the array.
   const pendingReasoning: Array<{ part: OcxThinkingContent; envelopeSigned: boolean }> = [];
@@ -262,21 +277,36 @@ export function parseRequest(
   let decodedCheckpoint = false;
   let contextCompactionBoundary = false;
   let continuationConversationMessageIndex: number | undefined;
+  let replayedContextMessageCount: number | undefined;
 
   if (typeof data.instructions === "string" && data.instructions.length > 0) {
     // #5217: this is the stored session instruction block. A sub-agent spawned on a DIFFERENT model
     // receives the parent's copy verbatim, so the identity sentence inside it names the parent
     // unless it is renamed here, where the destination model is known.
     systemPrompt.push(nameDestinationText(data.instructions, data.model));
+    // The plaintext checkpoint framer can append the note to the caller's instructions.
+    // Keep that block intact for other adapters and record only the suffix the proxy added.
+    if (data.instructions !== parsed.data.instructions) {
+      const callerLength = parsed.data.instructions?.trim() ? parsed.data.instructions.length : 0;
+      proxySystemPrompt.push({ blockIndex: 0, suffix: data.instructions.slice(callerLength) });
+    }
   }
 
   if (typeof data.input === "string") {
     if (data.previous_response_id) continuationConversationMessageIndex = messages.length;
     messages.push({ role: "user", content: data.input, timestamp: now });
   } else if (data.input) {
-    for (let inputIndex = 0; inputIndex < data.input.length; inputIndex++) {
-      const item = data.input[inputIndex];
-      if (inputIndex > 0 && isAnthropicProgressMirror(item, anthropicProgressEnvelope(data.input[inputIndex - 1]))) continue;
+    const inputItems = (webSearchReplay?.items ?? data.input) as typeof data.input;
+    for (let itemIndex = 0; itemIndex < inputItems.length; itemIndex++) {
+      const item = inputItems[itemIndex];
+      // Boundaries are measured on the caller's input, before any replayed-search rewrite.
+      const inputIndex = webSearchReplay?.sourceIndexes[itemIndex] ?? itemIndex;
+      // Fresh tool results belong to the input delta even when they precede the point where
+      // developer guidance can be inserted. Keep those two positions independent.
+      if (replayedInputPrefixLength > 0 && replayedContextMessageCount === undefined && inputIndex >= replayedInputPrefixLength) {
+        replayedContextMessageCount = messages.length;
+      }
+      if (itemIndex > 0 && isAnthropicProgressMirror(item, anthropicProgressEnvelope(inputItems[itemIndex - 1]))) continue;
       const effectiveType = (item as { type?: string }).type ?? ("role" in item ? "message" : undefined);
       const itemRole = (item as { role?: string }).role;
       const externalTaskInput = effectiveType === "function_call_output" ? externalTaskInputContent(item) : undefined;
@@ -315,6 +345,13 @@ export function parseRequest(
         // the native passthrough keeps it verbatim in _rawBody.
         const at = item as { tools?: unknown[] };
         if (Array.isArray(at.tools)) loadedToolSpecs.push(...at.tools);
+        continue;
+      }
+
+      if (effectiveType === "configuration_update") {
+        // Codex 0.164 positional reasoning-effort control. It is not a turn, so a translated route
+        // drops it without touching pending reasoning; the native passthrough keeps it verbatim in
+        // _rawBody. Mapping its effort onto the routed request is deliberately not done (#6895).
         continue;
       }
 
@@ -442,6 +479,27 @@ export function parseRequest(
           continue;
         }
 
+        // Late turn signatures follow the closed output on the wire. Bind only to the
+        // immediately preceding item named by the carrier, never the following turn.
+        if (envelope?.aft) {
+          const previousItem = inputItems[itemIndex - 1] as { id?: string; type?: string; role?: string; execution?: string } | undefined;
+          const previous = messages[messages.length - 1];
+          const properOutput = previousItem?.type === "function_call" || previousItem?.type === "custom_tool_call"
+            || (previousItem?.type === "tool_search_call" && previousItem.execution === "client")
+            || ((previousItem?.type === "message" || previousItem?.type === undefined) && previousItem?.role === "assistant");
+          if (envelope.sig && properOutput && previous?.role === "assistant"
+            && (previousItem?.id === undefined || previousItem.id === envelope.aft)) {
+            // Preserve thinking/signature adjacency even after prefatory text or earlier calls.
+            const afterThinking = previous.content.findLastIndex(part => part.type === "thinking") + 1;
+            previous.content.splice(afterThinking, 0, {
+              type: "thinking", thinking: thinkingText, signature: envelope.sig,
+              ...(envelope.red ? { redacted: envelope.red } : {}),
+              ...(reasoning.id ? { itemId: reasoning.id } : {}),
+            });
+          }
+          continue;
+        }
+
         // Native/non-ocxr1 encrypted-only reasoning is opaque here. Do not create a detached
         // assistant turn or invent replayable plaintext/signatures from the encrypted payload.
         if (thinkingText.length > 0 || envelope?.sig || envelope?.red?.length) {
@@ -529,9 +587,9 @@ export function parseRequest(
       }
 
       if (effectiveType === "web_search_call") {
-        // Replayed hosted web-search evidence has no paired result payload that routed providers can
-        // consume. Keep it out of assistant-visible text: the old marker was useful as an internal
-        // loop hint, but when no sidecar is available the model can echo it as a fake answer.
+        // Without a search declaration the cell stays out of routed history: a call to an undeclared
+        // tool, or assistant-visible marker text the model could echo as a fake answer, would be
+        // worse than the gap. With one, the cell was already rewritten into a web_search pair.
         pendingReasoning.length = 0;
         continue;
       }
@@ -647,36 +705,32 @@ export function parseRequest(
   // #6764: the decoded checkpoint is ordinary user text on this route. Say in the system prompt
   // what it is, so a retained earlier request that it reports as completed is not repeated.
   // A compaction request is a summarizer turn and must not be told to continue.
-  if (decodedCheckpoint && !compactionRequest) systemPrompt.push(CHECKPOINT_CONTINUATION_NOTE);
+  if (decodedCheckpoint && !compactionRequest) {
+    proxySystemPrompt.push({ blockIndex: systemPrompt.length, suffix: CHECKPOINT_CONTINUATION_NOTE });
+    systemPrompt.push(CHECKPOINT_CONTINUATION_NOTE);
+  }
   const context: OcxContext = {
     ...(systemPrompt.length > 0 ? { systemPrompt } : {}),
+    ...(proxySystemPrompt.length > 0 ? { proxySystemPrompt } : {}),
     messages,
     ...(mergedTools.length > 0 ? { tools: mergedTools } : {}),
   };
 
-  const options: OcxRequestOptions = {};
+  const options: OcxRequestOptions = explicitToolChoices(data.tool_choice, mergedTools);
   if (data.max_output_tokens !== undefined) options.maxOutputTokens = data.max_output_tokens;
   if (data.temperature !== undefined) options.temperature = data.temperature;
   if (data.top_p !== undefined) options.topP = data.top_p;
   if (data.stop !== undefined && data.stop !== null) {
     options.stopSequences = typeof data.stop === "string" ? [data.stop] : data.stop;
   }
-  const tc = mapToolChoice(data.tool_choice);
-  if (tc && typeof tc === "object") {
-    const selectors = "allowedTools" in tc ? tc.allowedTools : [tc.name];
-    const resolver = createToolChoiceResolver(mergedTools);
-    for (const selector of selectors) {
-      if (resolver.candidateCount(selector) > 1) {
-        throw new Error(`ambiguous tool_choice name: ${selector}`);
-      }
-    }
-  }
+  const tc = mapToolChoice(data.tool_choice, mergedTools);
   if (tc !== undefined) options.toolChoice = tc;
   if (data.parallel_tool_calls !== undefined) options.parallelToolCalls = data.parallel_tool_calls;
   // Upstream codex-rs converts "ultra" to "max" at the inference boundary (core/src/client.rs
   // `reasoning_effort_for_request`), so current clients never send it — but a catalog that
   // advertises ultra plus an older/direct caller can. Degrade it to max like upstream instead of
   // silently dropping reasoning altogether.
+  if (data.reasoning?.enabled !== undefined) options.thinkingEnabled = data.reasoning.enabled;
   const requestedEffort = data.reasoning?.effort === "ultra" ? "max" : data.reasoning?.effort;
   if (requestedEffort && REASONING_EFFORTS.has(requestedEffort)) {
     options.reasoning = requestedEffort;
@@ -689,10 +743,6 @@ export function parseRequest(
   if (data.service_tier !== undefined) options.serviceTier = data.service_tier;
   if (data.prompt_cache_key !== undefined) options.promptCacheKey = data.prompt_cache_key;
 
-  // Stash the hosted web_search config (if Codex enabled it) so the proxy can run searches via the
-  // gpt-mini sidecar for routed providers. buildTools still drops the hosted tool; the sidecar path
-  // re-injects a synthetic function tool only when it will actually handle the call.
-  const webSearch = extractHostedWebSearch(data.tools as unknown[] | undefined);
   const imageGen = extractHostedImageGeneration([
     ...(data.tools as unknown[] ?? []),
     ...loadedToolSpecs,
@@ -713,14 +763,19 @@ export function parseRequest(
     stream: data.stream === true,
     options,
     _rawBody: body,
-    ...(replayedInputPrefixLength > 0 ? { _replayPrefixLen: replayedInputPrefixLength } : {}),
+    ...(replayedInputPrefixLength > 0 ? {
+      _replayPrefixLen: replayedInputPrefixLength,
+      _currentInputMessageStart: replayedContextMessageCount ?? messages.length,
+    } : {}),
     ...(continuationConversationMessageIndex !== undefined
       ? { _continuationConversationMessageIndex: continuationConversationMessageIndex }
       : {}),
     ...(webSearch ? { _webSearch: webSearch } : {}),
+    ...(webSearchReplay ? { _replayedWebSearchCells: webSearchReplay.cells } : {}),
     ...(imageGen ? { _imageGeneration: imageGen } : {}),
     ...(textFormat ? { _structuredOutput: true } : {}),
     ...(compactionRequest ? { _compactionRequest: true } : {}),
+    ...(compactionRequest && decodedCheckpoint ? { _summaryCheckpointNote: true } : {}),
     ...(contextCompactionBoundary ? { _contextCompactionBoundary: true } : {}),
   };
 }
